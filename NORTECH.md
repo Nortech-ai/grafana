@@ -27,7 +27,9 @@ The image build supports two plugin sources:
 
 When `NORTECH_PLUGINS` is set, the custom install script downloads the latest release asset for each plugin from GitHub.
 Export `NORTECH_GITHUB_TOKEN` with read access to those releases. The Make targets pass it to BuildKit as a secret.
-For a direct Docker build, pass `--secret id=NORTECH_GITHUB_TOKEN,env=NORTECH_GITHUB_TOKEN`.
+For a direct Docker build with private plugins, pass `--secret id=NORTECH_GITHUB_TOKEN,env=NORTECH_GITHUB_TOKEN`.
+For a direct build without the token, pass `--build-arg NORTECH_PLUGINS=` to keep that build in a separate cache entry.
+Add `--no-cache-filter final-alpine` to refresh private plugins when a new release is available.
 The runtime installer also accepts the exported variable.
 
 ## Frontend customization
@@ -76,8 +78,9 @@ Set these environment variables before you run the build:
   want installed by default.
 - **`NORTECH_GITHUB_TOKEN`:** GitHub token with permission to fetch release assets for the NORTECH plugins.
 
-{{< admonition type="warning" >}} `depot` builds currently fail because of an issue on the Depot side. Use the standard
-`make build-docker-full` flow until that issue is resolved. {{< /admonition >}}
+Full images include Grafana's catalog plugins for the target architecture. The edge datasource uses
+the bundled PostgreSQL plugin for its TimescaleDB queries, including when a provisioned datasource
+uses the legacy `postgres` type. Use the full image for edge installations.
 
 ## Useful references
 

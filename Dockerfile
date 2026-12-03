@@ -59,6 +59,22 @@ COPY emails emails
 # Set the build argument according to default or argument passed
 RUN yarn ${JS_YARN_BUILD_FLAG}
 
+# Source builds need the same catalog plugins as release tarballs. Download them for the target
+# platform while building so Grafana can load them when it starts without network access.
+FROM alpine-base AS source-catalog-plugins
+WORKDIR /tmp/grafana
+COPY package.json ./
+COPY scripts/catalog-plugins-defaults scripts/download-catalog-plugins.sh ./scripts/
+ARG TARGETOS
+ARG TARGETARCH
+ARG SLIM=false
+RUN mkdir -p data/plugins-bundled && \
+  if [ "$SLIM" != "true" ]; then \
+    apk add --no-cache bash curl jq openssl unzip && \
+    bash scripts/download-catalog-plugins.sh \
+      --grafana-version "$(jq -er .version package.json)" --os "$TARGETOS" --arch "$TARGETARCH"; \
+  fi
+
 # Golang build stage
 FROM ${GO_IMAGE} AS go-builder
 
@@ -114,7 +130,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     make build-go GO_BUILD_TAGS=${GO_BUILD_TAGS} WIRE_TAGS=${WIRE_TAGS}
 
-RUN mkdir -p data/plugins-bundled
+COPY --link --from=source-catalog-plugins /tmp/grafana/data/plugins-bundled data/plugins-bundled
 
 # From-tarball build stage
 FROM alpine-base AS tgz-builder

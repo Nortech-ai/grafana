@@ -453,7 +453,9 @@ $(RPM_FILE): $(TARGZ_FILE)
 	$(if $(ARM),GOARM="$(ARM)") \
 	bash scripts/build-rpm.sh
 
-NORTECH_PLUGIN_BUILD_ARGS = --build-arg GF_INSTALL_PLUGINS --build-arg NORTECH_PLUGINS \
+# BuildKit excludes secrets from cache keys. Use an empty plugin list for tokenless builds.
+NORTECH_PLUGIN_BUILD_ARGS = --build-arg GF_INSTALL_PLUGINS \
+	--build-arg NORTECH_PLUGINS$(if $(NORTECH_GITHUB_TOKEN),,=) \
 	--secret id=NORTECH_GITHUB_TOKEN,env=NORTECH_GITHUB_TOKEN
 
 .PHONY: build-docker
