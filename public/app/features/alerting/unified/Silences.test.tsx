@@ -3,16 +3,21 @@ import { Route, Routes } from 'react-router-dom-v5-compat';
 import { render, screen, userEvent, waitFor, within } from 'test/test-utils';
 import { byLabelText, byPlaceholderText, byRole, byTestId, byText } from 'testing-library-selector';
 
-import { dateTime } from '@grafana/data';
+import { type DataSourceApi, dateTime } from '@grafana/data';
 import { selectors } from '@grafana/e2e-selectors';
 import { locationService } from '@grafana/runtime';
 import { mockAlertRuleApi, setupMswServer } from 'app/features/alerting/unified/mockApi';
+import { setFolderAccessControl } from 'app/features/alerting/unified/mocks/server/configure';
 import { waitForServerRequest } from 'app/features/alerting/unified/mocks/server/events';
 import {
   MOCK_DATASOURCE_NAME_BROKEN_ALERTMANAGER,
   MOCK_DATASOURCE_UID_BROKEN_ALERTMANAGER,
 } from 'app/features/alerting/unified/mocks/server/handlers/datasources';
 import { MOCK_GRAFANA_ALERT_RULE_TITLE } from 'app/features/alerting/unified/mocks/server/handlers/grafanaRuler';
+import {
+  getAlertRuleHandler,
+  mockK8sAlertRule,
+} from 'app/features/alerting/unified/mocks/server/handlers/k8s/alertRules.k8s';
 import { silenceCreateHandler } from 'app/features/alerting/unified/mocks/server/handlers/silences';
 import { MATCHER_ALERT_RULE_UID } from 'app/features/alerting/unified/utils/constants';
 import { MatcherOperator, SilenceState } from 'app/plugins/datasource/alertmanager/types';
@@ -71,9 +76,9 @@ const ui = {
   silenceRow: byTestId('row'),
   silencedAlertCell: byTestId('alerts'),
   addSilenceButton: byRole('link', { name: /add silence/i }),
-  queryBar: byPlaceholderText('Search'),
   existingSilenceNotFound: byRole('alert', { name: /existing silence .* not found/i }),
   noPermissionToEdit: byRole('alert', { name: /do not have permission/i }),
+  ruleUnavailable: byRole('alert', { name: /alert rule unavailable/i }),
   editor: {
     timeRange: byTestId(selectors.components.TimePicker.openButton),
     durationField: byLabelText('Duration'),
@@ -112,7 +117,14 @@ const addAdditionalMatcher = async () => {
 const server = setupMswServer();
 
 beforeEach(() => {
-  setupDataSources(dataSources.am, dataSources[MOCK_DATASOURCE_NAME_BROKEN_ALERTMANAGER]);
+  const dsSrv = setupDataSources(dataSources.am, dataSources[MOCK_DATASOURCE_NAME_BROKEN_ALERTMANAGER]);
+  const origGet = dsSrv.get.bind(dsSrv);
+  jest.spyOn(dsSrv, 'get').mockImplementation((ref, scopedVars) => {
+    if (ref === null || ref === undefined) {
+      return Promise.resolve({} as DataSourceApi);
+    }
+    return origGet(ref, scopedVars);
+  });
   grantUserPermissions([
     AccessControlAction.AlertingInstanceRead,
     AccessControlAction.AlertingInstanceCreate,
@@ -138,6 +150,8 @@ describe('Silences', () => {
       expect(within(allSilences[0]).getByLabelText('Tags')).toHaveTextContent('foo=bar');
       expect(within(allSilences[1]).getByLabelText('Tags')).toHaveTextContent('foo!=bar');
       expect(allSilences[2]).toHaveTextContent(MOCK_GRAFANA_ALERT_RULE_TITLE);
+      const alertRuleLink = within(allSilences[2]).getByRole('link', { name: MOCK_GRAFANA_ALERT_RULE_TITLE });
+      expect(alertRuleLink).toHaveAttribute('href', expect.stringContaining(MOCK_SILENCE_ID_EXISTING_ALERT_RULE_UID));
 
       await user.click(ui.expiredCaret.get());
 
@@ -197,12 +211,43 @@ describe('Silences', () => {
   it(
     'filters silences by matchers',
     async () => {
-      const { user } = renderSilences();
+      // foo="bar" matches only silences with an exact foo=bar matcher (name, value, operator all match)
+      renderSilences('/alerting/silences?queryString=foo%3D%22bar%22');
 
-      const queryBar = await ui.queryBar.find();
-      await user.type(queryBar, 'foo=bar');
-      await screen.findByRole('button', { name: /clear filters/i });
+      expect(await ui.notExpiredTable.find()).toBeInTheDocument();
       expect(ui.silenceRow.getAll()).toHaveLength(1);
+    },
+    TEST_TIMEOUT
+  );
+
+  it(
+    'shows filter pills from URL',
+    async () => {
+      renderSilences('/alerting/silences?queryString=foo%3D%22bar%22');
+
+      expect(await ui.notExpiredTable.find()).toBeInTheDocument();
+      expect(screen.getByLabelText(/Edit filter with key foo/i)).toBeInTheDocument();
+    },
+    TEST_TIMEOUT
+  );
+
+  it(
+    'does not request alert instances for users with only silence read access',
+    async () => {
+      grantUserPermissions([AccessControlAction.AlertingSilenceRead]);
+
+      let alertsRequested = false;
+      server.use(
+        http.get('/api/alertmanager/grafana/api/v2/alerts', () => {
+          alertsRequested = true;
+          return HttpResponse.json({ message: 'Permissions needed: alert.instances:read' }, { status: 403 });
+        })
+      );
+
+      renderSilences();
+
+      expect(await ui.notExpiredTable.find()).toBeInTheDocument();
+      expect(alertsRequested).toBe(false);
     },
     TEST_TIMEOUT
   );
@@ -225,6 +270,18 @@ describe('Silences', () => {
     expect(ui.addSilenceButton.query()).not.toBeInTheDocument();
   });
 
+  it(
+    'shows a warning when the targeted alert rule is unavailable',
+    async () => {
+      renderSilences();
+
+      const notExpiredTable = await ui.notExpiredTable.find();
+      expect(within(notExpiredTable).getByText(/alert rule unavailable/i)).toBeInTheDocument();
+      expect(within(notExpiredTable).getByLabelText('Alert rule unavailable')).toBeVisible();
+    },
+    TEST_TIMEOUT
+  );
+
   it('handles error case when broken alertmanager is used', async () => {
     renderSilences(`/alerting/silences?alertmanager=${encodeURIComponent(MOCK_DATASOURCE_NAME_BROKEN_ALERTMANAGER)}`);
     expect(await screen.findByText(/error loading silences/i)).toBeInTheDocument();
@@ -237,6 +294,12 @@ describe('Silence create/edit', () => {
   beforeEach(() => {
     mockAlertRuleApi(server).getAlertRule(MOCK_SILENCE_ID_EXISTING_ALERT_RULE_UID, grafanaRulerRule);
     setUserLogged(true);
+  });
+
+  it('labels the matchers as matching labels when the silence is not scoped to a rule', async () => {
+    renderSilences(baseUrlPath);
+    expect(await screen.findByText(/^matching labels/i)).toBeInTheDocument();
+    expect(screen.queryByText(/refine affected alerts/i)).not.toBeInTheDocument();
   });
 
   it('Should not render createdBy if user is logged in and has a name', async () => {
@@ -362,7 +425,11 @@ describe('Silence create/edit', () => {
   });
 
   it('populates form with existing silence information that has __alert_rule_uid__', async () => {
-    mockAlertRuleApi(server).getAlertRule(MOCK_SILENCE_ID_EXISTING_ALERT_RULE_UID, grafanaRulerRule);
+    server.use(
+      getAlertRuleHandler([
+        mockK8sAlertRule({ uid: MOCK_SILENCE_ID_EXISTING_ALERT_RULE_UID, title: grafanaRulerRule.grafana_alert.title }),
+      ])
+    );
     renderSilences(`/alerting/silence/${MOCK_SILENCE_ID_EXISTING_ALERT_RULE_UID}/edit`);
     expect(await screen.findByLabelText(/alert rule/i)).toHaveValue(grafanaRulerRule.grafana_alert.title);
   });
@@ -398,4 +465,88 @@ describe('Silence create/edit', () => {
     },
     TEST_TIMEOUT
   );
+
+  const ruleSilenceUrlPath = `${baseUrlPath}?matcher=${MATCHER_ALERT_RULE_UID}%3D${grafanaRulerRule.grafana_alert.uid}`;
+
+  // A silence with no rule attached can silence alerts from any rule, so the backend asks for the
+  // org-wide create permission - folder permissions are no help. Someone whose silence permission
+  // comes from a folder can still follow a link to this page, and should be told rather than shown
+  // a form that fails on save.
+  it('shows a permission error for a silence that is not tied to an alert rule', async () => {
+    grantUserPermissions([AccessControlAction.AlertingInstanceRead, AccessControlAction.AlertingSilenceCreate]);
+    setFolderAccessControl({ [AccessControlAction.AlertingSilenceCreate]: true });
+
+    renderSilences(baseUrlPath);
+
+    expect(await ui.noPermissionToEdit.find()).toBeInTheDocument();
+    expect(ui.editor.durationField.query()).not.toBeInTheDocument();
+  });
+
+  // A silence for a single rule only affects that rule, so silence create on the folder the rule
+  // lives in is enough - no org-wide permission needed.
+  it('renders the form for a rule silence when the rule folder allows creating silences', async () => {
+    grantUserPermissions([AccessControlAction.AlertingInstanceRead]);
+    setFolderAccessControl({ [AccessControlAction.AlertingSilenceCreate]: true });
+
+    renderSilences(ruleSilenceUrlPath);
+
+    expect(await screen.findByLabelText(/alert rule/i)).toHaveValue(grafanaRulerRule.grafana_alert.title);
+    expect(ui.noPermissionToEdit.query()).not.toBeInTheDocument();
+  });
+
+  it('shows a permission error for a rule silence when the rule folder does not allow creating silences', async () => {
+    grantUserPermissions([AccessControlAction.AlertingInstanceRead]);
+    setFolderAccessControl({ [AccessControlAction.AlertingSilenceRead]: true });
+
+    renderSilences(ruleSilenceUrlPath);
+
+    expect(await ui.noPermissionToEdit.find()).toBeInTheDocument();
+    expect(ui.editor.durationField.query()).not.toBeInTheDocument();
+  });
+
+  // Reading the rule needs alert.rules:read on its folder, which the backend does not ask for when
+  // creating a silence. A failed lookup therefore says nothing about whether the silence is
+  // allowed, so blaming permissions would be misleading.
+  it('reports the rule as unavailable rather than blaming permissions when the rule cannot be loaded', async () => {
+    grantUserPermissions([AccessControlAction.AlertingInstanceRead]);
+    setFolderAccessControl({ [AccessControlAction.AlertingSilenceCreate]: true });
+
+    renderSilences(`${baseUrlPath}?matcher=${MATCHER_ALERT_RULE_UID}%3Ddoes-not-exist`);
+
+    expect(await ui.ruleUnavailable.find()).toBeInTheDocument();
+    expect(ui.noPermissionToEdit.query()).not.toBeInTheDocument();
+    expect(ui.editor.durationField.query()).not.toBeInTheDocument();
+  });
+
+  // Sending someone to the rule detail pages only helps if they can silence a rule once they get
+  // there. Reaching this page on silence update permission alone does not give them that.
+  it('omits the rule-page suggestion for a user who cannot silence any rule', async () => {
+    grantUserPermissions([AccessControlAction.AlertingInstanceRead, AccessControlAction.AlertingSilenceUpdate]);
+
+    renderSilences(baseUrlPath);
+
+    expect(await ui.noPermissionToEdit.find()).toBeInTheDocument();
+    expect(screen.queryByText(/silence individual alert rules/i)).not.toBeInTheDocument();
+  });
+
+  it('suggests the rule detail pages to a user who can silence rules in a folder', async () => {
+    grantUserPermissions([AccessControlAction.AlertingInstanceRead, AccessControlAction.AlertingSilenceCreate]);
+
+    renderSilences(baseUrlPath);
+
+    expect(await ui.noPermissionToEdit.find()).toBeInTheDocument();
+    expect(screen.getByText(/silence individual alert rules/i)).toBeInTheDocument();
+  });
+
+  // The backend lets anyone holding the org-wide permission through before it resolves the rule's
+  // folder, so a rule we cannot load must not stop them.
+  it('renders the form for an unloadable rule when the org-wide permission is held', async () => {
+    grantUserPermissions([AccessControlAction.AlertingInstanceRead, AccessControlAction.AlertingInstanceCreate]);
+
+    renderSilences(`${baseUrlPath}?matcher=${MATCHER_ALERT_RULE_UID}%3Ddoes-not-exist`);
+
+    expect(await ui.editor.durationField.find()).toBeInTheDocument();
+    expect(ui.ruleUnavailable.query()).not.toBeInTheDocument();
+    expect(ui.noPermissionToEdit.query()).not.toBeInTheDocument();
+  });
 });

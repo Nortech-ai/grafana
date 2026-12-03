@@ -1,9 +1,10 @@
 package schedule
 
 import (
+	"context"
 	"testing"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/grafana/grafana-plugin-sdk-go/data"
 	"github.com/stretchr/testify/require"
 
@@ -32,7 +33,7 @@ func TestLoadedResultsFromRuleState(t *testing.T) {
 	}
 
 	t.Run("should return pending and alerting states", func(t *testing.T) {
-		loaded := reader.Read()
+		loaded := reader.Read(context.Background())
 		require.Len(t, loaded, 2)
 		require.Contains(t, loaded, data.Fingerprint(1))
 		require.Contains(t, loaded, data.Fingerprint(2))
@@ -40,15 +41,15 @@ func TestLoadedResultsFromRuleState(t *testing.T) {
 
 	t.Run("should not return any states with reason", func(t *testing.T) {
 		for _, s := range p.states[rule.GetKey()] {
-			s.StateReason = uuid.NewString()
+			s.StateReason = uuid.NewV4().String()
 		}
-		loaded := reader.Read()
+		loaded := reader.Read(context.Background())
 		require.Empty(t, loaded)
 	})
 
 	t.Run("empty if no states", func(t *testing.T) {
 		p.states[rule.GetKey()] = nil
-		loaded := reader.Read()
+		loaded := reader.Read(context.Background())
 		require.Empty(t, loaded)
 	})
 }
@@ -57,7 +58,7 @@ type FakeRuleStateProvider struct {
 	states map[ngmodels.AlertRuleKey][]*state.State
 }
 
-func (f FakeRuleStateProvider) GetStatesForRuleUID(orgID int64, UID string) []*state.State {
+func (f FakeRuleStateProvider) GetStatesForRuleUID(_ context.Context, orgID int64, UID string) []*state.State {
 	return f.states[ngmodels.AlertRuleKey{
 		OrgID: orgID,
 		UID:   UID,

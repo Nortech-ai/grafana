@@ -1,269 +1,227 @@
-import { css } from '@emotion/css';
-import { PureComponent } from 'react';
-import * as React from 'react';
+import { useBooleanFlagValue } from '@openfeature/react-sdk';
+import { memo, useState, useEffect, useMemo, type ReactNode } from 'react';
 
-import { FeatureState, ThemeRegistryItem } from '@grafana/data';
+import { FeatureState } from '@grafana/data';
 import { selectors } from '@grafana/e2e-selectors';
-import { PSEUDO_LOCALE, t, Trans } from '@grafana/i18n';
-import { config, reportInteraction } from '@grafana/runtime';
-import { Preferences as UserPreferencesDTO } from '@grafana/schema/src/raw/preferences/x/preferences_types.gen';
+import { t, Trans } from '@grafana/i18n';
+import { reportInteraction } from '@grafana/runtime';
+import { useFlagGrafanaGlobalHomePreference } from '@grafana/runtime/internal';
 import {
+  Alert,
+  Box,
   Button,
+  Combobox,
+  type ComboboxOption,
+  FeatureBadge,
   Field,
   FieldSet,
-  Label,
-  stylesFactory,
-  TimeZonePicker,
-  WeekStartPicker,
-  FeatureBadge,
-  Combobox,
-  ComboboxOption,
-  TextLink,
-  WeekStart,
   isWeekStart,
+  Label,
+  Stack,
+  TimeZonePicker,
+  useStyles2,
+  type WeekStart,
+  WeekStartPicker,
 } from '@grafana/ui';
-import { DashboardPicker } from 'app/core/components/Select/DashboardPicker';
-import { LANGUAGES } from 'app/core/internationalization/constants';
-import { LOCALES } from 'app/core/internationalization/locales';
-import { PreferencesService } from 'app/core/services/PreferencesService';
 import { changeTheme } from 'app/core/services/theme';
+import { VisualRefreshInfo } from 'app/features/visual-refresh/components/VisualRefreshInfo/VisualRefreshInfo';
 
+import { DashboardPicker } from '../Select/DashboardPicker';
 import { getSelectableThemes } from '../ThemeSelector/getSelectableThemes';
 
-export interface Props {
+import { homeDashboardChanged, languageChanged, saveButtonClicked, themeChanged } from './analytics/main';
+import { useSharedPreferences } from './useSharedPreferences';
+import {
+  getGlobalHomeOption,
+  getLanguageOptions,
+  getStyles,
+  getTranslatedThemeName,
+  GLOBAL_HOME_DASHBOARD_UID,
+  type PrefsState,
+} from './utils';
+
+interface SharedPreferencesProps {
   resourceUri: string;
   disabled?: boolean;
   preferenceType: 'org' | 'team' | 'user';
   onConfirm?: () => Promise<boolean>;
+  legend: ReactNode;
 }
 
-export type State = UserPreferencesDTO & {
-  isLoading: boolean;
-  isSubmitting: boolean;
-};
-function getLanguageOptions(): ComboboxOption[] {
-  const languageOptions = LANGUAGES.map((v) => ({
-    value: v.code,
-    label: v.name,
-  })).sort((a, b) => {
-    if (a.value === PSEUDO_LOCALE) {
-      return 1;
-    }
+export const SharedPreferences = memo((props: SharedPreferencesProps) => {
+  const { resourceUri, preferenceType, legend } = props;
 
-    if (b.value === PSEUDO_LOCALE) {
-      return -1;
-    }
+  const [updatePreferences, { preferences: prefs, isLoading, isError, isUpdating, isUpdateError }] =
+    useSharedPreferences(resourceUri);
 
-    return a.label.localeCompare(b.label);
+  const isAnalyticsFrameworkEnabled = useBooleanFlagValue('analyticsFramework', true);
+  const includeGlobalHomeOption = useFlagGrafanaGlobalHomePreference();
+  const homeDashboardStaticOptions = useMemo(
+    () => (includeGlobalHomeOption ? [getGlobalHomeOption()] : undefined),
+    [includeGlobalHomeOption]
+  );
+  const [state, setState] = useState<PrefsState>({
+    theme: undefined,
+    timezone: '',
+    weekStart: '',
+    language: '',
+    queryHistory: { homeTab: '' },
+    navbar: { bookmarkUrls: [] },
+    homeDashboardUID: '',
   });
 
-  if (process.env.NODE_ENV === 'development') {
-    languageOptions.push({
-      value: PSEUDO_LOCALE,
-      label: 'Pseudo-locale',
-    });
-  }
+  const themes = getSelectableThemes();
+  const styles = useStyles2(getStyles);
 
-  const options = [
-    {
-      value: '',
-      label: t('common.locale.default', 'Default'),
-    },
-    ...languageOptions,
-  ];
+  // Options are translated, so must be called after init but call them
+  // in constructor to avoid memo-break of array changing every render
+  const themeOptions: ComboboxOption[] = themes.map((theme) => ({
+    value: theme.id,
+    label: getTranslatedThemeName(theme),
+    group: theme.isExtra ? t('shared-preferences.theme.experimental', 'Experimental') : undefined,
+  }));
+  const languageOptions: ComboboxOption[] = getLanguageOptions();
 
-  return options;
-}
+  // Add default option
+  themeOptions.unshift({ value: '', label: t('shared-preferences.theme.default-label', 'Default') });
 
-function getRegionalFormatOptions(): ComboboxOption[] {
-  const localeOptions = LOCALES.map((v) => ({
-    value: v.code,
-    label: v.name,
-  })).sort((a, b) => {
-    return a.label.localeCompare(b.label);
-  });
+  //TODO - stop copying API in a separate state, use react form hooks instead
+  useEffect(() => {
+    if (prefs) {
+      setState(prefs);
+    }
+  }, [prefs]);
 
-  const options = [
-    {
-      value: '',
-      label: t('common.locale.default', 'Default'),
-    },
-    ...localeOptions,
-  ];
-  return options;
-}
-
-export class SharedPreferences extends PureComponent<Props, State> {
-  service: PreferencesService;
-  themeOptions: ComboboxOption[];
-  languageOptions: ComboboxOption[];
-  regionalFormatOptions: ComboboxOption[];
-
-  constructor(props: Props) {
-    super(props);
-
-    this.service = new PreferencesService(props.resourceUri);
-    this.state = {
-      isLoading: false,
-      isSubmitting: false,
-      theme: '',
-      timezone: '',
-      weekStart: '',
-      language: '',
-      regionalFormat: '',
-      queryHistory: { homeTab: '' },
-      navbar: { bookmarkUrls: [] },
-    };
-
-    const themes = getSelectableThemes();
-
-    // Options are translated, so must be called after init but call them
-    // in constructor to avoid memo-break of array changing every render
-    this.themeOptions = themes.map((theme) => ({
-      value: theme.id,
-      label: getTranslatedThemeName(theme),
-      group: theme.isExtra ? t('shared-preferences.theme.experimental', 'Experimental') : undefined,
-    }));
-    this.languageOptions = getLanguageOptions();
-    this.regionalFormatOptions = getRegionalFormatOptions();
-
-    // Add default option
-    this.themeOptions.unshift({ value: '', label: t('shared-preferences.theme.default-label', 'Default') });
-  }
-
-  async componentDidMount() {
-    this.setState({
-      isLoading: true,
-    });
-    const prefs = await this.service.load();
-
-    this.setState({
-      isLoading: false,
-      homeDashboardUID: prefs.homeDashboardUID,
-      theme: prefs.theme,
-      timezone: prefs.timezone,
-      weekStart: prefs.weekStart,
-      language: prefs.language,
-      regionalFormat: prefs.regionalFormat,
-      queryHistory: prefs.queryHistory,
-      navbar: prefs.navbar,
-    });
-  }
-
-  onSubmitForm = async (event: React.FormEvent<HTMLFormElement>) => {
+  const handleSubmitForm = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const confirmationResult = this.props.onConfirm ? await this.props.onConfirm() : true;
-
-    if (confirmationResult) {
-      const { homeDashboardUID, theme, timezone, weekStart, language, regionalFormat, queryHistory, navbar } =
-        this.state;
-      reportInteraction('grafana_preferences_save_button_clicked', {
-        preferenceType: this.props.preferenceType,
-        theme,
-        language,
-      });
-      this.setState({ isSubmitting: true });
-      await this.service
-        .update({
-          homeDashboardUID,
-          theme,
-          timezone,
-          weekStart,
-          language,
-          regionalFormat,
-          queryHistory,
-          navbar,
-        })
-        .finally(() => {
-          this.setState({ isSubmitting: false });
-        });
-      window.location.reload();
+    const confirmationResult = props.onConfirm ? await props.onConfirm() : true;
+    if (!confirmationResult) {
+      return;
     }
+    if (isAnalyticsFrameworkEnabled) {
+      saveButtonClicked({
+        preferenceType,
+        theme: state.theme,
+        language: state.language,
+      });
+    } else {
+      reportInteraction('grafana_preferences_save_button_clicked', {
+        preferenceType,
+        theme: state.theme,
+        language: state.language,
+      });
+    }
+
+    // Capture before the mutation: RTK refetches prefs after updatePreferences, so comparing afterwards would race.
+    const previousHomeDashboardUID = prefs?.homeDashboardUID ?? '';
+    const nextHomeDashboardUID = state.homeDashboardUID ?? '';
+
+    const prefsData = state;
+    // prevent page reload on save failure so the error banner remains visible
+    try {
+      await updatePreferences(prefsData);
+    } catch {
+      // error is surfaced via isUpdateError — just prevent the reload below
+      return;
+    }
+
+    if (nextHomeDashboardUID !== previousHomeDashboardUID) {
+      homeDashboardChanged({
+        preferenceType,
+        action:
+          nextHomeDashboardUID === GLOBAL_HOME_DASHBOARD_UID
+            ? 'set_global_home'
+            : nextHomeDashboardUID
+              ? 'set'
+              : 'cleared',
+      });
+    }
+
+    window.location.reload();
   };
 
-  onThemeChanged = (value: ComboboxOption<string>) => {
-    this.setState({ theme: value.value });
-    reportInteraction('grafana_preferences_theme_changed', {
-      toTheme: value.value,
-      preferenceType: this.props.preferenceType,
-    });
+  const handleThemeChanged = (value: ComboboxOption<string>) => {
+    setState((prev) => ({ ...prev, theme: value.value }));
+    if (isAnalyticsFrameworkEnabled) {
+      themeChanged({
+        toTheme: value.value,
+        preferenceType,
+      });
+    } else {
+      // eslint-disable-next-line no-restricted-syntax
+      reportInteraction('grafana_preferences_theme_changed', {
+        toTheme: value.value,
+        preferenceType,
+      });
+    }
 
     if (value.value) {
       changeTheme(value.value, true);
     }
   };
 
-  onTimeZoneChanged = (timezone?: string) => {
+  const handleTimeZoneChanged = (timezone?: string) => {
     if (typeof timezone !== 'string') {
       return;
     }
-    this.setState({ timezone: timezone });
+    setState((prev) => ({ ...prev, timezone }));
   };
 
-  onWeekStartChanged = (weekStart?: WeekStart) => {
-    this.setState({ weekStart: weekStart ?? '' });
+  const handleWeekStartChanged = (weekStart?: WeekStart) => {
+    weekStart ? setState((prev) => ({ ...prev, weekStart })) : setState((prev) => ({ ...prev, weekStart: '' }));
   };
 
-  onHomeDashboardChanged = (dashboardUID: string) => {
-    this.setState({ homeDashboardUID: dashboardUID });
+  const handleDashboardChanged = (dashboardUID: string) => {
+    setState((prev) => ({ ...prev, homeDashboardUID: dashboardUID }));
   };
 
-  onLanguageChanged = (language: string) => {
-    this.setState({ language });
-
-    reportInteraction('grafana_preferences_language_changed', {
-      toLanguage: language,
-      preferenceType: this.props.preferenceType,
-    });
+  const handleLanguageChanged = (language: string) => {
+    setState((prev) => ({ ...prev, language }));
+    if (isAnalyticsFrameworkEnabled) {
+      languageChanged({
+        toLanguage: language,
+        preferenceType,
+      });
+    } else {
+      reportInteraction('grafana_preferences_language_changed', {
+        toLanguage: language,
+        preferenceType,
+      });
+    }
   };
 
-  onLocaleChanged = (regionalFormat: string) => {
-    this.setState({ regionalFormat });
+  const currentThemeOption = themeOptions.find((x) => x.value === state.theme) ?? themeOptions[0];
 
-    reportInteraction('grafana_preferences_regional_format_changed', {
-      toRegionalFormat: regionalFormat,
-      preferenceType: this.props.preferenceType,
-    });
-  };
-
-  render() {
-    const { theme, timezone, weekStart, homeDashboardUID, language, isLoading, isSubmitting, regionalFormat } =
-      this.state;
-    const { disabled } = this.props;
-    const styles = getStyles();
-    const currentThemeOption = this.themeOptions.find((x) => x.value === theme) ?? this.themeOptions[0];
-
-    return (
-      <form onSubmit={this.onSubmitForm} className={styles.form}>
-        <FieldSet label={<Trans i18nKey="shared-preferences.title">Preferences</Trans>} disabled={disabled}>
+  return (
+    <form onSubmit={handleSubmitForm} className={styles.form}>
+      {isError && (
+        <Alert severity="error" title={t('shared-preferences.error.get-preferences', 'Error loading preferences')} />
+      )}
+      {isUpdateError && (
+        <Alert
+          severity="error"
+          title={t('shared-preferences.error.update-preferences', 'Error updating preferences')}
+        />
+      )}
+      <FieldSet label={legend} disabled={props.disabled}>
+        <Stack direction="column" gap={2}>
+          {preferenceType === 'user' && <VisualRefreshInfo />}
           <Field
+            noMargin
             loading={isLoading}
             disabled={isLoading}
             label={t('shared-preferences.fields.theme-label', 'Interface theme')}
-            description={
-              config.featureToggles.grafanaconThemes && config.feedbackLinksEnabled ? (
-                <Trans i18nKey="shared-preferences.fields.theme-description">
-                  Enjoying the experimental themes? Tell us what you'd like to see{' '}
-                  <TextLink
-                    variant="bodySmall"
-                    external
-                    href="https://docs.google.com/forms/d/e/1FAIpQLSeRKAY8nUMEVIKSYJ99uOO-dimF6Y69_If1Q1jTLOZRWqK1cw/viewform?usp=dialog"
-                  >
-                    here.
-                  </TextLink>
-                </Trans>
-              ) : undefined
-            }
           >
             <Combobox
-              options={this.themeOptions}
+              options={themeOptions}
               value={currentThemeOption.value}
-              onChange={this.onThemeChanged}
+              onChange={handleThemeChanged}
               id="shared-preferences-theme-select"
             />
           </Field>
 
           <Field
+            noMargin
             loading={isLoading}
             disabled={isLoading}
             label={
@@ -276,43 +234,47 @@ export class SharedPreferences extends PureComponent<Props, State> {
             data-testid="User preferences home dashboard drop down"
           >
             <DashboardPicker
-              value={homeDashboardUID}
-              onChange={(v) => this.onHomeDashboardChanged(v?.uid ?? '')}
+              value={state.homeDashboardUID}
+              onChange={(v) => handleDashboardChanged(v?.uid ?? '')}
               defaultOptions={true}
+              staticOptions={homeDashboardStaticOptions}
               isClearable={true}
+              showUnknown={true}
               placeholder={t('shared-preferences.fields.home-dashboard-placeholder', 'Default dashboard')}
               inputId="home-dashboard-select"
             />
           </Field>
 
           <Field
-            loading={isLoading}
+            noMargin
             disabled={isLoading}
             label={t('shared-dashboard.fields.timezone-label', 'Timezone')}
             data-testid={selectors.components.TimeZonePicker.containerV2}
           >
             <TimeZonePicker
               includeInternal={true}
-              value={timezone}
-              onChange={this.onTimeZoneChanged}
+              value={state.timezone}
+              onChange={handleTimeZoneChanged}
               inputId="shared-preferences-timezone-picker"
             />
           </Field>
 
           <Field
+            noMargin
             loading={isLoading}
             disabled={isLoading}
             label={t('shared-preferences.fields.week-start-label', 'Week start')}
             data-testid={selectors.components.WeekStartPicker.containerV2}
           >
             <WeekStartPicker
-              value={weekStart && isWeekStart(weekStart) ? weekStart : undefined}
-              onChange={this.onWeekStartChanged}
+              value={state.weekStart && isWeekStart(state.weekStart) ? state.weekStart : undefined}
+              onChange={handleWeekStartChanged}
               inputId="shared-preferences-week-start-picker"
             />
           </Field>
 
           <Field
+            noMargin
             loading={isLoading}
             disabled={isLoading}
             label={
@@ -326,77 +288,27 @@ export class SharedPreferences extends PureComponent<Props, State> {
             data-testid="User preferences language drop down"
           >
             <Combobox
-              value={this.languageOptions.find((lang) => lang.value === language)?.value || ''}
-              onChange={(lang: ComboboxOption | null) => this.onLanguageChanged(lang?.value ?? '')}
-              options={this.languageOptions}
+              value={languageOptions.find((lang) => lang.value === state.language)?.value || ''}
+              onChange={(lang: ComboboxOption | null) => handleLanguageChanged(lang?.value ?? '')}
+              options={languageOptions}
               placeholder={t('shared-preferences.fields.language-preference-placeholder', 'Choose language')}
               id="language-preference-select"
             />
           </Field>
-          {config.featureToggles.localeFormatPreference && (
-            <Field
-              loading={isLoading}
-              disabled={isLoading}
-              label={
-                <Label htmlFor="locale-preference">
-                  <span className={styles.labelText}>
-                    <Trans i18nKey="shared-preferences.fields.locale-preference-label">Region format</Trans>
-                  </span>
-                  <FeatureBadge featureState={FeatureState.preview} />
-                </Label>
-              }
-              description={t(
-                'shared-preferences.fields.locale-preference-description',
-                'Choose your region to see the corresponding date, time, and number format'
-              )}
-              data-testid="User preferences locale drop down"
-            >
-              <Combobox
-                value={this.regionalFormatOptions.find((loc) => loc.value === regionalFormat)?.value || ''}
-                onChange={(locale: ComboboxOption | null) => this.onLocaleChanged(locale?.value ?? '')}
-                options={this.regionalFormatOptions}
-                placeholder={t('shared-preferences.fields.locale-preference-placeholder', 'Choose region')}
-                id="locale-preference-select"
-              />
-            </Field>
-          )}
-        </FieldSet>
+        </Stack>
+      </FieldSet>
+      <Box marginTop={6}>
         <Button
-          disabled={isSubmitting}
+          disabled={isUpdating}
           type="submit"
           variant="primary"
           data-testid={selectors.components.UserProfile.preferencesSaveButton}
         >
           <Trans i18nKey="shared-preferences.save">Save preferences</Trans>
         </Button>
-      </form>
-    );
-  }
-}
-
-export default SharedPreferences;
-
-const getStyles = stylesFactory(() => {
-  return {
-    labelText: css({
-      marginRight: '6px',
-    }),
-    form: css({
-      width: '100%',
-      maxWidth: '600px',
-    }),
-  };
+      </Box>
+    </form>
+  );
 });
 
-function getTranslatedThemeName(theme: ThemeRegistryItem) {
-  switch (theme.id) {
-    case 'dark':
-      return t('shared.preferences.theme.dark-label', 'Dark');
-    case 'light':
-      return t('shared.preferences.theme.light-label', 'Light');
-    case 'system':
-      return t('shared.preferences.theme.system-label', 'System preference');
-    default:
-      return theme.name;
-  }
-}
+SharedPreferences.displayName = 'SharedPreferences';

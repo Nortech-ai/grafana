@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 
 import { selectors } from '@grafana/e2e-selectors';
 import { Trans, t } from '@grafana/i18n';
-import { Field, Combobox, Input, type ComboboxOption, Stack } from '@grafana/ui';
+import { Field, Combobox, Input, type ComboboxOption, Stack, FieldSet } from '@grafana/ui';
+import { useOptionsPaneReadOnly } from 'app/features/dashboard/components/PanelEditor/OptionsPaneReadOnlyContext';
 
 import { VariableLegend } from './VariableLegend';
 
@@ -11,6 +12,7 @@ interface SwitchVariableFormProps {
   disabledValue: string;
   onEnabledValueChange: (value: string) => void;
   onDisabledValueChange: (value: string) => void;
+  inline?: boolean;
 }
 
 const VALUE_PAIR_OPTIONS: Array<ComboboxOption<string>> = [
@@ -25,7 +27,9 @@ export function SwitchVariableForm({
   disabledValue,
   onEnabledValueChange,
   onDisabledValueChange,
+  inline,
 }: SwitchVariableFormProps) {
+  const readOnly = useOptionsPaneReadOnly();
   const currentValuePairType = getCurrentValuePairType(enabledValue, disabledValue);
   const [isCustomValuePairType, setIsCustomValuePairType] = useState(currentValuePairType === 'custom');
   const [enabledValueInvalid, setEnabledValueInvalid] = useState<boolean>(false);
@@ -87,15 +91,21 @@ export function SwitchVariableForm({
     }
   };
 
+  const fieldWidth = inline ? undefined : 30;
+  const Wrapper = inline ? Fragment : FieldSet;
+
   return (
-    <>
-      <VariableLegend>
-        <Trans i18nKey="dashboard-scene.switch-variable-form.switch-options">Switch options</Trans>
-      </VariableLegend>
+    <Wrapper>
+      {!inline && (
+        <VariableLegend>
+          <Trans i18nKey="dashboard-scene.switch-variable-form.switch-options">Switch options</Trans>
+        </VariableLegend>
+      )}
 
       <Stack gap={2} direction="column">
         <Field
           noMargin
+          disabled={readOnly ? true : undefined}
           label={t('dashboard-scene.switch-variable-form.value-pair-type', 'Value pair type')}
           description={t(
             'dashboard-scene.switch-variable-form.value-pair-type-description',
@@ -103,7 +113,7 @@ export function SwitchVariableForm({
           )}
         >
           <Combobox
-            width={40}
+            width={fieldWidth}
             value={isCustomValuePairType ? 'custom' : currentValuePairType}
             options={VALUE_PAIR_OPTIONS}
             onChange={onValuePairTypeChange}
@@ -116,6 +126,7 @@ export function SwitchVariableForm({
           <Stack gap={2} direction="column">
             <Field
               noMargin
+              disabled={readOnly ? true : undefined}
               label={t('dashboard-scene.switch-variable-form.enabled-value', 'Enabled value')}
               description={t(
                 'dashboard-scene.switch-variable-form.enabled-value-description',
@@ -125,7 +136,7 @@ export function SwitchVariableForm({
               invalid={enabledValueInvalid}
             >
               <Input
-                width={40}
+                width={fieldWidth}
                 defaultValue={enabledValue}
                 onChange={(event) => {
                   handleEnabledValueChange(event.currentTarget.value);
@@ -140,6 +151,7 @@ export function SwitchVariableForm({
 
             <Field
               noMargin
+              disabled={readOnly ? true : undefined}
               label={t('dashboard-scene.switch-variable-form.disabled-value', 'Disabled value')}
               description={t(
                 'dashboard-scene.switch-variable-form.disabled-value-description',
@@ -149,7 +161,7 @@ export function SwitchVariableForm({
               invalid={disabledValueInvalid}
             >
               <Input
-                width={40}
+                width={fieldWidth}
                 defaultValue={disabledValue}
                 onChange={(event) => handleDisabledValueChange(event.currentTarget.value)}
                 placeholder={t(
@@ -162,7 +174,7 @@ export function SwitchVariableForm({
           </Stack>
         )}
       </Stack>
-    </>
+    </Wrapper>
   );
 }
 

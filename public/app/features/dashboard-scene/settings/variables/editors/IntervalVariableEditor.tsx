@@ -1,13 +1,11 @@
 import { noop } from 'lodash';
-import { ChangeEvent, FormEvent } from 'react';
+import { type ChangeEvent, type FormEvent } from 'react';
 
-import { SelectableValue } from '@grafana/data';
-import { IntervalVariable, SceneVariable } from '@grafana/scenes';
+import { type SelectableValue } from '@grafana/data';
+import { IntervalVariable, type SceneVariable } from '@grafana/scenes';
 import { OptionsPaneItemDescriptor } from 'app/features/dashboard/components/PanelEditor/OptionsPaneItemDescriptor';
-import {
-  getIntervalsFromQueryString,
-  getIntervalsQueryFromNewIntervalModel,
-} from 'app/features/dashboard-scene/utils/utils';
+import { getIntervalsQueryFromNewIntervalModel } from 'app/features/dashboard-scene/utils/getIntervalsQueryFromNewIntervalModel';
+import { getIntervalsFromQueryString } from 'app/features/dashboard-scene/utils/utils';
 
 import { IntervalVariableForm } from '../components/IntervalVariableForm';
 

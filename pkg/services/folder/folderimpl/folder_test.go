@@ -3,20 +3,72 @@ package folderimpl
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log/slog"
+	"net/http"
 	"testing"
 
+	claims "github.com/grafana/authlib/types"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/selection"
 
+	"github.com/grafana/grafana/pkg/tests/testsuite"
+
+	folderv1 "github.com/grafana/grafana/apps/folder/pkg/apis/folder/v1"
+	"github.com/grafana/grafana/pkg/apimachinery/identity"
+	"github.com/grafana/grafana/pkg/apimachinery/utils"
+	"github.com/grafana/grafana/pkg/services/accesscontrol/actest"
+	"github.com/grafana/grafana/pkg/services/apiserver/client"
 	"github.com/grafana/grafana/pkg/services/folder"
 	"github.com/grafana/grafana/pkg/services/user"
+	"github.com/grafana/grafana/pkg/storage/unified/resource"
+	"github.com/grafana/grafana/pkg/storage/unified/resourcepb"
 )
+
+func TestMain(m *testing.M) {
+	testsuite.Run(m)
+}
 
 var orgID = int64(1)
 var noPermUsr = &user.SignedInUser{UserID: 1, OrgID: orgID, Permissions: map[int64]map[string][]string{}}
+
+func TestToFolderErrorStorageClassification(t *testing.T) {
+	for _, reason := range []string{string(metav1.StatusReasonForbidden), "", "CustomDenied"} {
+		t.Run("forbidden/"+reason, func(t *testing.T) {
+			result := &resourcepb.ErrorResult{Code: http.StatusForbidden, Reason: reason}
+			st, err := status.New(codes.PermissionDenied, "denied").WithDetails(result)
+			require.NoError(t, err)
+			for _, input := range []error{resource.ErrorFromResponse(result, nil), st.Err(), fmt.Errorf("search: %w", st.Err())} {
+				require.Same(t, folder.ErrAccessDenied, toFolderError(input))
+			}
+		})
+	}
+	t.Run("known non-forbidden reason", func(t *testing.T) {
+		result := &resourcepb.ErrorResult{Code: http.StatusForbidden, Reason: string(metav1.StatusReasonInvalid)}
+		st, err := status.New(codes.PermissionDenied, "denied").WithDetails(result)
+		require.NoError(t, err)
+		for _, input := range []error{resource.ErrorFromResponse(result, nil), st.Err(), fmt.Errorf("search: %w", st.Err())} {
+			require.Same(t, input, toFolderError(input))
+		}
+	})
+	t.Run("namespace mismatch", func(t *testing.T) {
+		require.Same(t, folder.ErrAccessDenied, toFolderError(claims.ErrNamespaceMismatch))
+	})
+	t.Run("wrapped namespace mismatch", func(t *testing.T) {
+		err := fmt.Errorf("search: %w", claims.ErrNamespaceMismatch)
+		require.Same(t, folder.ErrAccessDenied, toFolderError(err))
+	})
+	t.Run("ordinary error unchanged", func(t *testing.T) {
+		err := errors.New("connection refused")
+		require.Same(t, err, toFolderError(err))
+	})
+}
 
 func TestSupportBundle(t *testing.T) {
 	f := func(uid, parent string) *folder.Folder { return &folder.Folder{UID: uid, ParentUID: parent} }
@@ -122,6 +174,26 @@ func TestSplitFullpath(t *testing.T) {
 			input:    "folder\\/with\\/slashes/subfolder\\/with\\/slashes",
 			expected: []string{"folder/with/slashes", "subfolder/with/slashes"},
 		},
+		{
+			name:     "escaped backslash",
+			input:    "folder\\\\with/backslash",
+			expected: []string{"folder\\with", "backslash"},
+		},
+		{
+			name:     "unescaped backslash in title is preserved",
+			input:    "team\\ops",
+			expected: []string{"team\\ops"},
+		},
+		{
+			name:     "trailing backslash is preserved",
+			input:    "team\\",
+			expected: []string{"team\\"},
+		},
+		{
+			name:     "unescaped backslash preserved across a separator",
+			input:    "team\\ops/child",
+			expected: []string{"team\\ops", "child"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -132,50 +204,113 @@ func TestSplitFullpath(t *testing.T) {
 	}
 }
 
-func TestNestedFolderDeleteUsesCorrectStorage(t *testing.T) {
-	// This is a regression test for a bug where nestedFolderDelete was calling s.Get()
-	// (which goes through the API server/unified storage) instead of s.store.Get()
+func TestGetUIDFromLegacyID(t *testing.T) {
+	const orgID int64 = 1
 
-	ctx := context.Background()
-	tracer := noop.NewTracerProvider().Tracer("TestNestedFolderDeleteUsesCorrectStorage")
+	user := &user.SignedInUser{OrgID: orgID, UserID: 1}
+	ctx := identity.WithRequester(context.Background(), user)
 
-	testUID := "test-folder-uid"
-	testOrgID := int64(1)
-	testUser := &user.SignedInUser{UserID: 1, OrgID: testOrgID}
-
-	testFolder := &folder.Folder{
-		UID:   testUID,
-		OrgID: testOrgID,
-		Title: "Test Folder",
-	}
-
-	// Create fake stores - the direct store will have the folder, unified store will not
+	fakeK8s := new(client.MockK8sHandler)
 	store := folder.NewFakeStore()
-	store.ExpectedFolder = testFolder          // Get will return the folder
-	store.ExpectedFolders = []*folder.Folder{} // GetDescendants returns empty list
-	store.ExpectedError = nil                  // No errors
-
-	unifiedStore := folder.NewFakeStore()
-	unifiedStore.ExpectedFolder = nil                     // This store doesn't have the folder
-	unifiedStore.ExpectedError = folder.ErrFolderNotFound // Would return not found
-
-	// Set up the service with both stores
-	service := &Service{
-		store:        store,
-		unifiedStore: unifiedStore,
-		tracer:       tracer,
-		log:          slog.Default(),
+	store.ExpectedFolder = &folder.Folder{
+		UID:   "resolved-uid",
+		OrgID: orgID,
+		Title: "Resolved",
 	}
 
-	cmd := &folder.DeleteFolderCommand{
-		UID:          testUID,
-		OrgID:        testOrgID,
-		SignedInUser: testUser,
+	svc := &Service{
+		k8sclient:     fakeK8s,
+		unifiedStore:  store,
+		accessControl: actest.FakeAccessControl{ExpectedEvaluate: true},
+		tracer:        noop.NewTracerProvider().Tracer("test"),
 	}
 
-	descendants, err := service.nestedFolderDelete(ctx, cmd)
+	gvr := folderv1.FolderResourceInfo.GroupVersionResource()
+	searchReq := &resourcepb.ResourceSearchRequest{
+		ResultFormat: resourcepb.ResourceSearchRequest_FIELD_VALUES,
+		Options: &resourcepb.ListOptions{
+			Key: &resourcepb.ResourceKey{
+				Namespace: "default",
+				Group:     gvr.Group,
+				Resource:  gvr.Resource,
+			},
+			Fields: []*resourcepb.Requirement{},
+			Labels: []*resourcepb.Requirement{
+				{
+					Key:      utils.LabelKeyDeprecatedInternalID, // nolint:staticcheck
+					Operator: string(selection.In),
+					Values:   []string{"42"},
+				},
+			},
+		},
+		Limit: folderSearchLimit,
+	}
+	searchRes := &resourcepb.ResourceSearchResponse{
+		Results: &resourcepb.ResourceTable{
+			Columns: []*resourcepb.ResourceTableColumnDefinition{
+				{Name: resource.SEARCH_FIELD_FOLDER, Type: resourcepb.ResourceTableColumnDefinition_STRING},
+			},
+			Rows: []*resourcepb.ResourceTableRow{
+				{
+					Key: &resourcepb.ResourceKey{
+						Name:     "resolved-uid",
+						Resource: "folders",
+					},
+					Cells: [][]byte{[]byte("")},
+				},
+			},
+		},
+		TotalHits: 1,
+	}
 
-	require.NoError(t, err, "nestedFolderDelete should succeed")
-	assert.Empty(t, descendants, "Expected no descendants for this test")
-	assert.True(t, store.DeleteCalled, "store Delete should have been called")
+	fakeK8s.On("GetNamespace", orgID).Return("default").Maybe()
+	fakeK8s.On("Search", mock.Anything, orgID, searchReq).Return(searchRes, nil).Once()
+
+	uid, err := svc.getUIDFromLegacyID(ctx, orgID, 42)
+	require.NoError(t, err)
+	require.Equal(t, "resolved-uid", uid)
+	fakeK8s.AssertExpectations(t)
+}
+
+func TestFullpathRoundTrip(t *testing.T) {
+	tests := []struct {
+		name   string
+		titles []string
+	}{
+		{
+			name:   "plain titles",
+			titles: []string{"parent", "child"},
+		},
+		{
+			name:   "titles containing slashes",
+			titles: []string{"a/b", "c/d"},
+		},
+		{
+			name:   "title with backslash in middle",
+			titles: []string{"foo\\bar", "xyz"},
+		},
+		{
+			name:   "title ending in double backslash",
+			titles: []string{"team\\\\", "alerts"},
+		},
+		{
+			name:   "title ending in backslash",
+			titles: []string{"team\\", "alerts"},
+		},
+		{
+			name:   "single dangling backslash",
+			titles: []string{"\\"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parents := make([]*folder.Folder, len(tt.titles))
+			for i, title := range tt.titles {
+				parents[i] = &folder.Folder{Title: title, UID: fmt.Sprintf("uid-%d", i)}
+			}
+			fullpath, _ := computeFullPath(parents)
+			require.Equal(t, tt.titles, SplitFullpath(fullpath))
+		})
+	}
 }

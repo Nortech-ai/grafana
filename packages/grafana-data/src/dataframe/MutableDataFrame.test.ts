@@ -1,4 +1,4 @@
-import { DataFrameDTO, FieldType } from '../types/dataFrame';
+import { type DataFrameDTO, FieldType } from '../types/dataFrame';
 
 import { MutableDataFrame } from './MutableDataFrame';
 
@@ -63,5 +63,15 @@ describe('Apending DataFrame', () => {
     const copy = { ...frame } as MutableDataFrame;
     expect(keys).toContain('length');
     expect(copy.length).toEqual(frame.length);
+  });
+});
+
+describe('Cloning DataFrame', () => {
+  it('accepts a write to the derived length so generic object copiers do not throw', () => {
+    const clone = Object.create(MutableDataFrame.prototype);
+
+    expect(() => {
+      clone.length = 3;
+    }).not.toThrow();
   });
 });

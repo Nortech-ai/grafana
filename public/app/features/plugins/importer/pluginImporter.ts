@@ -1,31 +1,25 @@
 import {
   AppPlugin,
-  AppPluginMeta,
-  DataQuery,
-  DataSourceApi,
-  DataSourceJsonData,
+  type AppPluginMeta,
+  type DataQuery,
+  type DataSourceApi,
+  type DataSourceJsonData,
   DataSourcePlugin,
-  DataSourcePluginMeta,
-  PanelPlugin,
-  PanelPluginMeta,
+  type DataSourcePluginMeta,
+  type PanelPlugin,
+  type PanelPluginMeta,
   PluginLoadingStrategy,
-  PluginMeta,
+  type PluginMeta,
   throwIfAngular,
 } from '@grafana/data';
-import { config } from '@grafana/runtime';
-import { GenericDataSourcePlugin } from 'app/features/datasources/types';
+import { getLogger } from '@grafana/runtime/unstable';
+import { type GenericDataSourcePlugin } from 'app/features/datasources/types';
 import { getPanelPluginLoadError } from 'app/features/panel/components/PanelPluginError';
 
-import {
-  addedComponentsRegistry,
-  addedFunctionsRegistry,
-  addedLinksRegistry,
-  exposedComponentsRegistry,
-} from '../extensions/registry/setup';
-import { pluginsLogger } from '../utils';
+import { getPluginExtensionRegistries } from '../extensions/registry/setup';
 
 import { importPluginModule } from './importPluginModule';
-import { PluginImporter, PostImportStrategy, PreImportStrategy } from './types';
+import { type PluginImporter, type PostImportStrategy, type PreImportStrategy } from './types';
 
 const defaultPreImport: PreImportStrategy = (plugin) => {
   throwIfAngular(plugin);
@@ -38,6 +32,8 @@ const defaultPreImport: PreImportStrategy = (plugin) => {
     pluginId: plugin.id,
     moduleHash: plugin.moduleHash,
     translations: plugin.translations,
+    hasUpdate: plugin.hasUpdate,
+    pluginName: plugin.name,
   };
 
   return args;
@@ -98,14 +94,45 @@ const appPluginPostImport: PostImportStrategy<AppPlugin, AppPluginMeta> = async 
   plugin.meta = meta;
   plugin.setComponentsFromLegacyExports(pluginExports);
 
+  const { exposedComponentsRegistry, addedComponentsRegistry, addedFunctionsRegistry, addedLinksRegistry } =
+    await getPluginExtensionRegistries();
   exposedComponentsRegistry.register({ pluginId: meta.id, configs: plugin.exposedComponentConfigs || [] });
-  addedComponentsRegistry.register({ pluginId: meta.id, configs: plugin.addedComponentConfigs || [] });
+  addedComponentsRegistry.register({
+    pluginId: meta.id,
+    pluginMeta: meta,
+    configs: plugin.addedComponentConfigs || [],
+  });
   addedLinksRegistry.register({ pluginId: meta.id, configs: plugin.addedLinkConfigs || [] });
   addedFunctionsRegistry.register({ pluginId: meta.id, configs: plugin.addedFunctionConfigs || [] });
+  await handOverRestrictedApis(meta.id, plugin);
 
   pluginsCache.set(meta.id, plugin);
   return plugin;
 };
+
+/**
+ * Answers `AppPlugin.onRestrictedApis`: the restricted APIs the allow and block lists give `pluginId`, the id
+ * this module was loaded for. Loaded only for a plugin that asks, so others pay nothing for it.
+ */
+async function handOverRestrictedApis(pluginId: string, plugin: AppPlugin): Promise<void> {
+  // Optional: a plugin built against an older @grafana/data may export an AppPlugin without it.
+  const listeners = plugin.restrictedApisListeners ?? [];
+  if (listeners.length === 0) {
+    return;
+  }
+  const { getRestrictedGrafanaApisAtLoad } = await import('../components/restrictedGrafanaApis/restrictedGrafanaApis');
+  const apis = getRestrictedGrafanaApisAtLoad(pluginId);
+  for (const listener of listeners) {
+    try {
+      listener(apis);
+    } catch (error) {
+      // One plugin's listener failing must not fail its load.
+      getLogger('features.plugins').logError(error instanceof Error ? error : new Error(String(error)), {
+        pluginId,
+      });
+    }
+  }
+}
 
 const promisesCache: Map<string, Promise<PanelPlugin | GenericDataSourcePlugin | AppPlugin>> = new Map();
 
@@ -140,26 +167,28 @@ const importPlugin = <M extends PluginMeta, P extends PanelPlugin | GenericDataS
 ): Promise<P> => {
   const cached = getPluginFromCache<P>(meta.id);
   if (cached) {
-    pluginsLogger.logDebug(`Retrieving plugin from cache`, {
-      path: meta.module,
-      pluginId: meta.id,
-      pluginVersion: meta.info?.version ?? '',
-      expectedHash: meta.moduleHash ?? '',
-      loadingStrategy: meta.loadingStrategy ?? PluginLoadingStrategy.fetch,
-      sriChecksEnabled: String(Boolean(config.featureToggles.pluginsSriChecks)),
-    });
+    if (process.env.NODE_ENV !== 'test') {
+      getLogger('features.plugins').logDebug(`Retrieving plugin from cache`, {
+        path: meta.module,
+        pluginId: meta.id,
+        pluginVersion: meta.info?.version ?? '',
+        expectedHash: meta.moduleHash ?? '',
+        loadingStrategy: meta.loadingStrategy ?? PluginLoadingStrategy.fetch,
+      });
+    }
     return Promise.resolve(cached);
   }
 
   if (promisesCache.has(meta.id)) {
-    pluginsLogger.logDebug(`Retrieving plugin from inflight plugin load request`, {
-      path: meta.module,
-      pluginId: meta.id,
-      pluginVersion: meta.info?.version ?? '',
-      expectedHash: meta.moduleHash ?? '',
-      loadingStrategy: meta.loadingStrategy ?? PluginLoadingStrategy.fetch,
-      sriChecksEnabled: String(Boolean(config.featureToggles.pluginsSriChecks)),
-    });
+    if (process.env.NODE_ENV !== 'test') {
+      getLogger('features.plugins').logDebug(`Retrieving plugin from inflight plugin load request`, {
+        path: meta.module,
+        pluginId: meta.id,
+        pluginVersion: meta.info?.version ?? '',
+        expectedHash: meta.moduleHash ?? '',
+        loadingStrategy: meta.loadingStrategy ?? PluginLoadingStrategy.fetch,
+      });
+    }
     return getPromiseFromCache(meta);
   }
 

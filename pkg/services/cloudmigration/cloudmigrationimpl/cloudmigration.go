@@ -11,8 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -59,7 +59,7 @@ type Service struct {
 	cancelMutex sync.Mutex
 	cancelFunc  context.CancelFunc
 
-	isSyncSnapshotStatusFromGMSRunning int32
+	isSyncSnapshotStatusFromGMSRunning atomic.Int32
 
 	gmsClient     gmsclient.Client
 	objectStorage objectstorage.ObjectStorage
@@ -72,7 +72,7 @@ type Service struct {
 	pluginStore            pluginstore.Store
 	accessControl          accesscontrol.AccessControl
 	pluginSettingsService  pluginsettings.Service
-	secretsService         secrets.Service
+	secretsService         secrets.Service //nolint:staticcheck // SA1019: Legacy envelope encryption for single-tenant feature
 	kvStore                *kvstore.NamespacedKVStore
 	libraryElementsService libraryelements.Service
 	ngAlert                *ngalert.AlertNG
@@ -104,7 +104,7 @@ func ProvideService(
 	db db.DB,
 	dsService datasources.DataSourceService,
 	secretsStore secretskv.SecretsKVStore,
-	secretsService secrets.Service,
+	secretsService secrets.Service, //nolint:staticcheck // SA1019: Legacy envelope encryption for single-tenant feature
 	routeRegister routing.RouteRegister,
 	prom prometheus.Registerer,
 	tracer tracing.Tracer,
@@ -143,7 +143,7 @@ func ProvideService(
 		libraryElementsService: libraryElementsService,
 		ngAlert:                ngAlert,
 	}
-	s.api = api.RegisterApi(routeRegister, s, tracer, accessControl, cloudmigration.ResourceDependency)
+	s.api = api.RegisterApi(routeRegister, s, tracer, accessControl, cloudmigration.ResourceDependency(cfg.UnifiedAlerting.IsEnabled()))
 
 	httpClientS3, err := httpClientProvider.New()
 	if err != nil {
@@ -183,8 +183,7 @@ func ProvideService(
 	}
 
 	if err := prom.Register(s.metrics); err != nil {
-		var alreadyRegisterErr prometheus.AlreadyRegisteredError
-		if errors.As(err, &alreadyRegisterErr) {
+		if _, ok := errors.AsType[prometheus.AlreadyRegisteredError](err); ok {
 			s.log.Warn("cloud migration metrics already registered")
 		} else {
 			return s, fmt.Errorf("registering cloud migration metrics: %w", err)
@@ -491,7 +490,7 @@ func (s *Service) CreateSnapshot(ctx context.Context, signedInUser *user.SignedI
 	}
 
 	// query gms to establish new snapshot s.cfg.CloudMigration.StartSnapshotTimeout
-	initResp, err := s.gmsClient.StartSnapshot(ctx, *session)
+	initResp, err := s.gmsClient.StartSnapshot(ctx, *session, cloudmigration.EncryptionAlgo(s.cfg.CloudMigration.EncryptionAlgo))
 	if err != nil {
 		return nil, fmt.Errorf("initializing snapshot with GMS for session %s: %w", cmd.SessionUID, err)
 	}
@@ -542,7 +541,7 @@ func (s *Service) CreateSnapshot(ctx context.Context, signedInUser *user.SignedI
 
 		start := time.Now()
 
-		err := s.buildSnapshot(asyncCtx, signedInUser, initResp.MaxItemsPerPartition, initResp.Metadata, snapshot, cmd.ResourceTypes)
+		err := s.buildSnapshot(asyncCtx, signedInUser, initResp.MaxItemsPerPartition, initResp.Metadata, snapshot, cmd.ResourceTypes, initResp.Algo)
 		if err != nil {
 			asyncSpan.SetStatus(codes.Error, "error building snapshot")
 			asyncSpan.RecordError(err)
@@ -649,11 +648,11 @@ func (s *Service) syncSnapshotStatusFromGMSUntilDone(ctx context.Context, sessio
 	defer span.End()
 
 	// Ensure only one in-flight sync running
-	if !atomic.CompareAndSwapInt32(&s.isSyncSnapshotStatusFromGMSRunning, 0, 1) {
+	if !s.isSyncSnapshotStatusFromGMSRunning.CompareAndSwap(0, 1) {
 		s.log.Info("synchronize snapshot status already running", "sessionUID", session.UID, "snapshotUID", snapshot.UID)
 		return
 	}
-	defer atomic.StoreInt32(&s.isSyncSnapshotStatusFromGMSRunning, 0)
+	defer s.isSyncSnapshotStatusFromGMSRunning.Store(0)
 
 	if !snapshot.ShouldQueryGMS() {
 		return
@@ -884,7 +883,7 @@ func (s *Service) getLocalEventId(ctx context.Context) (string, error) {
 		return anonId, nil
 	}
 
-	anonId = uuid.NewString()
+	anonId = uuid.NewV4().String()
 
 	err = s.kvStore.Set(ctx, "anonymous_id", anonId)
 	if err != nil {

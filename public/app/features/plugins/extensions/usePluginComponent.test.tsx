@@ -1,27 +1,25 @@
 import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
-import type { JSX } from 'react';
+import userEvent from '@testing-library/user-event';
+import { type JSX, useState } from 'react';
 
-import { PluginContextProvider, PluginLoadingStrategy, PluginMeta, PluginType } from '@grafana/data';
-import { config } from '@grafana/runtime';
+import { type AppPluginConfig, PluginContextProvider, type PluginMeta, PluginType } from '@grafana/data';
 
 import { ExtensionRegistriesProvider } from './ExtensionRegistriesContext';
+import * as errors from './errors';
+import { isGrafanaDevMode } from './isGrafanaDevMode';
 import { log } from './logs/log';
 import { resetLogMock } from './logs/testUtils';
 import { AddedComponentsRegistry } from './registry/AddedComponentsRegistry';
 import { AddedFunctionsRegistry } from './registry/AddedFunctionsRegistry';
 import { AddedLinksRegistry } from './registry/AddedLinksRegistry';
 import { ExposedComponentsRegistry } from './registry/ExposedComponentsRegistry';
-import { PluginExtensionRegistries } from './registry/types';
+import { type PluginExtensionRegistries } from './registry/types';
+import { basicApp } from './test-fixtures/config.apps';
 import { useLoadAppPlugins } from './useLoadAppPlugins';
 import { usePluginComponent } from './usePluginComponent';
-import { isGrafanaDevMode } from './utils';
 
 jest.mock('./useLoadAppPlugins');
-jest.mock('./utils', () => ({
-  ...jest.requireActual('./utils'),
-
-  // Manually set the dev mode to false
-  // (to make sure that by default we are testing a production scneario)
+jest.mock('./isGrafanaDevMode', () => ({
   isGrafanaDevMode: jest.fn().mockReturnValue(false),
 }));
 
@@ -51,8 +49,7 @@ describe('usePluginComponent()', () => {
   let registries: PluginExtensionRegistries;
   let wrapper: ({ children }: { children: React.ReactNode }) => JSX.Element;
   let pluginMeta: PluginMeta;
-  const originalApps = config.apps;
-  const pluginId = 'myorg-extensions-app';
+  const pluginId = basicApp.id;
   const exposedComponentId = `${pluginId}/exposed-component/v1`;
   const exposedComponentConfig = {
     id: exposedComponentId,
@@ -61,39 +58,23 @@ describe('usePluginComponent()', () => {
     component: () => <div>Hello World</div>,
   };
   const appPluginConfig = {
-    id: pluginId,
-    path: '',
-    version: '',
-    preload: false,
-    angular: {
-      detected: false,
-      hideDeprecation: false,
-    },
-    loadingStrategy: PluginLoadingStrategy.fetch,
-    dependencies: {
-      grafanaVersion: '8.0.0',
-      plugins: [],
-      extensions: {
-        exposedComponents: [],
-      },
-    },
+    ...basicApp,
     extensions: {
-      addedLinks: [],
-      addedComponents: [],
-      addedFunctions: [],
+      ...basicApp.extensions,
       // This is necessary, so we can register exposed components to the registry during the tests
       // (Otherwise the registry would reject it in the imitated production mode)
       exposedComponents: [exposedComponentConfig],
-      extensionPoints: [],
     },
   };
+  let apps: AppPluginConfig[];
 
   beforeEach(() => {
+    apps = [appPluginConfig];
     registries = {
-      addedComponentsRegistry: new AddedComponentsRegistry(),
-      exposedComponentsRegistry: new ExposedComponentsRegistry(),
-      addedLinksRegistry: new AddedLinksRegistry(),
-      addedFunctionsRegistry: new AddedFunctionsRegistry(),
+      addedComponentsRegistry: new AddedComponentsRegistry(apps),
+      exposedComponentsRegistry: new ExposedComponentsRegistry(apps),
+      addedLinksRegistry: new AddedLinksRegistry(apps),
+      addedFunctionsRegistry: new AddedFunctionsRegistry(apps),
     };
     jest.mocked(useLoadAppPlugins).mockReturnValue({ isLoading: false });
     jest.mocked(isGrafanaDevMode).mockReturnValue(false);
@@ -135,17 +116,9 @@ describe('usePluginComponent()', () => {
       },
     };
 
-    config.apps = {
-      [pluginId]: appPluginConfig,
-    };
-
     wrapper = ({ children }: { children: React.ReactNode }) => (
       <ExtensionRegistriesProvider registries={registries}>{children}</ExtensionRegistriesProvider>
     );
-  });
-
-  afterEach(() => {
-    config.apps = originalApps;
   });
 
   it('should return null if there are no component exposed for the id', () => {
@@ -200,6 +173,69 @@ describe('usePluginComponent()', () => {
     });
 
     expect(await screen.findByText('Hello World')).toBeVisible();
+  });
+
+  it('preserves local edits when the consuming plugin context rerenders', async () => {
+    function Editor() {
+      const [draft, setDraft] = useState('');
+      return <input aria-label="Draft" value={draft} onChange={(event) => setDraft(event.target.value)} />;
+    }
+    registries.exposedComponentsRegistry.register({
+      pluginId,
+      configs: [{ ...exposedComponentConfig, component: Editor }],
+    });
+    function Consumer() {
+      const { component: Component } = usePluginComponent(exposedComponentId);
+      return Component && <Component />;
+    }
+    function Host() {
+      return (
+        <PluginContextProvider meta={pluginMeta}>
+          <ExtensionRegistriesProvider registries={registries}>
+            <Consumer />
+          </ExtensionRegistriesProvider>
+        </PluginContextProvider>
+      );
+    }
+    const { rerender } = render(<Host />);
+    await userEvent.setup().type(screen.getByRole('textbox', { name: 'Draft' }), 'Unsaved notebook edit');
+
+    rerender(<Host />);
+
+    expect(screen.getByRole('textbox', { name: 'Draft' })).toHaveValue('Unsaved notebook edit');
+  });
+
+  it('hides a mounted component when the consuming plugin removes its declared dependency', () => {
+    jest.mocked(isGrafanaDevMode).mockReturnValue(true);
+    registries.exposedComponentsRegistry.register({ pluginId, configs: [exposedComponentConfig] });
+    function Consumer() {
+      const { component: Component } = usePluginComponent(exposedComponentId);
+      return Component && <Component />;
+    }
+    function Host({ allowed }: { allowed: boolean }) {
+      return (
+        <PluginContextProvider
+          meta={{
+            ...pluginMeta,
+            dependencies: {
+              ...pluginMeta.dependencies!,
+              extensions: { exposedComponents: allowed ? [exposedComponentId] : [] },
+            },
+          }}
+        >
+          <ExtensionRegistriesProvider registries={registries}>
+            <Consumer />
+          </ExtensionRegistriesProvider>
+        </PluginContextProvider>
+      );
+    }
+    const { rerender } = render(<Host allowed />);
+    expect(screen.getByText('Hello World')).toBeVisible();
+
+    rerender(<Host allowed={false} />);
+
+    expect(screen.queryByText('Hello World')).not.toBeInTheDocument();
+    expect(log.error).toHaveBeenCalledWith(errors.EXPOSED_COMPONENT_DEPENDENCY_MISSING);
   });
 
   it('should only render the hook once', async () => {
@@ -335,7 +371,7 @@ describe('usePluginComponent()', () => {
   });
 
   it('should pass a writable copy of the props (in dev mode)', async () => {
-    config.buildInfo.env = 'development';
+    jest.mocked(isGrafanaDevMode).mockReturnValue(true);
 
     type Props = {
       a: {
@@ -383,7 +419,7 @@ describe('usePluginComponent()', () => {
 
     // Should log an error in dev mode
     expect(log.error).toHaveBeenCalledWith(
-      'Attempted to mutate object property "c" from extension with id myorg-extensions-app and version unknown',
+      'Attempted to mutate object property "c" from extension with id grafana-basic-app and version unknown',
       {
         stack: expect.any(String),
       }
@@ -391,7 +427,7 @@ describe('usePluginComponent()', () => {
   });
 
   it('should pass a writable copy of the props (in production mode)', async () => {
-    config.buildInfo.env = 'production';
+    jest.mocked(isGrafanaDevMode).mockReturnValue(false);
 
     type Props = {
       a: {
@@ -439,7 +475,7 @@ describe('usePluginComponent()', () => {
 
     // Should log a warning
     expect(log.warning).toHaveBeenCalledWith(
-      'Attempted to mutate object property "c" from extension with id myorg-extensions-app and version unknown',
+      'Attempted to mutate object property "c" from extension with id grafana-basic-app and version unknown',
       {
         stack: expect.any(String),
       }

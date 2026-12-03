@@ -1,18 +1,18 @@
-import { ReactNode } from 'react';
+import { type ReactNode } from 'react';
 import { act, getWrapper, renderHook, waitFor } from 'test/test-utils';
 
 import * as runtime from '@grafana/runtime';
 import { setupMockServer } from '@grafana/test-utils/server';
-import { getFolderFixtures } from '@grafana/test-utils/unstable';
+import { getFolderFixtures, setTestFlags } from '@grafana/test-utils/unstable';
 import { backendSrv } from 'app/core/services/backend_srv';
 import { ManagerKind } from 'app/features/apiserver/types';
 
-import { DashboardViewItem } from '../../../features/search/types';
+import { type DashboardViewItem } from '../../../features/search/types';
 
 import { useFoldersQuery } from './useFoldersQuery';
 import { getCustomRootFolderItem, getRootFolderItem } from './utils';
 
-const [_, { folderA, folderB, folderC }] = getFolderFixtures();
+const [_, { folderA, folderB, folderC, folderD }] = getFolderFixtures();
 
 runtime.setBackendSrv(backendSrv);
 setupMockServer();
@@ -23,34 +23,40 @@ const wrapper = ({ children }: { children: ReactNode }) => {
 };
 
 describe('useFoldersQuery', () => {
-  let configBackup: runtime.GrafanaBootConfig;
-
-  beforeAll(() => {
-    configBackup = { ...runtime.config };
-  });
-
-  afterAll(() => {
-    runtime.config.featureToggles = configBackup.featureToggles;
-  });
-
   describe.each([
     // foldersAppPlatformAPI enabled
     true,
     // foldersAppPlatformAPI disabled
     false,
   ])('foldersAppPlatformAPI feature toggle set to %s', (featureToggleState) => {
-    it('returns data using legacy api', async () => {
-      runtime.config.featureToggles.foldersAppPlatformAPI = featureToggleState;
+    beforeEach(() => {
+      setTestFlags({ foldersAppPlatformAPI: featureToggleState });
+    });
+
+    // The act wrap is needed because resetting fires OpenFeature events while the hook is mounted.
+    afterEach(async () => {
+      await act(async () => {
+        setTestFlags({});
+      });
+    });
+
+    it('returns data', async () => {
       const [_dashboardsContainer, ...items] = await testFn();
 
       const sortedItemTitles = items.map((item) => (item.item as DashboardViewItem).title).sort();
-      const expectedTitles = [folderA.item.title, folderB.item.title, folderC.item.title].sort();
+      const expectedTitles = [folderA.item.title, folderB.item.title, folderC.item.title, folderD.item.title];
+      if (featureToggleState) {
+        // In new API mode we create the "Shared with me" folder under the root folder in the front end so it's always
+        // present. In the legacy one I assume it came from backend and so isn't present if the fixtures don't include
+        // it
+        expectedTitles.push('Shared with me');
+      }
+      expectedTitles.sort();
 
       expect(sortedItemTitles).toEqual(expectedTitles);
     });
 
     it('uses custom root folder display name when rootFolderItem is provided', async () => {
-      runtime.config.featureToggles.foldersAppPlatformAPI = featureToggleState;
       const { result } = renderHook(
         () =>
           useFoldersQuery({
@@ -59,6 +65,7 @@ describe('useFoldersQuery', () => {
             rootFolderItem: getCustomRootFolderItem({
               title: 'Test Repo',
               managedBy: ManagerKind.Repo,
+              uid: '',
             }),
           }),
         { wrapper }
@@ -69,6 +76,7 @@ describe('useFoldersQuery', () => {
         getCustomRootFolderItem({
           title: 'Test Repo',
           managedBy: ManagerKind.Repo,
+          uid: '',
         })
       );
     });
@@ -95,8 +103,7 @@ async function testFn() {
   expect(result.current.isLoading).toBe(true);
 
   await waitFor(() => {
-    const withoutPaginationPlaceholders = result.current.items.filter((item) => item.item.kind !== 'ui');
-    return expect(withoutPaginationPlaceholders.length).toBeGreaterThan(1);
+    return expect(result.current.isLoading).toBe(false);
   });
 
   return result.current.items;

@@ -1,8 +1,8 @@
 import { css, cx } from '@emotion/css';
 import * as React from 'react';
-import { ReactNode, useState } from 'react';
+import { type ReactNode, useState } from 'react';
 
-import { DataQuery, DataSourceInstanceSettings, GrafanaTheme2 } from '@grafana/data';
+import { type DataQuery, type DataSourceInstanceSettings, type GrafanaTheme2 } from '@grafana/data';
 import { selectors } from '@grafana/e2e-selectors';
 import { Trans, t } from '@grafana/i18n';
 import { FieldValidationMessage, Icon, Input, useStyles2 } from '@grafana/ui';
@@ -89,10 +89,9 @@ export const QueryEditorRowHeader = <TQuery extends DataQuery>(props: Props<TQue
         {!hideRefId && !isEditing && (
           <button
             className={styles.queryNameWrapper}
-            aria-label={selectors.components.QueryEditorRow.title(query.refId)}
+            data-testid={selectors.components.QueryEditorRow.title(query.refId)}
             title={t('query.query-editor-row-header.query-name-div-title-edit-query-name', 'Edit query name')}
             onClick={onEditQuery}
-            data-testid="query-name-div"
             type="button"
           >
             <span className={styles.queryName}>{query.refId}</span>
@@ -164,6 +163,9 @@ const getStyles = (theme: GrafanaTheme2) => {
       overflow: 'hidden',
     }),
     queryNameWrapper: css({
+      // The name is one or two characters and it is what tells the rows apart, so it keeps its
+      // width. The data source picker beside it shrinks instead.
+      flexShrink: 0,
       display: 'flex',
       cursor: 'pointer',
       border: '1px solid transparent',
@@ -180,7 +182,7 @@ const getStyles = (theme: GrafanaTheme2) => {
       },
 
       '&:focus': {
-        border: `2px solid ${theme.colors.primary.border}`,
+        border: `2px solid ${theme.colors.accent.main}`,
       },
 
       '&:hover, &:focus': {
@@ -191,7 +193,7 @@ const getStyles = (theme: GrafanaTheme2) => {
     }),
     queryName: css({
       fontWeight: theme.typography.fontWeightMedium,
-      color: theme.colors.primary.text,
+      color: theme.colors.accent.text,
       cursor: 'pointer',
       overflow: 'hidden',
       marginLeft: theme.spacing(0.5),
@@ -208,6 +210,10 @@ const getStyles = (theme: GrafanaTheme2) => {
       margin: '-4px 0',
     }),
     collapsedText: css({
+      // The query name, the data source picker and this text share one flex row. A base width of
+      // zero keeps the text from taking width from the other two, so a long query gives up its own
+      // width and ends in an ellipsis.
+      flex: '1 1 0',
       fontWeight: theme.typography.fontWeightRegular,
       fontSize: theme.typography.bodySmall.fontSize,
       color: theme.colors.text.secondary,

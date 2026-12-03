@@ -1,14 +1,26 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { ComponentProps } from 'react';
+import { type ComponentProps } from 'react';
 
-import { ExploreLogsPanelState, LogsSortOrder, toUtc } from '@grafana/data';
+import { type ExploreLogsPanelState, LogsSortOrder, toUtc } from '@grafana/data';
 import { mockTransformationsRegistry, organizeFieldsTransformer } from '@grafana/data/internal';
-import { config } from '@grafana/runtime';
 
 import { extractFieldsTransformer } from '../../transformers/extractFields/extractFields';
 
 import { LogsTableWrap } from './LogsTableWrap';
 import { getMockLokiFrame, getMockLokiFrameDataPlane } from './utils/mocks';
+
+const useBooleanFlagValueMock = jest.fn((_: string, defaultValue: boolean) => defaultValue);
+
+const setBooleanFlags = (flags: Record<string, boolean>) => {
+  useBooleanFlagValueMock.mockImplementation((flag: string, defaultValue: boolean) => {
+    return Object.prototype.hasOwnProperty.call(flags, flag) ? flags[flag] : defaultValue;
+  });
+};
+
+jest.mock('@openfeature/react-sdk', () => ({
+  ...jest.requireActual('@openfeature/react-sdk'),
+  useBooleanFlagValue: (flag: string, defaultValue: boolean) => useBooleanFlagValueMock(flag, defaultValue),
+}));
 
 const getComponent = (partialProps?: Partial<ComponentProps<typeof LogsTableWrap>>) => {
   return (
@@ -36,6 +48,10 @@ const setup = (partialProps?: Partial<ComponentProps<typeof LogsTableWrap>>) => 
 };
 
 describe('LogsTableWrap', () => {
+  beforeEach(() => {
+    setBooleanFlags({});
+  });
+
   beforeAll(() => {
     const transformers = [extractFieldsTransformer, organizeFieldsTransformer];
     mockTransformationsRegistry(transformers);
@@ -52,7 +68,7 @@ describe('LogsTableWrap', () => {
   });
 
   it('should render 4 table rows (dataplane)', async () => {
-    config.featureToggles.lokiLogsDataplane = true;
+    setBooleanFlags({ lokiLogsDataplane: true });
     setup({ logsFrames: [getMockLokiFrameDataPlane()] });
 
     await waitFor(() => {
@@ -74,6 +90,7 @@ describe('LogsTableWrap', () => {
 
     expect.assertions(3);
 
+    await screen.findByRole('columnheader', { name: /Time/ });
     expect(screen.getByLabelText('app')).toBeInTheDocument();
 
     // Add a new column
@@ -104,7 +121,7 @@ describe('LogsTableWrap', () => {
   });
 
   it('search input should search matching columns', async () => {
-    config.featureToggles.lokiLogsDataplane = false;
+    setBooleanFlags({ lokiLogsDataplane: false });
     const updatePanelState = jest.fn() as (panelState: Partial<ExploreLogsPanelState>) => void;
     setup({
       panelState: {
@@ -113,6 +130,8 @@ describe('LogsTableWrap', () => {
       },
       updatePanelState: updatePanelState,
     });
+
+    expect(await screen.findByRole('columnheader', { name: /Time/ })).toBeInTheDocument();
 
     await waitFor(() => {
       expect(screen.getByLabelText('app')).toBeInTheDocument();
@@ -150,7 +169,7 @@ describe('LogsTableWrap', () => {
   });
 
   it('search input should search matching columns (dataplane)', async () => {
-    config.featureToggles.lokiLogsDataplane = true;
+    setBooleanFlags({ lokiLogsDataplane: true });
 
     const updatePanelState = jest.fn() as (panelState: Partial<ExploreLogsPanelState>) => void;
     setup({
@@ -158,6 +177,8 @@ describe('LogsTableWrap', () => {
       updatePanelState: updatePanelState,
       logsFrames: [getMockLokiFrameDataPlane()],
     });
+
+    expect(await screen.findByRole('columnheader', { name: /timestamp/ })).toBeInTheDocument();
 
     await waitFor(() => {
       expect(screen.getByLabelText('app')).toBeInTheDocument();

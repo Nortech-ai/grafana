@@ -1,27 +1,31 @@
 import { css } from '@emotion/css';
 import * as React from 'react';
-import { FieldErrors, FormProvider, SubmitErrorHandler, useForm } from 'react-hook-form';
+import { type FieldErrors, FormProvider, type SubmitErrorHandler, useForm } from 'react-hook-form';
 
-import { GrafanaTheme2 } from '@grafana/data';
+import { type GrafanaTheme2 } from '@grafana/data';
+import { selectors } from '@grafana/e2e-selectors';
 import { Trans, t } from '@grafana/i18n';
 import { isFetchError } from '@grafana/runtime';
-import { Alert, Button, Field, Input, LinkButton, Stack, useStyles2 } from '@grafana/ui';
+import { Alert, Box, Button, Field, Input, LinkButton, Stack, useStyles2 } from '@grafana/ui';
 import { useAppNotification } from 'app/core/copy/appNotification';
 import { useCleanup } from 'app/core/hooks/useCleanup';
 import { useValidateContactPoint } from 'app/features/alerting/unified/components/contact-points/useContactPoints';
 import { ManagePermissions } from 'app/features/alerting/unified/components/permissions/ManagePermissions';
 
-import { getMessageFromError } from '../../../../../../core/utils/errors';
-import { logError } from '../../../Analytics';
+import { logError, logWarning } from '../../../Analytics';
 import { isOnCallFetchError } from '../../../api/onCallApi';
 import { useControlledFieldArray } from '../../../hooks/useControlledFieldArray';
-import { ChannelValues, CommonSettingsComponentType, ReceiverFormValues } from '../../../types/receiver-form';
-import { makeAMLink } from '../../../utils/misc';
+import {
+  type ChannelValues,
+  type CommonSettingsComponentType,
+  type ReceiverFormValues,
+} from '../../../types/receiver-form';
+import { isClientFetchError, makeAMLink, stringifyErrorLike } from '../../../utils/misc';
 import { initialAsyncRequestState } from '../../../utils/redux';
 
 import { ChannelSubForm } from './ChannelSubForm';
 import { DeletedSubForm } from './fields/DeletedSubform';
-import { Notifier } from './notifiers';
+import { type Notifier } from './notifiers';
 import { normalizeFormValues } from './util';
 
 interface Props<R extends ChannelValues> {
@@ -42,6 +46,7 @@ interface Props<R extends ChannelValues> {
   showDefaultRouteWarning?: boolean;
   contactPointId?: string;
   canManagePermissions?: boolean;
+  canEditProtectedFields: boolean;
 }
 
 export function ReceiverForm<R extends ChannelValues>({
@@ -58,6 +63,7 @@ export function ReceiverForm<R extends ChannelValues>({
   showDefaultRouteWarning,
   contactPointId,
   canManagePermissions,
+  canEditProtectedFields,
 }: Props<R>) {
   const notifyApp = useAppNotification();
   const styles = useStyles2(getStyles);
@@ -66,13 +72,13 @@ export function ReceiverForm<R extends ChannelValues>({
   // normalize deprecated and new config values
   const normalizedConfig = normalizeFormValues(initialValues);
 
-  const defaultValues = normalizedConfig ?? {
+  const defaultValues: ReceiverFormValues<R> = normalizedConfig ?? {
     name: '',
     items: [
       {
         ...defaultItem,
         __id: String(Math.random()),
-      } as any,
+      },
     ],
   };
 
@@ -100,13 +106,20 @@ export function ReceiverForm<R extends ChannelValues>({
       });
     } catch (e) {
       if (e instanceof Error || isFetchError(e)) {
-        notifyApp.error('Failed to save the contact point', getErrorMessage(e));
+        const message = getErrorMessage(e);
+        notifyApp.error('Failed to save the contact point', message);
 
-        const error = new Error('Failed to save the contact point');
-        error.cause = e;
-        logError(error);
+        if (isClientFetchError(e)) {
+          logWarning('Failed to save the contact point', {
+            status: String(e.status),
+            message,
+          });
+        } else {
+          const error = new Error('Failed to save the contact point');
+          error.cause = e;
+          logError(error);
+        }
       }
-      throw e;
     }
   };
 
@@ -125,7 +138,7 @@ export function ReceiverForm<R extends ChannelValues>({
       )}
 
       <form onSubmit={handleSubmit(submitCallback, onInvalid)} className={styles.wrapper}>
-        <Stack justifyContent="space-between" alignItems="center">
+        <Stack justifyContent="space-between" alignItems="center" wrap="wrap">
           <h2 className={styles.heading}>
             {!isEditable && t('alerting.receiver-form.contact-point', 'Contact point')}
             {isEditable && initialValues && t('alerting.receiver-form.contact-point-update', 'Update contact point')}
@@ -143,26 +156,29 @@ export function ReceiverForm<R extends ChannelValues>({
             />
           )}
         </Stack>
-        <Field
-          label={t('alerting.receiver-form.label-name', 'Name')}
-          invalid={!!errors.name}
-          error={errors.name && errors.name.message}
-          required
-        >
-          <Input
-            readOnly={!isEditable}
-            id="name"
-            {...register('name', {
-              required: 'Name is required',
-              validate: async (value) => {
-                const existingValue = initialValues?.name;
-                return validateContactPointName(value, existingValue);
-              },
-            })}
-            width={39}
-            placeholder={t('alerting.receiver-form.name-placeholder-name', 'Name')}
-          />
-        </Field>
+        <Box width="100%" maxWidth={39}>
+          <Field
+            label={t('alerting.receiver-form.label-name', 'Name')}
+            invalid={!!errors.name}
+            error={errors.name && errors.name.message}
+            required
+            noMargin
+          >
+            <Input
+              readOnly={!isEditable}
+              id="name"
+              data-testid={selectors.pages.Alerting.ContactPointForm.nameInput}
+              {...register('name', {
+                required: 'Name is required',
+                validate: async (value) => {
+                  const existingValue = initialValues?.name;
+                  return validateContactPointName(value, existingValue);
+                },
+              })}
+              placeholder={t('alerting.receiver-form.name-placeholder-name', 'Name')}
+            />
+          </Field>
+        </Box>
         {fields.map((field, index) => {
           const pathPrefix = `items.${index}.` as const;
           if (field.__deleted) {
@@ -190,10 +206,12 @@ export function ReceiverForm<R extends ChannelValues>({
               onDelete={() => remove(index)}
               pathPrefix={pathPrefix}
               notifiers={notifiers}
-              errors={errors?.items?.[index] as FieldErrors<R>}
+              // eslint-disable-next-line @typescript-eslint/consistent-type-assertions
+              errors={errors?.items?.[index] as FieldErrors<R> | undefined}
               commonSettingsComponent={commonSettingsComponent}
               isEditable={isEditable}
               isTestable={isTestable}
+              canEditProtectedFields={canEditProtectedFields}
               customValidators={customValidators ? customValidators[field.type] : undefined}
             />
           );
@@ -208,30 +226,32 @@ export function ReceiverForm<R extends ChannelValues>({
             <Trans i18nKey="alerting.receiver-form.add-contact-point-integration">Add contact point integration</Trans>
           </Button>
         )}
-        <div className={styles.buttons}>
-          {isEditable && (
-            <>
-              {isSubmitting && (
-                <Button disabled={true} icon="spinner" variant="primary">
-                  <Trans i18nKey="alerting.receiver-form.saving">Saving...</Trans>
-                </Button>
-              )}
-              {!isSubmitting && (
-                <Button type="submit">
-                  <Trans i18nKey="alerting.receiver-form.save-contact-point">Save contact point</Trans>
-                </Button>
-              )}
-            </>
-          )}
-          <LinkButton
-            disabled={isSubmitting}
-            variant="secondary"
-            data-testid="cancel-button"
-            href={makeAMLink('/alerting/notifications', alertManagerSourceName)}
-          >
-            <Trans i18nKey="alerting.common.cancel">Cancel</Trans>
-          </LinkButton>
-        </div>
+        <Box marginTop={4}>
+          <Stack direction="row" wrap="wrap" gap={1}>
+            {isEditable && (
+              <>
+                {isSubmitting && (
+                  <Button disabled={true} icon="spinner" variant="primary">
+                    <Trans i18nKey="alerting.receiver-form.saving">Saving...</Trans>
+                  </Button>
+                )}
+                {!isSubmitting && (
+                  <Button type="submit" data-testid={selectors.pages.Alerting.ContactPointForm.saveButton}>
+                    <Trans i18nKey="alerting.receiver-form.save-contact-point">Save contact point</Trans>
+                  </Button>
+                )}
+              </>
+            )}
+            <LinkButton
+              disabled={isSubmitting}
+              variant="secondary"
+              data-testid="cancel-button"
+              href={makeAMLink('/alerting/notifications', alertManagerSourceName)}
+            >
+              <Trans i18nKey="alerting.common.cancel">Cancel</Trans>
+            </LinkButton>
+          </Stack>
+        </Box>
       </form>
     </FormProvider>
   );
@@ -241,22 +261,15 @@ const getStyles = (theme: GrafanaTheme2) => ({
   heading: css({
     margin: theme.spacing(2, 0, 3, 0),
   }),
-  buttons: css({
-    marginTop: theme.spacing(4),
-
-    '& > * + *': {
-      marginLeft: theme.spacing(1),
-    },
-  }),
   wrapper: css({
     maxWidth: `${theme.breakpoints.values.xl}px`,
   }),
 });
 
-function getErrorMessage(error: unknown) {
+export function getErrorMessage(error: unknown) {
   if (isOnCallFetchError(error)) {
     return error.data.detail;
   }
 
-  return getMessageFromError(error);
+  return stringifyErrorLike(error);
 }

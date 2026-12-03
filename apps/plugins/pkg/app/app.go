@@ -3,10 +3,11 @@ package app
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/grafana/grafana-app-sdk/app"
 	"github.com/grafana/grafana-app-sdk/k8s"
-	appsdkapiserver "github.com/grafana/grafana-app-sdk/k8s/apiserver"
+	"github.com/grafana/grafana-app-sdk/logging"
 	"github.com/grafana/grafana-app-sdk/operator"
 	"github.com/grafana/grafana-app-sdk/simple"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -14,12 +15,11 @@ import (
 	"k8s.io/apiserver/pkg/registry/generic"
 	"k8s.io/apiserver/pkg/registry/rest"
 	restclient "k8s.io/client-go/rest"
-	"k8s.io/klog/v2"
 
-	authlib "github.com/grafana/authlib/types"
 	pluginsappapis "github.com/grafana/grafana/apps/plugins/pkg/apis"
 	pluginsv0alpha1 "github.com/grafana/grafana/apps/plugins/pkg/apis/plugins/v0alpha1"
 	"github.com/grafana/grafana/apps/plugins/pkg/app/meta"
+	appsdkapiserver "github.com/grafana/grafana/pkg/apiserver/appsdk"
 )
 
 func New(cfg app.Config) (app.App, error) {
@@ -28,24 +28,25 @@ func New(cfg app.Config) (app.App, error) {
 		return nil, fmt.Errorf("invalid config type")
 	}
 
+	metaKind := simple.AppManagedKind{
+		Kind: pluginsv0alpha1.MetaKind(),
+	}
+	pluginKind := simple.AppManagedKind{
+		Kind: pluginsv0alpha1.PluginKind(),
+	}
+	logger := logging.DefaultLogger.With("app", "plugins.app")
+
 	simpleConfig := simple.AppConfig{
 		Name:       "plugins",
 		KubeConfig: cfg.KubeConfig,
 		InformerConfig: simple.AppInformerConfig{
 			InformerOptions: operator.InformerOptions{
 				ErrorHandler: func(ctx context.Context, err error) {
-					klog.ErrorS(err, "Informer processing error")
+					logger.Error("Child plugin informer failed", "error", err)
 				},
 			},
 		},
-		ManagedKinds: []simple.AppManagedKind{
-			{
-				Kind: pluginsv0alpha1.PluginKind(),
-			},
-			{
-				Kind: pluginsv0alpha1.PluginMetaKind(),
-			},
-		},
+		ManagedKinds: []simple.AppManagedKind{metaKind, pluginKind},
 	}
 
 	a, err := simple.NewApp(simpleConfig)
@@ -68,11 +69,23 @@ type PluginAppConfig struct {
 	MetaProviderManager *meta.ProviderManager
 }
 
-func ProvideAppInstaller(
-	metaProviderManager *meta.ProviderManager,
+type PluginAppInstallerConfig struct {
+	Logger              logging.Logger
+	Authorizer          authorizer.Authorizer
+	MetaProviderManager *meta.ProviderManager
+	// WrapPluginStorageAfterHooks, if non-nil, wraps the default
+	// PluginStorageAfterHookProvider (built around the resolved storage) with
+	// additional behavior, e.g. recording installs in an external system. Begin
+	// hooks always use the default provider so pre-commit storage mutations stay
+	// owned by this app.
+	WrapPluginStorageAfterHooks func(base PluginStorageAfterHookProvider) PluginStorageAfterHookProvider
+}
+
+func NewPluginsAppInstaller(
+	installerConfig PluginAppInstallerConfig,
 ) (*PluginAppInstaller, error) {
 	specificConfig := &PluginAppConfig{
-		MetaProviderManager: metaProviderManager,
+		MetaProviderManager: installerConfig.MetaProviderManager,
 	}
 	provider := simple.NewAppProvider(pluginsappapis.LocalManifest(), specificConfig, New)
 	appConfig := app.Config{
@@ -87,31 +100,28 @@ func ProvideAppInstaller(
 
 	appInstaller := &PluginAppInstaller{
 		AppInstaller: defaultInstaller,
-		metaManager:  metaProviderManager,
+		config:       installerConfig,
 		ready:        make(chan struct{}),
 	}
 	return appInstaller, nil
 }
 
-func (p *PluginAppInstaller) WithAccessChecker(access authlib.AccessChecker) *PluginAppInstaller {
-	p.access = access
-	return p
-}
-
 type PluginAppInstaller struct {
 	appsdkapiserver.AppInstaller
-	metaManager *meta.ProviderManager
-	access      authlib.AccessChecker
+	config PluginAppInstallerConfig
 
 	// restConfig is set during InitializeApp and used by the client factory
 	restConfig *restclient.Config
 	ready      chan struct{}
+	readyOnce  sync.Once
 }
 
 func (p *PluginAppInstaller) InitializeApp(restConfig restclient.Config) error {
 	if p.restConfig == nil {
 		p.restConfig = &restConfig
-		close(p.ready)
+		p.readyOnce.Do(func() {
+			close(p.ready)
+		})
 	}
 	return p.AppInstaller.InitializeApp(restConfig)
 }
@@ -137,46 +147,28 @@ func (p *PluginAppInstaller) InstallAPIs(
 		return client, nil
 	}
 
-	pluginMetaGVR := pluginsv0alpha1.PluginMetaKind().GroupVersionResource()
+	pluginMetaGVR := pluginsv0alpha1.MetaKind().GroupVersionResource()
+	pluginGVR := pluginsv0alpha1.PluginKind().GroupVersionResource()
 	replacedStorage := map[schema.GroupVersionResource]rest.Storage{
-		pluginMetaGVR: NewPluginMetaStorage(p.metaManager, clientFactory),
+		pluginMetaGVR: NewMetaStorage(p.config.Logger, p.config.MetaProviderManager, clientFactory),
+	}
+	wrappedStorage := map[schema.GroupVersionResource]func(rest.Storage) (rest.Storage, error){
+		pluginGVR: func(storage rest.Storage) (rest.Storage, error) {
+			return newPluginStorage(storage, p.config.Logger, p.config.MetaProviderManager, p.config.WrapPluginStorageAfterHooks)
+		},
 	}
 	wrappedServer := &customStorageWrapper{
 		wrapped: server,
 		replace: replacedStorage,
+		wrap:    wrappedStorage,
 	}
-	return p.AppInstaller.InstallAPIs(wrappedServer, restOptsGetter)
+	if err := p.AppInstaller.InstallAPIs(wrappedServer, restOptsGetter); err != nil {
+		return err
+	}
+	meta.AddCallerRequestMetrics(wrappedServer.RegisteredWebServices())
+	return nil
 }
 
 func (p *PluginAppInstaller) GetAuthorizer() authorizer.Authorizer {
-	if p.access == nil {
-		return nil
-	}
-
-	return authorizer.AuthorizerFunc(
-		func(ctx context.Context, a authorizer.Attributes) (decision authorizer.Decision, reason string, err error) {
-			info, ok := authlib.AuthInfoFrom(ctx)
-			if !ok {
-				return authorizer.DecisionDeny, "failed to get auth info", nil
-			}
-
-			res, err := p.access.Check(ctx, info, authlib.CheckRequest{
-				Verb:        a.GetVerb(),
-				Group:       a.GetAPIGroup(),
-				Resource:    a.GetResource(),
-				Name:        a.GetName(),
-				Namespace:   a.GetNamespace(),
-				Subresource: a.GetSubresource(),
-				Path:        a.GetPath(),
-			}, "")
-			if err != nil {
-				return authorizer.DecisionDeny, "failed to perform authorization", err
-			}
-
-			if !res.Allowed {
-				return authorizer.DecisionDeny, "permission denied", nil
-			}
-
-			return authorizer.DecisionAllow, "", nil
-		})
+	return p.config.Authorizer
 }

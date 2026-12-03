@@ -2,7 +2,6 @@ package state
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -20,6 +19,7 @@ import (
 	"github.com/grafana/grafana/pkg/infra/log"
 	"github.com/grafana/grafana/pkg/services/featuremgmt"
 	"github.com/grafana/grafana/pkg/services/ngalert/eval"
+	ngmetrics "github.com/grafana/grafana/pkg/services/ngalert/metrics"
 	"github.com/grafana/grafana/pkg/services/ngalert/models"
 	"github.com/grafana/grafana/pkg/services/screenshot"
 )
@@ -81,8 +81,8 @@ type State struct {
 	EvaluationDuration   time.Duration
 }
 
-func newState(ctx context.Context, log log.Logger, alertRule *models.AlertRule, result eval.Result, extraLabels data.Labels, externalURL *url.URL) *State {
-	lbs, annotations := expandAnnotationsAndLabels(ctx, log, alertRule, result, extraLabels, externalURL)
+func newState(ctx context.Context, log log.Logger, alertRule *models.AlertRule, result eval.Result, extraLabels data.Labels, externalURL *url.URL, maxLabelValueSize int, stateMetrics *ngmetrics.State) *State {
+	lbs, annotations := expandAnnotationsAndLabels(ctx, log, alertRule, result, extraLabels, externalURL, maxLabelValueSize, stateMetrics)
 
 	cacheID := lbs.Fingerprint()
 	// For new states, we set StartsAt & EndsAt to EvaluatedAt as this is the
@@ -249,8 +249,12 @@ func datasourceErrorInfo(err error, rule *models.AlertRule) (string, string) {
 	var utilError errutil.Error
 	if errors.As(err, &utilError) &&
 		(errors.Is(err, expr.QueryError) || errors.Is(err, expr.ConversionError)) {
+		refID, ok := utilError.PublicPayload["refId"].(string)
+		if !ok {
+			return "", ""
+		}
 		for _, next := range rule.Data {
-			if next.RefID == utilError.PublicPayload["refId"].(string) {
+			if next.RefID == refID {
 				return next.RefID, next.DatasourceUID
 			}
 		}
@@ -460,7 +464,7 @@ func resultAlerting(state *State, rule *models.AlertRule, result eval.Result, lo
 	}
 }
 
-func resultError(state *State, rule *models.AlertRule, result eval.Result, logger log.Logger) {
+func resultError(state *State, rule *models.AlertRule, result eval.Result, logger log.Logger, ignorePending bool) {
 	handlerStr := "resultError"
 
 	switch rule.ExecErrState {
@@ -471,30 +475,40 @@ func resultError(state *State, rule *models.AlertRule, result eval.Result, logge
 		state.Error = result.Error
 		state.addErrorInfoToAnnotations(result.Error, rule)
 	case models.ErrorErrState:
-		if state.State == eval.Error {
+		switch state.State {
+		case eval.Error:
+			// Already in Error state, maintain it.
 			prevEndsAt := state.EndsAt
 			state.Error = result.Error
 			state.Maintain(rule.IntervalSeconds, result.EvaluatedAt)
-			logger.Debug("Keeping state",
-				"state",
-				state.State,
-				"previous_ends_at",
-				prevEndsAt,
-				"next_ends_at",
-				state.EndsAt)
-		} else {
+			logger.Debug("Keeping state", "state", state.State, "previous_ends_at", prevEndsAt, "next_ends_at", state.EndsAt)
+
+		case eval.Pending:
+			if result.EvaluatedAt.Sub(state.StartsAt) >= rule.For {
+				// 'For' duration exceeded. Transition to Error.
+				nextEndsAt := nextEndsTime(rule.IntervalSeconds, result.EvaluatedAt)
+				logger.Debug("Changing state", "previous_state", state.State, "next_state", eval.Error, "previous_ends_at", state.EndsAt, "next_ends_at", nextEndsAt)
+				state.SetError(result.Error, result.EvaluatedAt, nextEndsAt)
+			} else {
+				// Still pending. Maintain and update the Error field.
+				prevEndsAt := state.EndsAt
+				state.Error = result.Error
+				state.Maintain(rule.IntervalSeconds, result.EvaluatedAt)
+				logger.Debug("Keeping state", "state", state.State, "previous_ends_at", prevEndsAt, "next_ends_at", state.EndsAt)
+			}
+		default:
+			// First occurrence of Error.
 			nextEndsAt := nextEndsTime(rule.IntervalSeconds, result.EvaluatedAt)
-			// This is the first occurrence of an error
-			logger.Debug("Changing state",
-				"previous_state",
-				state.State,
-				"next_state",
-				eval.Error,
-				"previous_ends_at",
-				state.EndsAt,
-				"next_ends_at",
-				nextEndsAt)
-			state.SetError(result.Error, result.EvaluatedAt, nextEndsAt)
+			if !ignorePending && state.State != eval.Recovering && rule.For > 0 {
+				// Set to Pending if there's a 'for' duration specified. Skip if Recovering.
+				logger.Debug("Changing state", "previous_state", state.State, "next_state", eval.Pending, "previous_ends_at", state.EndsAt, "next_ends_at", nextEndsAt)
+				state.SetPending(models.StateReasonError, result.EvaluatedAt, nextEndsAt)
+				state.Error = result.Error
+			} else {
+				// No 'for' duration or Recovering. Transition directly to Error.
+				logger.Debug("Changing state", "previous_state", state.State, "next_state", eval.Error, "previous_ends_at", state.EndsAt, "next_ends_at", nextEndsAt)
+				state.SetError(result.Error, result.EvaluatedAt, nextEndsAt)
+			}
 		}
 		// TODO: always add annotations
 		if result.Error != nil {
@@ -515,7 +529,7 @@ func resultError(state *State, rule *models.AlertRule, result eval.Result, logge
 	}
 }
 
-func resultNoData(state *State, rule *models.AlertRule, result eval.Result, logger log.Logger) {
+func resultNoData(state *State, rule *models.AlertRule, result eval.Result, logger log.Logger, ignorePending bool) {
 	handlerStr := "resultNoData"
 
 	switch rule.NoDataState {
@@ -523,7 +537,9 @@ func resultNoData(state *State, rule *models.AlertRule, result eval.Result, logg
 		logger.Debug("Execution no data state is Alerting", "handler", "resultAlerting", "previous_handler", handlerStr)
 		resultAlerting(state, rule, result, logger, models.StateReasonNoData)
 	case models.NoData:
-		if state.State == eval.NoData {
+		switch state.State {
+		case eval.NoData:
+			// Already in NoData state. Maintain it.
 			prevEndsAt := state.EndsAt
 			state.Maintain(rule.IntervalSeconds, result.EvaluatedAt)
 			logger.Debug("Keeping state",
@@ -533,19 +549,31 @@ func resultNoData(state *State, rule *models.AlertRule, result eval.Result, logg
 				prevEndsAt,
 				"next_ends_at",
 				state.EndsAt)
-		} else {
-			// This is the first occurrence of no data
+		case eval.Pending:
+			if result.EvaluatedAt.Sub(state.StartsAt) >= rule.For {
+				// 'For' duration exceeded. Transition to NoData.
+				nextEndsAt := nextEndsTime(rule.IntervalSeconds, result.EvaluatedAt)
+				logger.Debug("Changing state", "previous_state", state.State, "next_state", eval.NoData, "previous_ends_at", state.EndsAt, "next_ends_at", nextEndsAt)
+				state.SetNoData("", result.EvaluatedAt, nextEndsAt)
+			} else {
+				// Still pending, maintain.
+				prevEndsAt := state.EndsAt
+				state.Error = nil
+				state.Maintain(rule.IntervalSeconds, result.EvaluatedAt)
+				logger.Debug("Keeping state", "state", state.State, "previous_ends_at", prevEndsAt, "next_ends_at", state.EndsAt)
+			}
+		default:
+			// First occurrence of NoData.
 			nextEndsAt := nextEndsTime(rule.IntervalSeconds, result.EvaluatedAt)
-			logger.Debug("Changing state",
-				"previous_state",
-				state.State,
-				"next_state",
-				eval.NoData,
-				"previous_ends_at",
-				state.EndsAt,
-				"next_ends_at",
-				nextEndsAt)
-			state.SetNoData("", result.EvaluatedAt, nextEndsAt)
+			if !ignorePending && state.State != eval.Recovering && rule.For > 0 {
+				// Set to Pending if there's a 'for' duration specified. Skip if Recovering.
+				logger.Debug("Changing state", "previous_state", state.State, "next_state", eval.Pending, "previous_ends_at", state.EndsAt, "next_ends_at", nextEndsAt)
+				state.SetPending(models.StateReasonNoData, result.EvaluatedAt, nextEndsAt)
+			} else {
+				// No 'for' duration or Recovering. Transition directly to NoData.
+				logger.Debug("Changing state", "previous_state", state.State, "next_state", eval.NoData, "previous_ends_at", state.EndsAt, "next_ends_at", nextEndsAt)
+				state.SetNoData("", result.EvaluatedAt, nextEndsAt)
+			}
 		}
 	case models.OK:
 		logger.Debug("Execution no data state is Normal", "handler", "resultNormal", "previous_handler", handlerStr)
@@ -765,14 +793,8 @@ func GetRuleExtraLabels(l log.Logger, rule *models.AlertRule, folderTitle string
 		extraLabels[models.FolderTitleLabel] = folderTitle
 	}
 
-	if len(rule.NotificationSettings) > 0 {
-		// Notification settings are defined as a slice to workaround xorm behavior.
-		// Any items past the first should not exist so we ignore them.
-		if len(rule.NotificationSettings) > 1 {
-			ignored, _ := json.Marshal(rule.NotificationSettings[1:])
-			l.Error("Detected multiple notification settings, which is not supported. Only the first will be applied", "ignored_settings", string(ignored))
-		}
-		return mergeLabels(extraLabels, rule.NotificationSettings[0].ToLabels(features))
+	if rule.NotificationSettings != nil {
+		maps.Copy(extraLabels, rule.NotificationSettings.ToLabels(features))
 	}
 	return extraLabels
 }
@@ -807,7 +829,7 @@ func patch(newState, existingState *State, result eval.Result) {
 	}
 }
 
-func (a *State) transition(alertRule *models.AlertRule, result eval.Result, extraAnnotations data.Labels, logger log.Logger, takeImageFn takeImageFn) StateTransition {
+func (a *State) transition(alertRule *models.AlertRule, result eval.Result, extraAnnotations data.Labels, logger log.Logger, takeImageFn takeImageFn, ignorePendingForNoDataAndError bool) StateTransition {
 	a.LastEvaluationTime = result.EvaluatedAt
 	a.EvaluationDuration = result.EvaluationDuration
 	a.SetNextValues(result)
@@ -833,10 +855,10 @@ func (a *State) transition(alertRule *models.AlertRule, result eval.Result, extr
 		resultAlerting(a, alertRule, result, logger, "")
 	case eval.Error:
 		logger.Debug("Setting next state", "handler", "resultError")
-		resultError(a, alertRule, result, logger)
+		resultError(a, alertRule, result, logger, ignorePendingForNoDataAndError)
 	case eval.NoData:
 		logger.Debug("Setting next state", "handler", "resultNoData")
-		resultNoData(a, alertRule, result, logger)
+		resultNoData(a, alertRule, result, logger, ignorePendingForNoDataAndError)
 	case eval.Pending,
 		eval.Recovering: // we do not emit results with these states
 		logger.Debug("Ignoring set next state", "state", result.State)
@@ -854,7 +876,7 @@ func (a *State) transition(alertRule *models.AlertRule, result eval.Result, extr
 	// Set Resolved property so the scheduler knows to send a postable alert
 	// to Alertmanager.
 	newlyResolved := false
-	if oldState == eval.Alerting && a.State == eval.Normal || oldState == eval.Recovering && a.State == eval.Normal {
+	if a.State == eval.Normal && (oldState == eval.Alerting || oldState == eval.Error || oldState == eval.NoData || oldState == eval.Recovering) {
 		a.ResolvedAt = &result.EvaluatedAt
 		newlyResolved = true
 	} else if a.State != eval.Normal && a.State != eval.Pending { // Retain the last resolved time for Normal->Normal and Normal->Pending.
@@ -868,9 +890,7 @@ func (a *State) transition(alertRule *models.AlertRule, result eval.Result, extr
 		}
 	}
 
-	for key, val := range extraAnnotations {
-		a.Annotations[key] = val
-	}
+	maps.Copy(a.Annotations, extraAnnotations)
 
 	nextState := StateTransition{
 		State:               a,

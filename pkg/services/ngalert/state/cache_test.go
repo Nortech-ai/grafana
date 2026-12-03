@@ -5,16 +5,19 @@ import (
 	"context"
 	"errors"
 	"math/rand"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
-	"github.com/grafana/grafana-plugin-sdk-go/data"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
+	"github.com/grafana/grafana-plugin-sdk-go/data"
 	"github.com/grafana/grafana/pkg/infra/log"
 	"github.com/grafana/grafana/pkg/services/ngalert/eval"
+	"github.com/grafana/grafana/pkg/services/ngalert/metrics"
 	"github.com/grafana/grafana/pkg/services/ngalert/models"
 	"github.com/grafana/grafana/pkg/services/ngalert/state/template"
 	"github.com/grafana/grafana/pkg/util"
@@ -114,6 +117,72 @@ func Test_expand(t *testing.T) {
 		var expandErr template.ExpandError
 		require.True(t, errors.As(err, &expandErr))
 		require.EqualError(t, expandErr, "failed to expand template '{{- $labels := .Labels -}}{{- $values := .Values -}}{{- $value := .Value -}}The instance has been down for {{ $value minutes, please check the instance is online': error parsing template __alert_test: template: __alert_test:1: function \"minutes\" not defined")
+	})
+
+	t.Run("templated label key is not expanded", func(t *testing.T) {
+		templatedKey := `{{ with (index $labels "instance") }}key-{{.}}{{ end }}`
+		original := map[string]string{templatedKey: "{{ $labels.instance }}"}
+		data := template.Data{Labels: map[string]string{"instance": "host1"}}
+
+		results, err := expand(ctx, logger, "test", original, data, nil, time.Now())
+		require.NoError(t, err)
+		require.Equal(t, map[string]string{templatedKey: "host1"}, results)
+	})
+
+	t.Run("empty label key uses fallback key", func(t *testing.T) {
+		original := map[string]string{"": "value"}
+
+		results, err := expand(ctx, logger, "test", original, template.Data{}, nil, time.Now())
+		require.NoError(t, err)
+		require.Equal(t, map[string]string{emptyLabelKeyPrefix: "value"}, results)
+	})
+}
+
+func Test_expandAnnotationsAndLabels_sizeCap(t *testing.T) {
+	ctx := context.Background()
+	logger := log.NewNopLogger()
+	result := eval.Result{Instance: data.Labels{}, EvaluatedAt: time.Now()}
+
+	newRule := func() *models.AlertRule {
+		return models.RuleGen.With(
+			models.RuleMuts.WithLabels(data.Labels{"big": strings.Repeat("a", 20)}),
+			models.RuleMuts.WithAnnotations(data.Labels{"summary": strings.Repeat("b", 20)}),
+		).GenerateRef()
+	}
+
+	t.Run("values within the cap are untouched", func(t *testing.T) {
+		lbs, anns := expandAnnotationsAndLabels(ctx, logger, newRule(), result, nil, nil, 100, nil)
+		require.Equal(t, strings.Repeat("a", 20), lbs["big"])
+		require.Equal(t, strings.Repeat("b", 20), anns["summary"])
+	})
+
+	t.Run("oversized values are truncated and counted per kind", func(t *testing.T) {
+		reg := prometheus.NewPedanticRegistry()
+		stateMetrics := metrics.NewStateMetrics(reg)
+
+		lbs, anns := expandAnnotationsAndLabels(ctx, logger, newRule(), result, nil, nil, 10, stateMetrics)
+
+		require.Len(t, lbs["big"], 10)
+		require.Len(t, anns["summary"], 10)
+		require.Equal(t, float64(1), testutil.ToFloat64(stateMetrics.TruncatedStrings.WithLabelValues("label")))
+		require.Equal(t, float64(1), testutil.ToFloat64(stateMetrics.TruncatedStrings.WithLabelValues("annotation")))
+	})
+
+	t.Run("non-positive cap disables the clamp", func(t *testing.T) {
+		lbs, anns := expandAnnotationsAndLabels(ctx, logger, newRule(), result, nil, nil, 0, nil)
+		require.Equal(t, strings.Repeat("a", 20), lbs["big"])
+		require.Equal(t, strings.Repeat("b", 20), anns["summary"])
+	})
+
+	t.Run("truncation does not split a multi-byte rune", func(t *testing.T) {
+		rule := models.RuleGen.With(
+			models.RuleMuts.WithLabels(data.Labels{"emoji": strings.Repeat("é", 10)}), // 2 bytes each
+		).GenerateRef()
+
+		lbs, _ := expandAnnotationsAndLabels(ctx, logger, rule, result, nil, nil, 5, nil)
+
+		require.LessOrEqual(t, len(lbs["emoji"]), 5)
+		require.True(t, utf8.ValidString(lbs["emoji"]))
 	})
 }
 
@@ -325,8 +394,201 @@ func TestCacheMetricsDebounce(t *testing.T) {
 	})
 }
 
-func randomSate(ruleKey models.AlertRuleKey) State {
-	return State{
+func TestCache_GetAlertInstances(t *testing.T) {
+	ruleKey := models.AlertRuleKey{
+		OrgID: 1,
+		UID:   "rule-uid",
+	}
+
+	testCases := []struct {
+		name   string
+		states []*State
+	}{
+		{
+			name:   "returns empty slice when cache is empty",
+			states: nil,
+		},
+		{
+			name:   "returns alert instances",
+			states: []*State{randomState(ruleKey), randomState(ruleKey)},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := newCache()
+			for _, state := range tc.states {
+				cache.set(state)
+			}
+
+			instances := cache.GetAlertInstances()
+
+			require.Len(t, instances, len(tc.states))
+
+			expected := make([]models.AlertInstance, 0, len(tc.states))
+			for _, state := range tc.states {
+				key, err := state.GetAlertInstanceKey()
+				require.NoError(t, err)
+				var lastError string
+				if state.Error != nil {
+					lastError = state.Error.Error()
+				}
+				var lastResult models.LastResult
+				if state.LatestResult != nil {
+					lastResult = models.LastResult{
+						Values:    state.LatestResult.Values,
+						Condition: state.LatestResult.Condition,
+					}
+				}
+				expected = append(expected, models.AlertInstance{
+					AlertInstanceKey:   key,
+					Labels:             models.InstanceLabels(state.Labels),
+					Annotations:        state.Annotations,
+					CurrentState:       models.InstanceStateType(state.State.String()),
+					CurrentReason:      state.StateReason,
+					LastEvalTime:       state.LastEvaluationTime,
+					CurrentStateSince:  state.StartsAt,
+					CurrentStateEnd:    state.EndsAt,
+					FiredAt:            state.FiredAt,
+					ResolvedAt:         state.ResolvedAt,
+					LastSentAt:         state.LastSentAt,
+					ResultFingerprint:  state.ResultFingerprint.String(),
+					EvaluationDuration: state.EvaluationDuration,
+					LastError:          lastError,
+					LastResult:         lastResult,
+				})
+			}
+
+			require.ElementsMatch(t, expected, instances)
+		})
+	}
+}
+
+func TestCache_reset(t *testing.T) {
+	orgID := int64(1)
+
+	testCases := []struct {
+		name          string
+		setup         func(c *cache)
+		expectedOrg1  int
+		expectedOrg2  int
+		expectedTotal int
+	}{
+		{
+			name:          "clears empty cache",
+			setup:         func(c *cache) {},
+			expectedOrg1:  0,
+			expectedOrg2:  0,
+			expectedTotal: 0,
+		},
+		{
+			name: "clears single org states",
+			setup: func(c *cache) {
+				c.set(&State{OrgID: orgID, AlertRuleUID: "rule1", CacheID: data.Fingerprint(1), State: eval.Alerting})
+				c.set(&State{OrgID: orgID, AlertRuleUID: "rule1", CacheID: data.Fingerprint(2), State: eval.Pending})
+			},
+			expectedOrg1:  0,
+			expectedOrg2:  0,
+			expectedTotal: 0,
+		},
+		{
+			name: "clears multiple org states",
+			setup: func(c *cache) {
+				c.set(&State{OrgID: orgID, AlertRuleUID: "rule1", CacheID: data.Fingerprint(1), State: eval.Alerting})
+				c.set(&State{OrgID: orgID, AlertRuleUID: "rule2", CacheID: data.Fingerprint(2), State: eval.Normal})
+				c.set(&State{OrgID: 2, AlertRuleUID: "rule3", CacheID: data.Fingerprint(3), State: eval.Error})
+			},
+			expectedOrg1:  0,
+			expectedOrg2:  0,
+			expectedTotal: 0,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := newCache()
+			tc.setup(cache)
+
+			cache.reset()
+
+			require.Len(t, cache.getAll(orgID), tc.expectedOrg1)
+			require.Len(t, cache.getAll(2), tc.expectedOrg2)
+			require.Len(t, cache.GetAlertInstances(), tc.expectedTotal)
+		})
+	}
+
+	t.Run("resets metrics state counts and lastUpdate", func(t *testing.T) {
+		cache := newCache()
+		cache.set(&State{OrgID: orgID, AlertRuleUID: "rule1", CacheID: data.Fingerprint(1), State: eval.Alerting})
+		cache.updateMetrics()
+
+		cache.metrics.mtx.RLock()
+		require.NotNil(t, cache.metrics.stateCounts)
+		require.False(t, cache.metrics.lastUpdate.IsZero())
+		cache.metrics.mtx.RUnlock()
+
+		cache.reset()
+
+		cache.metrics.mtx.RLock()
+		require.Nil(t, cache.metrics.stateCounts)
+		require.True(t, cache.metrics.lastUpdate.IsZero())
+		cache.metrics.mtx.RUnlock()
+	})
+
+	t.Run("cache is usable after reset", func(t *testing.T) {
+		cache := newCache()
+		cache.set(&State{OrgID: orgID, AlertRuleUID: "rule1", CacheID: data.Fingerprint(1), State: eval.Alerting})
+
+		cache.reset()
+
+		newState := &State{OrgID: orgID, AlertRuleUID: "rule2", CacheID: data.Fingerprint(2), State: eval.Pending}
+		cache.set(newState)
+
+		states := cache.getAll(orgID)
+		require.Len(t, states, 1)
+		require.Equal(t, newState, states[0])
+	})
+
+	t.Run("metrics can be recalculated after reset", func(t *testing.T) {
+		reg := prometheus.NewPedanticRegistry()
+		cache := newCache()
+		cache.set(&State{OrgID: orgID, AlertRuleUID: "rule1", CacheID: data.Fingerprint(1), State: eval.Alerting})
+		cache.set(&State{OrgID: orgID, AlertRuleUID: "rule1", CacheID: data.Fingerprint(2), State: eval.Alerting})
+		cache.RegisterMetrics(reg)
+
+		expectedBefore := `
+			# HELP grafana_alerting_alerts How many alerts by state are in the scheduler.
+			# TYPE grafana_alerting_alerts gauge
+			grafana_alerting_alerts{state="alerting"} 2
+			grafana_alerting_alerts{state="error"} 0
+			grafana_alerting_alerts{state="nodata"} 0
+			grafana_alerting_alerts{state="normal"} 0
+			grafana_alerting_alerts{state="pending"} 0
+			grafana_alerting_alerts{state="recovering"} 0
+		`
+		err := testutil.GatherAndCompare(reg, bytes.NewBufferString(expectedBefore), "grafana_alerting_alerts")
+		require.NoError(t, err)
+
+		cache.reset()
+		cache.set(&State{OrgID: orgID, AlertRuleUID: "rule1", CacheID: data.Fingerprint(3), State: eval.Pending})
+
+		expectedAfter := `
+			# HELP grafana_alerting_alerts How many alerts by state are in the scheduler.
+			# TYPE grafana_alerting_alerts gauge
+			grafana_alerting_alerts{state="alerting"} 0
+			grafana_alerting_alerts{state="error"} 0
+			grafana_alerting_alerts{state="nodata"} 0
+			grafana_alerting_alerts{state="normal"} 0
+			grafana_alerting_alerts{state="pending"} 1
+			grafana_alerting_alerts{state="recovering"} 0
+		`
+		err = testutil.GatherAndCompare(reg, bytes.NewBufferString(expectedAfter), "grafana_alerting_alerts")
+		require.NoError(t, err)
+	})
+}
+
+func randomState(ruleKey models.AlertRuleKey) *State {
+	return &State{
 		OrgID:             ruleKey.OrgID,
 		AlertRuleUID:      ruleKey.UID,
 		CacheID:           data.Fingerprint(rand.Int63()),
@@ -353,8 +615,8 @@ func randomSate(ruleKey models.AlertRuleKey) State {
 		},
 		StartsAt:             randomTimeInPast(),
 		EndsAt:               randomTimeInFuture(),
-		ResolvedAt:           util.Pointer(randomTimeInPast()),
-		LastSentAt:           util.Pointer(randomTimeInPast()),
+		ResolvedAt:           new(randomTimeInPast()),
+		LastSentAt:           new(randomTimeInPast()),
 		LastEvaluationString: util.GenerateShortUID(),
 		LastEvaluationTime:   randomTimeInPast(),
 		EvaluationDuration:   time.Duration(6000),

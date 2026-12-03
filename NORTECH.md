@@ -1,7 +1,8 @@
 # NORTECH Grafana fork
 
-This repository is our custom Grafana fork. It keeps the upstream Grafana codebase, but adds a small set of
-NORTECH-specific changes for plugin distribution, frontend branding, and proxy behavior.
+This fork is based on Grafana **13.3.2**. It adds NORTECH plugin distribution and frontend branding.
+Grafana 13.3.2 handles empty datasource proxy routes upstream. The cloud datasource uses an empty route
+to forward requests with its configured headers.
 
 Before you begin, ensure you have the following:
 
@@ -12,12 +13,8 @@ Before you begin, ensure you have the following:
 
 ## What is customized
 
-This fork currently includes three main changes:
-
-- **Plugin installation:** The Docker build and runtime plugin installation flow supports both standard Grafana
-  marketplace plugins and NORTECH-owned plugins.
-- **Frontend customization:** The frontend reads custom NORTECH environment variables for branding and UI customization.
-- **Datasource proxy fix:** The datasource proxy layer includes a small NORTECH-specific fix.
+The Alpine and Ubuntu images install NORTECH plugins and Grafana marketplace plugins. Both Grafana
+HTML entry points read the same NORTECH branding settings, including the frontend service used by 13.3.2.
 
 ## Plugin installation behavior
 
@@ -29,7 +26,11 @@ The image build supports two plugin sources:
   `nortech-cloud-datasource` or `nortech-edge-datasource`.
 
 When `NORTECH_PLUGINS` is set, the custom install script downloads the latest release asset for each plugin from GitHub.
-To do that, it also requires `NORTECH_GITHUB_TOKEN`, which must have permission to fetch release assets.
+Export `NORTECH_GITHUB_TOKEN` with read access to those releases. The Make targets pass it to BuildKit as a secret.
+For a direct Docker build with private plugins, pass `--secret id=NORTECH_GITHUB_TOKEN,env=NORTECH_GITHUB_TOKEN`.
+For a direct build without the token, pass `--build-arg NORTECH_PLUGINS=` to keep that build in a separate cache entry.
+Add `--no-cache-filter final-alpine` to refresh private plugins when a new release is available.
+The runtime installer also accepts the exported variable.
 
 ## Frontend customization
 
@@ -58,7 +59,13 @@ Local auth is expected to come from auth proxy headers. Use a browser extension 
 
 ## Build the Docker image
 
-To build the Docker image, use the following command:
+For a native local build with the unsigned datasource mounted separately at runtime, run
+
+```sh
+GF_INSTALL_PLUGINS= NORTECH_PLUGINS= make build-docker-full DOCKER_BUILD_ARGS=--load DOCKER_IMAGE=nortech/grafana:13.3.2-test
+```
+
+To publish the AMD64 and ARM64 images to `registry.apps.nor.tech/grafana:latest`, run
 
 ```sh
 make build-docker-full
@@ -71,8 +78,9 @@ Set these environment variables before you run the build:
   want installed by default.
 - **`NORTECH_GITHUB_TOKEN`:** GitHub token with permission to fetch release assets for the NORTECH plugins.
 
-{{< admonition type="warning" >}} `depot` builds currently fail because of an issue on the Depot side. Use the standard
-`make build-docker-full` flow until that issue is resolved. {{< /admonition >}}
+Full images include Grafana's catalog plugins for the target architecture. The edge datasource uses
+the bundled PostgreSQL plugin for its TimescaleDB queries, including when a provisioned datasource
+uses the legacy `postgres` type. Use the full image for edge installations.
 
 ## Useful references
 

@@ -254,7 +254,7 @@ resource "grafana_contact_point" "contact_point_2b661702215368fe" {
 
   webhook {
     disable_resolve_message = true
-    url                     = "http://localhost"
+    url                     = "grafana://noop"
     http_method             = "PUT"
     max_alerts              = 2
     authorization_scheme    = "basic"
@@ -305,10 +305,15 @@ resource "grafana_contact_point" "contact_point_2b661702215368fe" {
         }
       }
     }
+
+    payload {
+      template = ""
+    }
   }
 
   wecom {
     disable_resolve_message = true
+    endpoint_url            = "http://localhost/test-endpointUrl"
     url                     = "[REDACTED]"
     secret                  = "[REDACTED]"
     agent_id                = "test-agent_id"

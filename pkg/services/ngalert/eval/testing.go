@@ -1,6 +1,7 @@
 package eval
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"time"
@@ -23,7 +24,7 @@ func RandomState() State {
 
 func GenerateResults(count int, generator func() Result) Results {
 	var result = make(Results, 0, count)
-	for i := 0; i < count; i++ {
+	for range count {
 		result = append(result, generator())
 	}
 	return result
@@ -90,6 +91,6 @@ type FakeLoadedMetricsReader struct {
 	fingerprints map[data.Fingerprint]struct{}
 }
 
-func (f FakeLoadedMetricsReader) Read() map[data.Fingerprint]struct{} {
+func (f FakeLoadedMetricsReader) Read(_ context.Context) map[data.Fingerprint]struct{} {
 	return f.fingerprints
 }

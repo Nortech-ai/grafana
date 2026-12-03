@@ -22,30 +22,6 @@
   },
   "basePath": "/api",
   "paths": {
-    "/access-control/assignments/search": {
-      "post": {
-        "description": "Returns the result of the search through access-control role assignments.\n\nYou need to have a permission with action `teams.roles:read` on scope `teams:*`\nand a permission with action `users.roles:read` on scope `users:*`.",
-        "tags": [
-          "enterprise"
-        ],
-        "summary": "Debug permissions.",
-        "operationId": "searchResult",
-        "responses": {
-          "200": {
-            "$ref": "#/responses/searchResultResponse"
-          },
-          "400": {
-            "$ref": "#/responses/badRequestError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      }
-    },
     "/access-control/roles": {
       "get": {
         "description": "Gets all existing roles. The response contains all global and organization local roles, for the organization which user is signed in.\n\nYou need to have a permission with action `roles:read` and scope `roles:*`.\n\nThe `delegatable` flag reduces the set of roles to only those for which the signed-in user has permissions to assign.",
@@ -64,6 +40,12 @@
           {
             "type": "boolean",
             "name": "includeHidden",
+            "in": "query"
+          },
+          {
+            "type": "integer",
+            "format": "int64",
+            "name": "targetOrgId",
             "in": "query"
           }
         ],
@@ -143,7 +125,7 @@
         }
       },
       "put": {
-        "description": "You need to have a permission with action `roles:write` and scope `permissions:type:delegate`. `permissions:type:delegate` scope ensures that users can only create custom roles with the same, or a subset of permissions which the user has.",
+        "description": "You need to have a permission with action `roles:write` and scope `permissions:type:delegate`. `permissions:type:delegate` scope ensures that users can only update custom roles with permissions which the user has.",
         "tags": [
           "access_control",
           "enterprise"
@@ -185,7 +167,7 @@
         }
       },
       "delete": {
-        "description": "Delete a role with the given UID, and it’s permissions. If the role is assigned to a built-in role, the deletion operation will fail, unless force query param is set to true, and in that case all assignments will also be deleted.\n\nYou need to have a permission with action `roles:delete` and scope `permissions:type:delegate`. `permissions:type:delegate` scope ensures that users can only delete a custom role with the same, or a subset of permissions which the user has. For example, if a user does not have required permissions for creating users, they won’t be able to delete a custom role which allows to do that.",
+        "description": "Delete a role with the given UID, and it’s permissions. If the role is assigned to a built-in role, the deletion operation will fail, unless force query param is set to true, and in that case all assignments will also be deleted.\n\nYou need to have a permission with action `roles:delete` and scope `permissions:type:delegate`.",
         "tags": [
           "access_control",
           "enterprise"
@@ -374,6 +356,12 @@
             "name": "teamId",
             "in": "path",
             "required": true
+          },
+          {
+            "type": "integer",
+            "format": "int64",
+            "name": "targetOrgId",
+            "in": "query"
           }
         ],
         "responses": {
@@ -392,7 +380,7 @@
         }
       },
       "put": {
-        "description": "You need to have a permission with action `teams.roles:add` and `teams.roles:remove` and scope `permissions:type:delegate` for each.",
+        "description": "You need to have a permission with action `teams.roles:add` and `teams.roles:remove` and scope `permissions:type:delegate` for each. The delegate scope is required for permissions on roles being added.",
         "tags": [
           "access_control",
           "enterprise"
@@ -414,6 +402,12 @@
             "schema": {
               "$ref": "#/definitions/SetTeamRolesCommand"
             }
+          },
+          {
+            "type": "integer",
+            "format": "int64",
+            "name": "targetOrgId",
+            "in": "query"
           }
         ],
         "responses": {
@@ -572,6 +566,17 @@
             "name": "userId",
             "in": "path",
             "required": true
+          },
+          {
+            "type": "boolean",
+            "name": "includeHidden",
+            "in": "query"
+          },
+          {
+            "type": "integer",
+            "format": "int64",
+            "name": "targetOrgId",
+            "in": "query"
           }
         ],
         "responses": {
@@ -590,7 +595,7 @@
         }
       },
       "put": {
-        "description": "Update the user’s role assignments to match the provided set of UIDs. This will remove any assigned roles that aren’t in the request and add roles that are in the set but are not already assigned to the user.\nRoles mapped through group attribute sync are not impacted.\nIf you want to add or remove a single role, consider using Add a user role assignment or Remove a user role assignment instead.\n\nYou need to have a permission with action `users.roles:add` and `users.roles:remove` and scope `permissions:type:delegate` for each. `permissions:type:delegate`  scope ensures that users can only assign or unassign roles which have same, or a subset of permissions which the user has. For example, if a user does not have required permissions for creating users, they won’t be able to assign or unassign a role which will allow to do that. This is done to prevent escalation of privileges.",
+        "description": "Update the user’s role assignments to match the provided set of UIDs. This will remove any assigned roles that aren’t in the request and add roles that are in the set but are not already assigned to the user.\nRoles mapped through group attribute sync are not impacted.\nIf you want to add or remove a single role, consider using Add a user role assignment or Remove a user role assignment instead.\n\nYou need to have a permission with action `users.roles:add` and `users.roles:remove` and scope `permissions:type:delegate` for each. The delegate scope is required for permissions on roles being added.",
         "tags": [
           "access_control",
           "enterprise"
@@ -612,6 +617,12 @@
             "name": "userId",
             "in": "path",
             "required": true
+          },
+          {
+            "type": "integer",
+            "format": "int64",
+            "name": "targetOrgId",
+            "in": "query"
           }
         ],
         "responses": {
@@ -675,7 +686,7 @@
     },
     "/access-control/users/{userId}/roles/{roleUID}": {
       "delete": {
-        "description": "Revoke a role from a user. For bulk updates consider Set user role assignments.\n\nYou need to have a permission with action `users.roles:remove` and scope `permissions:type:delegate`. `permissions:type:delegate` scope ensures that users can only unassign roles which have same, or a subset of permissions which the user has. For example, if a user does not have required permissions for creating users, they won’t be able to unassign a role which will allow to do that. This is done to prevent escalation of privileges.",
+        "description": "Revoke a role from a user. For bulk updates consider Set user role assignments.\n\nYou need to have a permission with action `users.roles:remove` and scope `permissions:type:delegate`.",
         "tags": [
           "access_control",
           "enterprise"
@@ -1028,11 +1039,6 @@
     },
     "/admin/ldap/reload": {
       "post": {
-        "security": [
-          {
-            "basic": []
-          }
-        ],
         "description": "If you are running Grafana Enterprise and have Fine-grained access control enabled, you need to have a permission with action `ldap.config:reload`.",
         "tags": [
           "admin_ldap"
@@ -1040,28 +1046,19 @@
         "summary": "Reloads the LDAP configuration.",
         "operationId": "reloadLDAPCfg",
         "responses": {
-          "200": {
-            "$ref": "#/responses/okResponse"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
+          "410": {
+            "$ref": "#/responses/goneError"
           }
-        }
-      }
-    },
-    "/admin/ldap/status": {
-      "get": {
+        },
         "security": [
           {
             "basic": []
           }
-        ],
+        ]
+      }
+    },
+    "/admin/ldap/status": {
+      "get": {
         "description": "If you are running Grafana Enterprise and have Fine-grained access control enabled, you need to have a permission with action `ldap.status:read`.",
         "tags": [
           "admin_ldap"
@@ -1081,16 +1078,16 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
-      }
-    },
-    "/admin/ldap/sync/{user_id}": {
-      "post": {
+        },
         "security": [
           {
             "basic": []
           }
-        ],
+        ]
+      }
+    },
+    "/admin/ldap/sync/{user_id}": {
+      "post": {
         "description": "If you are running Grafana Enterprise and have Fine-grained access control enabled, you need to have a permission with action `ldap.user:sync`.",
         "tags": [
           "admin_ldap"
@@ -1119,16 +1116,16 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
-      }
-    },
-    "/admin/ldap/{user_name}": {
-      "get": {
+        },
         "security": [
           {
             "basic": []
           }
-        ],
+        ]
+      }
+    },
+    "/admin/ldap/{user_name}": {
+      "get": {
         "description": "If you are running Grafana Enterprise and have Fine-grained access control enabled, you need to have a permission with action `ldap.user:read`.",
         "tags": [
           "admin_ldap"
@@ -1156,7 +1153,12 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
+        },
+        "security": [
+          {
+            "basic": []
+          }
+        ]
       }
     },
     "/admin/provisioning/access-control/reload": {
@@ -1183,11 +1185,6 @@
     },
     "/admin/provisioning/dashboards/reload": {
       "post": {
-        "security": [
-          {
-            "basic": []
-          }
-        ],
         "description": "Reloads the provisioning config files for dashboards again. It won’t return until the new provisioned entities are already stored in the database. In case of dashboards, it will stop polling for changes in dashboard files and then restart it with new configurations after returning.\nIf you are running Grafana Enterprise and have Fine-grained access control enabled, you need to have a permission with action `provisioning:reload` and scope `provisioners:dashboards`.",
         "tags": [
           "admin_provisioning"
@@ -1207,16 +1204,16 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
-      }
-    },
-    "/admin/provisioning/datasources/reload": {
-      "post": {
+        },
         "security": [
           {
             "basic": []
           }
-        ],
+        ]
+      }
+    },
+    "/admin/provisioning/datasources/reload": {
+      "post": {
         "description": "Reloads the provisioning config files for datasources again. It won’t return until the new provisioned entities are already stored in the database. In case of dashboards, it will stop polling for changes in dashboard files and then restart it with new configurations after returning.\nIf you are running Grafana Enterprise and have Fine-grained access control enabled, you need to have a permission with action `provisioning:reload` and scope `provisioners:datasources`.",
         "tags": [
           "admin_provisioning"
@@ -1236,16 +1233,16 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
-      }
-    },
-    "/admin/provisioning/plugins/reload": {
-      "post": {
+        },
         "security": [
           {
             "basic": []
           }
-        ],
+        ]
+      }
+    },
+    "/admin/provisioning/plugins/reload": {
+      "post": {
         "description": "Reloads the provisioning config files for plugins again. It won’t return until the new provisioned entities are already stored in the database. In case of dashboards, it will stop polling for changes in dashboard files and then restart it with new configurations after returning.\nIf you are running Grafana Enterprise and have Fine-grained access control enabled, you need to have a permission with action `provisioning:reload` and scope `provisioners:plugin`.",
         "tags": [
           "admin_provisioning"
@@ -1265,16 +1262,16 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
-      }
-    },
-    "/admin/settings": {
-      "get": {
+        },
         "security": [
           {
             "basic": []
           }
-        ],
+        ]
+      }
+    },
+    "/admin/settings": {
+      "get": {
         "description": "If you are running Grafana Enterprise and have Fine-grained access control enabled, you need to have a permission with action `settings:read` and scopes: `settings:*`, `settings:auth.saml:` and `settings:auth.saml:enabled` (property level).",
         "tags": [
           "admin"
@@ -1291,7 +1288,12 @@
           "403": {
             "$ref": "#/responses/forbiddenError"
           }
-        }
+        },
+        "security": [
+          {
+            "basic": []
+          }
+        ]
       }
     },
     "/admin/stats": {
@@ -1320,11 +1322,6 @@
     },
     "/admin/users": {
       "post": {
-        "security": [
-          {
-            "basic": []
-          }
-        ],
         "description": "If you are running Grafana Enterprise and have Fine-grained access control enabled, you need to have a permission with action `users:create`.\nNote that OrgId is an optional parameter that can be used to assign a new user to a different organization when `auto_assign_org` is set to `true`.",
         "tags": [
           "admin_users"
@@ -1360,16 +1357,16 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
-      }
-    },
-    "/admin/users/{user_id}": {
-      "delete": {
+        },
         "security": [
           {
             "basic": []
           }
-        ],
+        ]
+      }
+    },
+    "/admin/users/{user_id}": {
+      "delete": {
         "description": "If you are running Grafana Enterprise and have Fine-grained access control enabled, you need to have a permission with action `users:delete` and scope `global.users:*`.",
         "tags": [
           "admin_users"
@@ -1401,16 +1398,16 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
-      }
-    },
-    "/admin/users/{user_id}/auth-tokens": {
-      "get": {
+        },
         "security": [
           {
             "basic": []
           }
-        ],
+        ]
+      }
+    },
+    "/admin/users/{user_id}/auth-tokens": {
+      "get": {
         "description": "If you are running Grafana Enterprise and have Fine-grained access control enabled, you need to have a permission with action `users.authtoken:list` and scope `global.users:*`.",
         "tags": [
           "admin_users"
@@ -1439,16 +1436,16 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
-      }
-    },
-    "/admin/users/{user_id}/disable": {
-      "post": {
+        },
         "security": [
           {
             "basic": []
           }
-        ],
+        ]
+      }
+    },
+    "/admin/users/{user_id}/disable": {
+      "post": {
         "description": "If you are running Grafana Enterprise and have Fine-grained access control enabled, you need to have a permission with action `users:disable` and scope `global.users:1` (userIDScope).",
         "tags": [
           "admin_users"
@@ -1480,16 +1477,16 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
-      }
-    },
-    "/admin/users/{user_id}/enable": {
-      "post": {
+        },
         "security": [
           {
             "basic": []
           }
-        ],
+        ]
+      }
+    },
+    "/admin/users/{user_id}/enable": {
+      "post": {
         "description": "If you are running Grafana Enterprise and have Fine-grained access control enabled, you need to have a permission with action `users:enable` and scope `global.users:1` (userIDScope).",
         "tags": [
           "admin_users"
@@ -1521,16 +1518,16 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
-      }
-    },
-    "/admin/users/{user_id}/logout": {
-      "post": {
+        },
         "security": [
           {
             "basic": []
           }
-        ],
+        ]
+      }
+    },
+    "/admin/users/{user_id}/logout": {
+      "post": {
         "description": "If you are running Grafana Enterprise and have Fine-grained access control enabled, you need to have a permission with action `users.logout` and scope `global.users:*`.",
         "tags": [
           "admin_users"
@@ -1565,16 +1562,16 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
-      }
-    },
-    "/admin/users/{user_id}/password": {
-      "put": {
+        },
         "security": [
           {
             "basic": []
           }
-        ],
+        ]
+      }
+    },
+    "/admin/users/{user_id}/password": {
+      "put": {
         "description": "If you are running Grafana Enterprise and have Fine-grained access control enabled, you need to have a permission with action `users.password:update` and scope `global.users:*`.",
         "tags": [
           "admin_users"
@@ -1614,7 +1611,12 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
+        },
+        "security": [
+          {
+            "basic": []
+          }
+        ]
       }
     },
     "/admin/users/{user_id}/permissions": {
@@ -1663,11 +1665,6 @@
     },
     "/admin/users/{user_id}/quotas": {
       "get": {
-        "security": [
-          {
-            "basic": []
-          }
-        ],
         "description": "If you are running Grafana Enterprise and have Fine-grained access control enabled, you need to have a permission with action `users.quotas:list` and scope `global.users:1` (userIDScope).",
         "tags": [
           "quota",
@@ -1700,16 +1697,16 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
-      }
-    },
-    "/admin/users/{user_id}/quotas/{quota_target}": {
-      "put": {
+        },
         "security": [
           {
             "basic": []
           }
-        ],
+        ]
+      }
+    },
+    "/admin/users/{user_id}/quotas/{quota_target}": {
+      "put": {
         "description": "If you are running Grafana Enterprise and have Fine-grained access control enabled, you need to have a permission with action `users.quotas:update` and scope `global.users:1` (userIDScope).",
         "tags": [
           "quota",
@@ -1756,16 +1753,16 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
-      }
-    },
-    "/admin/users/{user_id}/revoke-auth-token": {
-      "post": {
+        },
         "security": [
           {
             "basic": []
           }
-        ],
+        ]
+      }
+    },
+    "/admin/users/{user_id}/revoke-auth-token": {
+      "post": {
         "description": "Revokes the given auth token (device) for the user. User of issued auth token (device) will no longer be logged in and will be required to authenticate again upon next activity.\nIf you are running Grafana Enterprise and have Fine-grained access control enabled, you need to have a permission with action `users.authtoken:update` and scope `global.users:*`.",
         "tags": [
           "admin_users"
@@ -1808,7 +1805,12 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
+        },
+        "security": [
+          {
+            "basic": []
+          }
+        ]
       }
     },
     "/annotations": {
@@ -1839,6 +1841,12 @@
             "format": "int64",
             "description": "Limit response to annotations created by specific user.",
             "name": "userId",
+            "in": "query"
+          },
+          {
+            "type": "string",
+            "description": "Limit response to annotations created by a specific user, identified by UID.",
+            "name": "userUID",
             "in": "query"
           },
           {
@@ -1897,7 +1905,7 @@
               "annotation"
             ],
             "type": "string",
-            "description": "Return alerts or user created annotations",
+            "description": "Return alerts or user created annotations\nDescription:\n- `alert`\n- `annotation`",
             "name": "type",
             "in": "query"
           },
@@ -3356,12 +3364,13 @@
     },
     "/dashboards/db": {
       "post": {
-        "description": "Creates a new dashboard or updates an existing dashboard.\nNote: This endpoint is not intended for creating folders, use `POST /api/folders` for that.",
+        "description": "Creates a new dashboard or updates an existing dashboard.\nNote: This endpoint is not intended for creating folders, use `POST /api/folders` for that.\n\nUse: /apis/dashboard.grafana.app/v1/namespaces/{ns}/dashboards",
         "tags": [
           "dashboards"
         ],
         "summary": "Create / Update dashboard",
         "operationId": "postDashboard",
+        "deprecated": true,
         "parameters": [
           {
             "name": "Body",
@@ -3402,185 +3411,18 @@
     },
     "/dashboards/home": {
       "get": {
+        "description": "NOTE: the home dashboard is configured in preferences.  This API will be removed in G13",
         "tags": [
           "dashboards"
         ],
-        "summary": "Get home dashboard.",
         "operationId": "getHomeDashboard",
+        "deprecated": true,
         "responses": {
           "200": {
             "$ref": "#/responses/getHomeDashboardResponse"
           },
           "401": {
             "$ref": "#/responses/unauthorisedError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      }
-    },
-    "/dashboards/id/{DashboardID}/permissions": {
-      "get": {
-        "description": "Please refer to [updated API](#/dashboards/getDashboardPermissionsListByUID) instead",
-        "tags": [
-          "dashboards",
-          "permissions"
-        ],
-        "summary": "Gets all existing permissions for the given dashboard.",
-        "operationId": "getDashboardPermissionsListByID",
-        "deprecated": true,
-        "parameters": [
-          {
-            "type": "integer",
-            "format": "int64",
-            "name": "DashboardID",
-            "in": "path",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "$ref": "#/responses/getDashboardPermissionsListResponse"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "404": {
-            "$ref": "#/responses/notFoundError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      },
-      "post": {
-        "description": "Please refer to [updated API](#/dashboards/updateDashboardPermissionsByUID) instead\n\nThis operation will remove existing permissions if they’re not included in the request.",
-        "tags": [
-          "dashboards",
-          "permissions"
-        ],
-        "summary": "Updates permissions for a dashboard.",
-        "operationId": "updateDashboardPermissionsByID",
-        "deprecated": true,
-        "parameters": [
-          {
-            "name": "Body",
-            "in": "body",
-            "required": true,
-            "schema": {
-              "$ref": "#/definitions/UpdateDashboardACLCommand"
-            }
-          },
-          {
-            "type": "integer",
-            "format": "int64",
-            "name": "DashboardID",
-            "in": "path",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "$ref": "#/responses/okResponse"
-          },
-          "400": {
-            "$ref": "#/responses/badRequestError"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "404": {
-            "$ref": "#/responses/notFoundError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      }
-    },
-    "/dashboards/id/{DashboardID}/versions": {
-      "get": {
-        "description": "Please refer to [updated API](#/dashboards/getDashboardVersionsByUID) instead",
-        "tags": [
-          "dashboards",
-          "versions"
-        ],
-        "summary": "Gets all existing versions for the dashboard.",
-        "operationId": "getDashboardVersionsByID",
-        "deprecated": true,
-        "parameters": [
-          {
-            "type": "integer",
-            "format": "int64",
-            "name": "DashboardID",
-            "in": "path",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "$ref": "#/responses/dashboardVersionsResponse"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "404": {
-            "$ref": "#/responses/notFoundError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      }
-    },
-    "/dashboards/id/{DashboardID}/versions/{DashboardVersionID}": {
-      "get": {
-        "description": "Please refer to [updated API](#/dashboards/getDashboardVersionByUID) instead",
-        "tags": [
-          "dashboards",
-          "versions"
-        ],
-        "summary": "Get a specific dashboard version.",
-        "operationId": "getDashboardVersionByID",
-        "deprecated": true,
-        "parameters": [
-          {
-            "type": "integer",
-            "format": "int64",
-            "name": "DashboardID",
-            "in": "path",
-            "required": true
-          },
-          {
-            "type": "integer",
-            "format": "int64",
-            "name": "DashboardVersionID",
-            "in": "path",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "$ref": "#/responses/dashboardVersionResponse"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "404": {
-            "$ref": "#/responses/notFoundError"
           },
           "500": {
             "$ref": "#/responses/internalServerError"
@@ -3682,8 +3524,9 @@
         "tags": [
           "dashboards"
         ],
-        "summary": "Get all dashboards tags of an organisation.",
+        "summary": "Get all dashboards tags of an organization.",
         "operationId": "getDashboardTags",
+        "deprecated": true,
         "responses": {
           "200": {
             "$ref": "#/responses/getDashboardsTagsResponse"
@@ -3872,12 +3715,13 @@
     },
     "/dashboards/uid/{uid}": {
       "get": {
-        "description": "Will return the dashboard given the dashboard unique identifier (uid).",
+        "description": "Optional query parameter `apiVersion` selects the Kubernetes API version used to load the dashboard first\n(for example `v1beta1`). If that request fails, the default version is used instead. When omitted, only the default is used.\n\nWill return the dashboard given the dashboard unique identifier (uid).\n\nUse: /apis/dashboard.grafana.app/v1/namespaces/{ns}/dashboards/{uid}",
         "tags": [
           "dashboards"
         ],
         "summary": "Get dashboard by uid.",
         "operationId": "getDashboardByUID",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -3908,12 +3752,13 @@
         }
       },
       "delete": {
-        "description": "Will delete the dashboard given the specified unique identifier (uid).",
+        "description": "Will delete the dashboard given the specified unique identifier (uid).\n\nUse: /apis/dashboard.grafana.app/v1/namespaces/{ns}/dashboards/{uid}",
         "tags": [
           "dashboards"
         ],
         "summary": "Delete dashboard by uid.",
         "operationId": "deleteDashboardByUID",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -3943,12 +3788,14 @@
     },
     "/dashboards/uid/{uid}/permissions": {
       "get": {
+        "description": "Use: /apis/dashboard.grafana.app/v1/namespaces/{ns}/dashboards/{uid}/access",
         "tags": [
           "dashboards",
           "permissions"
         ],
         "summary": "Gets all existing permissions for the given dashboard.",
         "operationId": "getDashboardPermissionsListByUID",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -3983,6 +3830,7 @@
         ],
         "summary": "Updates permissions for a dashboard.",
         "operationId": "updateDashboardPermissionsByUID",
+        "deprecated": true,
         "parameters": [
           {
             "name": "Body",
@@ -3994,6 +3842,7 @@
           },
           {
             "type": "string",
+            "description": "The dashboard UID",
             "name": "uid",
             "in": "path",
             "required": true
@@ -4023,12 +3872,14 @@
     },
     "/dashboards/uid/{uid}/restore": {
       "post": {
+        "description": "This API will be removed when /apis/dashboard.grafana.app/v1 is released.\nYou can restore a dashboard by reading it from history, then creating it again.",
         "tags": [
           "dashboards",
           "versions"
         ],
         "summary": "Restore a dashboard to a given dashboard version using UID.",
         "operationId": "restoreDashboardVersionByUID",
+        "deprecated": true,
         "parameters": [
           {
             "name": "Body",
@@ -4075,6 +3926,7 @@
         ],
         "summary": "Gets all existing versions for the dashboard using UID.",
         "operationId": "getDashboardVersionsByUID",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -4126,6 +3978,7 @@
         ],
         "summary": "Get a specific dashboard version using UID.",
         "operationId": "getDashboardVersionByUID",
+        "deprecated": true,
         "parameters": [
           {
             "type": "integer",
@@ -4278,8 +4131,9 @@
         "tags": [
           "datasources"
         ],
-        "summary": "Get data source Id by Name.",
+        "summary": "Get data source Id by Name. This function will be removed in the future.",
         "operationId": "getDataSourceIdByName",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -4313,8 +4167,9 @@
         "tags": [
           "datasources"
         ],
-        "summary": "Get a single data source by Name.",
+        "summary": "Get a single data source by Name.  This function will be removed in the future.",
         "operationId": "getDataSourceByName",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -4343,8 +4198,9 @@
         "tags": [
           "datasources"
         ],
-        "summary": "Delete an existing data source by name.",
+        "summary": "Delete an existing data source by name. This function will be removed in the future.",
         "operationId": "deleteDataSourceByName",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -4477,146 +4333,6 @@
           {
             "type": "string",
             "name": "uid",
-            "in": "path",
-            "required": true
-          },
-          {
-            "type": "string",
-            "name": "datasource_proxy_route",
-            "in": "path",
-            "required": true
-          }
-        ],
-        "responses": {
-          "202": {
-            "description": "(empty)"
-          },
-          "400": {
-            "$ref": "#/responses/badRequestError"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "404": {
-            "$ref": "#/responses/notFoundError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      }
-    },
-    "/datasources/proxy/{id}/{datasource_proxy_route}": {
-      "get": {
-        "description": "Proxies all calls to the actual data source.\n\nPlease refer to [updated API](#/datasources/datasourceProxyGETByUIDcalls) instead",
-        "tags": [
-          "datasources"
-        ],
-        "summary": "Data source proxy GET calls.",
-        "operationId": "datasourceProxyGETcalls",
-        "deprecated": true,
-        "parameters": [
-          {
-            "type": "string",
-            "name": "datasource_proxy_route",
-            "in": "path",
-            "required": true
-          },
-          {
-            "type": "string",
-            "name": "id",
-            "in": "path",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "(empty)"
-          },
-          "400": {
-            "$ref": "#/responses/badRequestError"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "404": {
-            "$ref": "#/responses/notFoundError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      },
-      "post": {
-        "description": "Proxies all calls to the actual data source. The data source should support POST methods for the specific path and role as defined\n\nPlease refer to [updated API](#/datasources/datasourceProxyPOSTByUIDcalls) instead",
-        "tags": [
-          "datasources"
-        ],
-        "summary": "Data source proxy POST calls.",
-        "operationId": "datasourceProxyPOSTcalls",
-        "deprecated": true,
-        "parameters": [
-          {
-            "name": "DatasourceProxyParam",
-            "in": "body",
-            "required": true,
-            "schema": {}
-          },
-          {
-            "type": "string",
-            "name": "datasource_proxy_route",
-            "in": "path",
-            "required": true
-          },
-          {
-            "type": "string",
-            "name": "id",
-            "in": "path",
-            "required": true
-          }
-        ],
-        "responses": {
-          "201": {
-            "description": "(empty)"
-          },
-          "202": {
-            "description": "(empty)"
-          },
-          "400": {
-            "$ref": "#/responses/badRequestError"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "404": {
-            "$ref": "#/responses/notFoundError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      },
-      "delete": {
-        "description": "Proxies all calls to the actual data source.\n\nPlease refer to [updated API](#/datasources/datasourceProxyDELETEByUIDcalls) instead",
-        "tags": [
-          "datasources"
-        ],
-        "summary": "Data source proxy DELETE calls.",
-        "operationId": "datasourceProxyDELETEcalls",
-        "deprecated": true,
-        "parameters": [
-          {
-            "type": "string",
-            "name": "id",
             "in": "path",
             "required": true
           },
@@ -5135,11 +4851,17 @@
             "name": "dataSourceUID",
             "in": "path",
             "required": true
+          },
+          {
+            "type": "string",
+            "description": "Optional datasource type used to disambiguate datasource UID lookups.",
+            "name": "dataSourceType",
+            "in": "query"
           }
         ],
         "responses": {
           "200": {
-            "description": "CacheConfigResponse",
+            "description": "OK",
             "schema": {
               "$ref": "#/definitions/CacheConfigResponse"
             }
@@ -5163,6 +4885,12 @@
             "required": true
           },
           {
+            "type": "string",
+            "description": "Optional datasource type used to disambiguate datasource UID lookups.",
+            "name": "dataSourceType",
+            "in": "query"
+          },
+          {
             "name": "body",
             "in": "body",
             "required": true,
@@ -5173,7 +4901,7 @@
         ],
         "responses": {
           "200": {
-            "description": "CacheConfigResponse",
+            "description": "OK",
             "schema": {
               "$ref": "#/definitions/CacheConfigResponse"
             }
@@ -5204,7 +4932,7 @@
         ],
         "responses": {
           "200": {
-            "description": "CacheConfigResponse",
+            "description": "OK",
             "schema": {
               "$ref": "#/definitions/CacheConfigResponse"
             }
@@ -5228,11 +4956,17 @@
             "name": "dataSourceUID",
             "in": "path",
             "required": true
+          },
+          {
+            "type": "string",
+            "description": "Optional datasource type used to disambiguate datasource UID lookups.",
+            "name": "dataSourceType",
+            "in": "query"
           }
         ],
         "responses": {
           "200": {
-            "description": "CacheConfigResponse",
+            "description": "OK",
             "schema": {
               "$ref": "#/definitions/CacheConfigResponse"
             }
@@ -5256,208 +4990,20 @@
             "name": "dataSourceUID",
             "in": "path",
             "required": true
+          },
+          {
+            "type": "string",
+            "description": "Optional datasource type used to disambiguate datasource UID lookups.",
+            "name": "dataSourceType",
+            "in": "query"
           }
         ],
         "responses": {
           "200": {
-            "description": "CacheConfigResponse",
+            "description": "OK",
             "schema": {
               "$ref": "#/definitions/CacheConfigResponse"
             }
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      }
-    },
-    "/datasources/{id}": {
-      "get": {
-        "description": "If you are running Grafana Enterprise and have Fine-grained access control enabled\nyou need to have a permission with action: `datasources:read` and scopes: `datasources:*`, `datasources:id:*` and `datasources:id:1` (single data source).\n\nPlease refer to [updated API](#/datasources/getDataSourceByUID) instead",
-        "tags": [
-          "datasources"
-        ],
-        "summary": "Get a single data source by Id.",
-        "operationId": "getDataSourceByID",
-        "deprecated": true,
-        "parameters": [
-          {
-            "type": "string",
-            "name": "id",
-            "in": "path",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "$ref": "#/responses/getDataSourceResponse"
-          },
-          "400": {
-            "$ref": "#/responses/badRequestError"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "404": {
-            "$ref": "#/responses/notFoundError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      },
-      "put": {
-        "description": "Similar to creating a data source, `password` and `basicAuthPassword` should be defined under\nsecureJsonData in order to be stored securely as an encrypted blob in the database. Then, the\nencrypted fields are listed under secureJsonFields section in the response.\n\nIf you are running Grafana Enterprise and have Fine-grained access control enabled\nyou need to have a permission with action: `datasources:write` and scopes: `datasources:*`, `datasources:id:*` and `datasources:id:1` (single data source).\n\nPlease refer to [updated API](#/datasources/updateDataSourceByUID) instead",
-        "tags": [
-          "datasources"
-        ],
-        "summary": "Update an existing data source by its sequential ID.",
-        "operationId": "updateDataSourceByID",
-        "deprecated": true,
-        "parameters": [
-          {
-            "name": "Body",
-            "in": "body",
-            "required": true,
-            "schema": {
-              "$ref": "#/definitions/UpdateDataSourceCommand"
-            }
-          },
-          {
-            "type": "string",
-            "name": "id",
-            "in": "path",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "$ref": "#/responses/createOrUpdateDatasourceResponse"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      },
-      "delete": {
-        "description": "If you are running Grafana Enterprise and have Fine-grained access control enabled\nyou need to have a permission with action: `datasources:delete` and scopes: `datasources:*`, `datasources:id:*` and `datasources:id:1` (single data source).\n\nPlease refer to [updated API](#/datasources/deleteDataSourceByUID) instead",
-        "tags": [
-          "datasources"
-        ],
-        "summary": "Delete an existing data source by id.",
-        "operationId": "deleteDataSourceByID",
-        "deprecated": true,
-        "parameters": [
-          {
-            "type": "string",
-            "name": "id",
-            "in": "path",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "$ref": "#/responses/okResponse"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "404": {
-            "$ref": "#/responses/notFoundError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      }
-    },
-    "/datasources/{id}/health": {
-      "get": {
-        "description": "Please refer to [updated API](#/datasources/checkDatasourceHealthWithUID) instead",
-        "tags": [
-          "datasources",
-          "health"
-        ],
-        "summary": "Sends a health check request to the plugin datasource identified by the ID.",
-        "operationId": "checkDatasourceHealthByID",
-        "deprecated": true,
-        "parameters": [
-          {
-            "type": "string",
-            "name": "id",
-            "in": "path",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "$ref": "#/responses/okResponse"
-          },
-          "400": {
-            "$ref": "#/responses/badRequestError"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      }
-    },
-    "/datasources/{id}/resources/{datasource_proxy_route}": {
-      "get": {
-        "description": "Please refer to [updated API](#/datasources/callDatasourceResourceWithUID) instead",
-        "tags": [
-          "datasources"
-        ],
-        "summary": "Fetch data source resources by Id.",
-        "operationId": "callDatasourceResourceByID",
-        "deprecated": true,
-        "parameters": [
-          {
-            "type": "string",
-            "name": "datasource_proxy_route",
-            "in": "path",
-            "required": true
-          },
-          {
-            "type": "string",
-            "name": "id",
-            "in": "path",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "$ref": "#/responses/okResponse"
-          },
-          "400": {
-            "$ref": "#/responses/badRequestError"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "404": {
-            "$ref": "#/responses/notFoundError"
           },
           "500": {
             "$ref": "#/responses/internalServerError"
@@ -5507,12 +5053,13 @@
     },
     "/folders": {
       "get": {
-        "description": "It returns all folders that the authenticated user has permission to view.\nIf nested folders are enabled, it expects an additional query parameter with the parent folder UID\nand returns the immediate subfolders that the authenticated user has permission to view.\nIf the parameter is not supplied then it returns immediate subfolders under the root\nthat the authenticated user has permission to view.",
+        "description": "It returns all folders that the authenticated user has permission to view.\nIf nested folders are enabled, it expects an additional query parameter with the parent folder UID\nand returns the immediate subfolders that the authenticated user has permission to view.\nIf the parameter is not supplied then it returns immediate subfolders under the root\nthat the authenticated user has permission to view.\n\nUse: /apis/folder.grafana.app/v1/namespaces/{ns}/folders",
         "tags": [
           "folders"
         ],
         "summary": "Get all folders.",
         "operationId": "getFolders",
+        "deprecated": true,
         "parameters": [
           {
             "type": "integer",
@@ -5564,12 +5111,13 @@
         }
       },
       "post": {
-        "description": "If nested folders are enabled then it additionally expects the parent folder UID.",
+        "description": "If nested folders are enabled then it additionally expects the parent folder UID.\n\nUse: /apis/folder.grafana.app/v1/namespaces/{ns}/folders/{folder_uid}",
         "tags": [
           "folders"
         ],
         "summary": "Create folder.",
         "operationId": "createFolder",
+        "deprecated": true,
         "parameters": [
           {
             "name": "body",
@@ -5602,50 +5150,15 @@
         }
       }
     },
-    "/folders/id/{folder_id}": {
-      "get": {
-        "description": "Returns the folder identified by id. This is deprecated.\nPlease refer to [updated API](#/folders/getFolderByUID) instead",
-        "tags": [
-          "folders"
-        ],
-        "summary": "Get folder by id.",
-        "operationId": "getFolderByID",
-        "deprecated": true,
-        "parameters": [
-          {
-            "type": "integer",
-            "format": "int64",
-            "name": "folder_id",
-            "in": "path",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "$ref": "#/responses/folderResponse"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "404": {
-            "$ref": "#/responses/notFoundError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      }
-    },
     "/folders/{folder_uid}": {
       "get": {
+        "description": "Use: /apis/folder.grafana.app/v1/namespaces/{ns}/folders/{folder_uid}",
         "tags": [
           "folders"
         ],
         "summary": "Get folder by uid.",
         "operationId": "getFolderByUID",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -5673,11 +5186,13 @@
         }
       },
       "put": {
+        "description": "Use: /apis/folder.grafana.app/v1/namespaces/{ns}/folders/{folder_uid}",
         "tags": [
           "folders"
         ],
         "summary": "Update folder.",
         "operationId": "updateFolder",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -5720,12 +5235,13 @@
         }
       },
       "delete": {
-        "description": "Deletes an existing folder identified by UID along with all dashboards (and their alerts) stored in the folder. This operation cannot be reverted.\nIf nested folders are enabled then it also deletes all the subfolders.",
+        "description": "Deletes an existing folder identified by UID along with all dashboards (and their alerts) stored in the folder. This operation cannot be reverted.\nIf nested folders are enabled then it also deletes all the subfolders.\n\nUse: /apis/folder.grafana.app/v1/namespaces/{ns}/folders/{folder_uid}",
         "tags": [
           "folders"
         ],
         "summary": "Delete folder.",
         "operationId": "deleteFolder",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -5765,11 +5281,13 @@
     },
     "/folders/{folder_uid}/counts": {
       "get": {
+        "description": "Use: /apis/folder.grafana.app/v1/namespaces/{ns}/folders/{folder_uid}",
         "tags": [
           "folders"
         ],
         "summary": "Gets the count of each descendant of a folder by kind. The folder is identified by UID.",
         "operationId": "getFolderDescendantCounts",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -5799,11 +5317,13 @@
     },
     "/folders/{folder_uid}/move": {
       "post": {
+        "description": "Use: /apis/folder.grafana.app/v1/namespaces/{ns}/folders/{folder_uid},\nChanging the parent folder annotation",
         "tags": [
           "folders"
         ],
         "summary": "Move folder.",
         "operationId": "moveFolder",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -5847,6 +5367,7 @@
         ],
         "summary": "Gets all existing permissions for the folder with the given `uid`.",
         "operationId": "getFolderPermissionList",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -5915,188 +5436,6 @@
         }
       }
     },
-    "/groupsync/groups": {
-      "get": {
-        "tags": [
-          "group_attribute_sync",
-          "enterprise"
-        ],
-        "summary": "List groups that have mappings set. This endpoint is behind the feature flag `groupAttributeSync` and is considered experimental.",
-        "operationId": "getMappedGroups",
-        "responses": {
-          "200": {
-            "$ref": "#/responses/getGroupsResponse"
-          },
-          "400": {
-            "$ref": "#/responses/badRequestError"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      }
-    },
-    "/groupsync/groups/{group_id}": {
-      "put": {
-        "tags": [
-          "group_attribute_sync",
-          "enterprise"
-        ],
-        "summary": "Update mappings for a group. This endpoint is behind the feature flag `groupAttributeSync` and is considered experimental.",
-        "operationId": "updateGroupMappings",
-        "parameters": [
-          {
-            "name": "body",
-            "in": "body",
-            "required": true,
-            "schema": {
-              "$ref": "#/definitions/GroupAttributes"
-            }
-          },
-          {
-            "type": "string",
-            "name": "group_id",
-            "in": "path",
-            "required": true
-          }
-        ],
-        "responses": {
-          "201": {
-            "$ref": "#/responses/apiResponse"
-          },
-          "400": {
-            "$ref": "#/responses/badRequestError"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      },
-      "post": {
-        "tags": [
-          "group_attribute_sync",
-          "enterprise"
-        ],
-        "summary": "Create mappings for a group. This endpoint is behind the feature flag `groupAttributeSync` and is considered experimental.",
-        "operationId": "createGroupMappings",
-        "parameters": [
-          {
-            "name": "body",
-            "in": "body",
-            "required": true,
-            "schema": {
-              "$ref": "#/definitions/GroupAttributes"
-            }
-          },
-          {
-            "type": "string",
-            "name": "group_id",
-            "in": "path",
-            "required": true
-          }
-        ],
-        "responses": {
-          "201": {
-            "$ref": "#/responses/apiResponse"
-          },
-          "400": {
-            "$ref": "#/responses/badRequestError"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      },
-      "delete": {
-        "tags": [
-          "group_attribute_sync",
-          "enterprise"
-        ],
-        "summary": "Delete mappings for a group. This endpoint is behind the feature flag `groupAttributeSync` and is considered experimental.",
-        "operationId": "deleteGroupMappings",
-        "parameters": [
-          {
-            "type": "string",
-            "name": "group_id",
-            "in": "path",
-            "required": true
-          }
-        ],
-        "responses": {
-          "204": {
-            "$ref": "#/responses/okResponse"
-          },
-          "400": {
-            "$ref": "#/responses/badRequestError"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      }
-    },
-    "/groupsync/groups/{group_id}/roles": {
-      "get": {
-        "tags": [
-          "group_attribute_sync",
-          "enterprise"
-        ],
-        "summary": "Get roles mapped to a group. This endpoint is behind the feature flag `groupAttributeSync` and is considered experimental.",
-        "operationId": "getGroupRoles",
-        "parameters": [
-          {
-            "type": "string",
-            "name": "group_id",
-            "in": "path",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "$ref": "#/responses/getGroupRolesResponse"
-          },
-          "400": {
-            "$ref": "#/responses/badRequestError"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "404": {
-            "$ref": "#/responses/notFoundError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      }
-    },
     "/health": {
       "get": {
         "description": "apiHealthHandler will return ok if Grafana's web server is running and it\ncan access the database. If the database cannot be accessed it will return\nhttp status code 503.",
@@ -6106,7 +5445,7 @@
         "operationId": "getHealth",
         "responses": {
           "200": {
-            "description": "healthResponse",
+            "description": "OK",
             "schema": {
               "$ref": "#/definitions/healthResponse"
             }
@@ -6138,7 +5477,7 @@
             ],
             "type": "integer",
             "format": "int64",
-            "description": "Kind of element to search for.",
+            "description": "Kind of element to search for.\nDescription:\n- 1 - library panels",
             "name": "kind",
             "in": "query"
           },
@@ -6148,7 +5487,7 @@
               "alpha-desc"
             ],
             "type": "string",
-            "description": "Sort order of elements.",
+            "description": "Sort order of elements.\nDescription:\n- alpha-asc: ascending\n- alpha-desc: descending",
             "name": "sortDirection",
             "in": "query"
           },
@@ -6166,8 +5505,14 @@
           },
           {
             "type": "string",
-            "description": "A comma separated list of folder ID(s) to filter the elements by.",
+            "description": "A comma separated list of folder ID(s) to filter the elements by.\nDeprecated: Use FolderFilterUIDs instead.",
             "name": "folderFilter",
+            "in": "query"
+          },
+          {
+            "type": "string",
+            "description": "A comma separated list of folder UID(s) to filter the elements by.",
+            "name": "folderFilterUIDs",
             "in": "query"
           },
           {
@@ -6440,7 +5785,7 @@
     },
     "/licensing/custom-permissions": {
       "get": {
-        "description": "You need to have a permission with action `licensing.reports:read`.",
+        "description": "You need to have a permission with action `licensing.reports:read`.\n\nDeprecated. There is currently no replacement for this endpoint. Please reach out to Grafana support if you rely on this endpoint.",
         "tags": [
           "licensing",
           "enterprise"
@@ -6457,7 +5802,7 @@
     },
     "/licensing/custom-permissions-csv": {
       "get": {
-        "description": "You need to have a permission with action `licensing.reports:read`.",
+        "description": "You need to have a permission with action `licensing.reports:read`.\n\nDeprecated. There is currently no replacement for this endpoint. Please reach out to Grafana support if you rely on this endpoint.",
         "produces": [
           "text/csv"
         ],
@@ -6821,12 +6166,14 @@
     },
     "/org/preferences": {
       "get": {
+        "description": "Use /apis/preferences.grafana.app/v1/namespaces/{namespace}/preferences/namespace",
         "tags": [
           "org",
           "preferences"
         ],
         "summary": "Get Current Org Prefs.",
         "operationId": "getOrgPreferences",
+        "deprecated": true,
         "responses": {
           "200": {
             "$ref": "#/responses/getPreferencesResponse"
@@ -6843,12 +6190,14 @@
         }
       },
       "put": {
+        "description": "Use /apis/preferences.grafana.app/v1/namespaces/{namespace}/preferences/namespace",
         "tags": [
           "org",
           "preferences"
         ],
         "summary": "Update Current Org Prefs.",
         "operationId": "updateOrgPreferences",
+        "deprecated": true,
         "parameters": [
           {
             "name": "body",
@@ -6878,12 +6227,14 @@
         }
       },
       "patch": {
+        "description": "Use /apis/preferences.grafana.app/v1/namespaces/{namespace}/preferences/namespace",
         "tags": [
           "org",
           "preferences"
         ],
         "summary": "Patch Current Org Prefs.",
         "operationId": "patchOrgPreferences",
+        "deprecated": true,
         "parameters": [
           {
             "name": "body",
@@ -7127,11 +6478,6 @@
     },
     "/orgs": {
       "get": {
-        "security": [
-          {
-            "basic": []
-          }
-        ],
         "tags": [
           "orgs"
         ],
@@ -7181,7 +6527,12 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
+        },
+        "security": [
+          {
+            "basic": []
+          }
+        ]
       },
       "post": {
         "description": "Only works if [users.allow_org_create](https://grafana.com/docs/grafana/latest/administration/configuration/#allow_org_create) is set.",
@@ -7221,11 +6572,6 @@
     },
     "/orgs/name/{org_name}": {
       "get": {
-        "security": [
-          {
-            "basic": []
-          }
-        ],
         "tags": [
           "orgs"
         ],
@@ -7252,16 +6598,16 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
-      }
-    },
-    "/orgs/{org_id}": {
-      "get": {
+        },
         "security": [
           {
             "basic": []
           }
-        ],
+        ]
+      }
+    },
+    "/orgs/{org_id}": {
+      "get": {
         "tags": [
           "orgs"
         ],
@@ -7289,14 +6635,14 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
-      },
-      "put": {
+        },
         "security": [
           {
             "basic": []
           }
-        ],
+        ]
+      },
+      "put": {
         "tags": [
           "orgs"
         ],
@@ -7335,14 +6681,14 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
-      },
-      "delete": {
+        },
         "security": [
           {
             "basic": []
           }
-        ],
+        ]
+      },
+      "delete": {
         "tags": [
           "orgs"
         ],
@@ -7376,7 +6722,12 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
+        },
+        "security": [
+          {
+            "basic": []
+          }
+        ]
       }
     },
     "/orgs/{org_id}/address": {
@@ -7461,11 +6812,6 @@
     },
     "/orgs/{org_id}/quotas/{quota_target}": {
       "put": {
-        "security": [
-          {
-            "basic": []
-          }
-        ],
         "description": "If you are running Grafana Enterprise and have Fine-grained access control enabled, you need to have a permission with action `orgs.quotas:write` and scope `org:id:1` (orgIDScope).",
         "tags": [
           "quota",
@@ -7512,16 +6858,16 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
-      }
-    },
-    "/orgs/{org_id}/users": {
-      "get": {
+        },
         "security": [
           {
             "basic": []
           }
-        ],
+        ]
+      }
+    },
+    "/orgs/{org_id}/users": {
+      "get": {
         "description": "If you are running Grafana Enterprise and have Fine-grained access control enabled\nyou need to have a permission with action: `org.users:read` with scope `users:*`.",
         "tags": [
           "orgs"
@@ -7550,7 +6896,12 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
+        },
+        "security": [
+          {
+            "basic": []
+          }
+        ]
       },
       "post": {
         "description": "Adds a global user to the current organization.\n\nIf you are running Grafana Enterprise and have Fine-grained access control enabled\nyou need to have a permission with action: `org.users:add` with scope `users:*`.",
@@ -7594,11 +6945,6 @@
     },
     "/orgs/{org_id}/users/search": {
       "get": {
-        "security": [
-          {
-            "basic": []
-          }
-        ],
         "description": "If you are running Grafana Enterprise and have Fine-grained access control enabled\nyou need to have a permission with action: `org.users:read` with scope `users:*`.",
         "tags": [
           "orgs"
@@ -7627,7 +6973,12 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
+        },
+        "security": [
+          {
+            "basic": []
+          }
+        ]
       }
     },
     "/orgs/{org_id}/users/{user_id}": {
@@ -7724,11 +7075,13 @@
     },
     "/playlists": {
       "get": {
+        "description": "Please refer to [new API](?api=playlist.grafana.app-v1).",
         "tags": [
           "playlists"
         ],
         "summary": "Get playlists.",
         "operationId": "searchPlaylists",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -7738,7 +7091,6 @@
           {
             "type": "integer",
             "format": "int64",
-            "description": "in:limit",
             "name": "limit",
             "in": "query"
           }
@@ -7753,11 +7105,13 @@
         }
       },
       "post": {
+        "description": "Please refer to [new API](?api=playlist.grafana.app-v1).",
         "tags": [
           "playlists"
         ],
         "summary": "Create playlist.",
         "operationId": "createPlaylist",
+        "deprecated": true,
         "parameters": [
           {
             "name": "Body",
@@ -7789,11 +7143,13 @@
     },
     "/playlists/{uid}": {
       "get": {
+        "description": "Please refer to [new API](?api=playlist.grafana.app-v1).",
         "tags": [
           "playlists"
         ],
         "summary": "Get playlist.",
         "operationId": "getPlaylist",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -7821,11 +7177,13 @@
         }
       },
       "put": {
+        "description": "Please refer to [new API](?api=playlist.grafana.app-v1).",
         "tags": [
           "playlists"
         ],
         "summary": "Update playlist.",
         "operationId": "updatePlaylist",
+        "deprecated": true,
         "parameters": [
           {
             "name": "Body",
@@ -7861,11 +7219,13 @@
         }
       },
       "delete": {
+        "description": "Please refer to [new API](?api=playlist.grafana.app-v1).",
         "tags": [
           "playlists"
         ],
         "summary": "Delete playlist.",
         "operationId": "deletePlaylist",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -7895,11 +7255,13 @@
     },
     "/playlists/{uid}/items": {
       "get": {
+        "description": "Please refer to [new API](?api=playlist.grafana.app-v1) instead (items are included in the playlist spec).",
         "tags": [
           "playlists"
         ],
         "summary": "Get playlist items.",
         "operationId": "getPlaylistItems",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -9185,7 +8547,7 @@
               "dash-db"
             ],
             "type": "string",
-            "description": "Type to search for, dash-folder or dash-db",
+            "description": "Type to search for, dash-folder or dash-db\nDescription:\n- `dash-folder` - Search for folder\n- `dash-db` - Seatch for dashboard",
             "name": "type",
             "in": "query"
           },
@@ -9214,7 +8576,7 @@
               "type": "integer",
               "format": "int64"
             },
-            "description": "List of folder id’s to search in for dashboards\nIf it's `0` then it will query for the top level folders\nThis is deprecated: users should use the `folderUIDs` query parameter instead",
+            "description": "List of folder id’s to search in for dashboards\nIf it's `0` then it will query for the top level folders\nThis is deprecated: users should use the `folderUIDs` query parameter instead\n\nDeprecated: use FolderUIDs instead",
             "name": "folderIds",
             "in": "query"
           },
@@ -9926,8 +9288,7 @@
         "operationId": "getTeamGroupsApi",
         "parameters": [
           {
-            "type": "integer",
-            "format": "int64",
+            "type": "string",
             "name": "teamId",
             "in": "path",
             "required": true
@@ -9971,8 +9332,7 @@
             }
           },
           {
-            "type": "integer",
-            "format": "int64",
+            "type": "string",
             "name": "teamId",
             "in": "path",
             "required": true
@@ -10013,8 +9373,7 @@
             "in": "query"
           },
           {
-            "type": "integer",
-            "format": "int64",
+            "type": "string",
             "name": "teamId",
             "in": "path",
             "required": true
@@ -10213,6 +9572,9 @@
           },
           "404": {
             "$ref": "#/responses/notFoundError"
+          },
+          "409": {
+            "$ref": "#/responses/conflictError"
           },
           "500": {
             "$ref": "#/responses/internalServerError"
@@ -10590,67 +9952,8 @@
         }
       }
     },
-    "/user/helpflags/clear": {
-      "get": {
-        "tags": [
-          "signed_in_user"
-        ],
-        "summary": "Clear user help flag.",
-        "operationId": "clearHelpFlags",
-        "responses": {
-          "200": {
-            "$ref": "#/responses/helpFlagResponse"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      }
-    },
-    "/user/helpflags/{flag_id}": {
-      "put": {
-        "tags": [
-          "signed_in_user"
-        ],
-        "summary": "Set user help flag.",
-        "operationId": "setHelpFlag",
-        "parameters": [
-          {
-            "type": "string",
-            "name": "flag_id",
-            "in": "path",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "$ref": "#/responses/helpFlagResponse"
-          },
-          "401": {
-            "$ref": "#/responses/unauthorisedError"
-          },
-          "403": {
-            "$ref": "#/responses/forbiddenError"
-          },
-          "500": {
-            "$ref": "#/responses/internalServerError"
-          }
-        }
-      }
-    },
     "/user/orgs": {
       "get": {
-        "security": [
-          {
-            "basic": []
-          }
-        ],
         "description": "Return a list of all organizations of the current user.",
         "tags": [
           "signed_in_user"
@@ -10670,16 +9973,16 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
-      }
-    },
-    "/user/password": {
-      "put": {
+        },
         "security": [
           {
             "basic": []
           }
-        ],
+        ]
+      }
+    },
+    "/user/password": {
+      "put": {
         "description": "Changes the password for the user.",
         "tags": [
           "signed_in_user"
@@ -10713,17 +10016,24 @@
           "500": {
             "$ref": "#/responses/internalServerError"
           }
-        }
+        },
+        "security": [
+          {
+            "basic": []
+          }
+        ]
       }
     },
     "/user/preferences": {
       "get": {
+        "description": "Use /apis/preferences.grafana.app/v1/namespaces/{namespace}/preferences/user-{uid}",
         "tags": [
           "signed_in_user",
           "preferences"
         ],
         "summary": "Get user preferences.",
         "operationId": "getUserPreferences",
+        "deprecated": true,
         "responses": {
           "200": {
             "$ref": "#/responses/getPreferencesResponse"
@@ -10737,13 +10047,14 @@
         }
       },
       "put": {
-        "description": "Omitting a key (`theme`, `homeDashboardUID`, `timezone`) will cause the current value to be replaced with the system default value.",
+        "description": "Use /apis/preferences.grafana.app/v1/namespaces/{namespace}/preferences/user-{uid}\n\n\nOmitting a key (`theme`, `homeDashboardUID`, `timezone`) will cause the current value to be replaced with the system default value.",
         "tags": [
           "signed_in_user",
           "preferences"
         ],
         "summary": "Update user preferences.",
         "operationId": "updateUserPreferences",
+        "deprecated": true,
         "parameters": [
           {
             "name": "body",
@@ -10770,12 +10081,14 @@
         }
       },
       "patch": {
+        "description": "Use /apis/preferences.grafana.app/v1/namespaces/{namespace}/preferences/user-{uid}",
         "tags": [
           "signed_in_user",
           "preferences"
         ],
         "summary": "Patch user preferences.",
         "operationId": "patchUserPreferences",
+        "deprecated": true,
         "parameters": [
           {
             "name": "body",
@@ -10868,12 +10181,13 @@
     },
     "/user/stars/dashboard/uid/{dashboard_uid}": {
       "post": {
-        "description": "Stars the given Dashboard for the actual user.",
+        "description": "Stars the given Dashboard for the actual user.\n\nUse: PUT /apis/collections.grafana.app/v1alpha1/namespaces/{namespace}/stars/{name}/update/{group}/{kind}/{id}",
         "tags": [
           "signed_in_user"
         ],
         "summary": "Star a dashboard.",
         "operationId": "starDashboardByUID",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -10901,12 +10215,13 @@
         }
       },
       "delete": {
-        "description": "Deletes the starring of the given Dashboard for the actual user.",
+        "description": "Deletes the starring of the given Dashboard for the actual user.\n\nUse: DELETE /apis/collections.grafana.app/v1alpha1/namespaces/{namespace}/stars/{name}/update/{group}/{kind}/{id}",
         "tags": [
           "signed_in_user"
         ],
         "summary": "Unstar a dashboard.",
         "operationId": "unstarDashboardByUID",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -11257,11 +10572,18 @@
         ],
         "summary": "Get all the alert rules.",
         "operationId": "RouteGetAlertRules",
+        "deprecated": true,
         "responses": {
           "200": {
             "description": "ProvisionedAlertRules",
             "schema": {
               "$ref": "#/definitions/ProvisionedAlertRules"
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
             }
           }
         }
@@ -11275,6 +10597,7 @@
         ],
         "summary": "Create a new alert rule.",
         "operationId": "RoutePostAlertRule",
+        "deprecated": true,
         "parameters": [
           {
             "name": "Body",
@@ -11300,6 +10623,12 @@
             "description": "ValidationError",
             "schema": {
               "$ref": "#/definitions/ValidationError"
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
             }
           }
         }
@@ -11368,6 +10697,12 @@
               "$ref": "#/definitions/AlertingFileExport"
             }
           },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
+          },
           "404": {
             "description": " Not found."
           }
@@ -11381,6 +10716,7 @@
         ],
         "summary": "Get a specific alert rule by UID.",
         "operationId": "RouteGetAlertRule",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -11397,6 +10733,12 @@
               "$ref": "#/definitions/ProvisionedAlertRule"
             }
           },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
+          },
           "404": {
             "description": " Not found."
           }
@@ -11411,6 +10753,7 @@
         ],
         "summary": "Update an existing alert rule.",
         "operationId": "RoutePutAlertRule",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -11444,6 +10787,12 @@
             "schema": {
               "$ref": "#/definitions/ValidationError"
             }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
           }
         }
       },
@@ -11453,6 +10802,7 @@
         ],
         "summary": "Delete a specific alert rule by UID.",
         "operationId": "RouteDeleteAlertRule",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -11470,6 +10820,12 @@
         "responses": {
           "204": {
             "description": " The alert rule was deleted successfully."
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
           }
         }
       }
@@ -11523,6 +10879,12 @@
               "$ref": "#/definitions/AlertingFileExport"
             }
           },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
+          },
           "404": {
             "description": " Not found."
           }
@@ -11536,6 +10898,7 @@
         ],
         "summary": "Get all the contact points.",
         "operationId": "RouteGetContactpoints",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -11550,6 +10913,12 @@
             "schema": {
               "$ref": "#/definitions/ContactPoints"
             }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
           }
         }
       },
@@ -11562,6 +10931,7 @@
         ],
         "summary": "Create a contact point.",
         "operationId": "RoutePostContactpoints",
+        "deprecated": true,
         "parameters": [
           {
             "name": "Body",
@@ -11587,6 +10957,18 @@
             "description": "ValidationError",
             "schema": {
               "$ref": "#/definitions/ValidationError"
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
+          },
+          "409": {
+            "description": "PublicError",
+            "schema": {
+              "$ref": "#/definitions/PublicError"
             }
           }
         }
@@ -11666,6 +11048,7 @@
         ],
         "summary": "Update an existing contact point.",
         "operationId": "RoutePutContactpoint",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -11699,6 +11082,18 @@
             "schema": {
               "$ref": "#/definitions/ValidationError"
             }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
+          },
+          "409": {
+            "description": "PublicError",
+            "schema": {
+              "$ref": "#/definitions/PublicError"
+            }
           }
         }
       },
@@ -11711,6 +11106,7 @@
         ],
         "summary": "Delete a contact point.",
         "operationId": "RouteDeleteContactpoints",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -11723,6 +11119,18 @@
         "responses": {
           "202": {
             "description": " The contact point was deleted successfully."
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
+          },
+          "409": {
+            "description": "PublicError",
+            "schema": {
+              "$ref": "#/definitions/PublicError"
+            }
           }
         }
       }
@@ -11734,6 +11142,7 @@
         ],
         "summary": "Get a rule group.",
         "operationId": "RouteGetAlertRuleGroup",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -11755,6 +11164,12 @@
               "$ref": "#/definitions/AlertRuleGroup"
             }
           },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
+          },
           "404": {
             "description": " Not found."
           }
@@ -11769,6 +11184,7 @@
         ],
         "summary": "Create or update alert rule group.",
         "operationId": "RoutePutAlertRuleGroup",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -11807,6 +11223,12 @@
             "schema": {
               "$ref": "#/definitions/ValidationError"
             }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
           }
         }
       },
@@ -11816,6 +11238,7 @@
           "provisioning"
         ],
         "operationId": "RouteDeleteAlertRuleGroup",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -11903,6 +11326,12 @@
               "$ref": "#/definitions/AlertingFileExport"
             }
           },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
+          },
           "404": {
             "description": " Not found."
           }
@@ -11916,11 +11345,18 @@
         ],
         "summary": "Get all the mute timings.",
         "operationId": "RouteGetMuteTimings",
+        "deprecated": true,
         "responses": {
           "200": {
             "description": "MuteTimings",
             "schema": {
               "$ref": "#/definitions/MuteTimings"
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
             }
           }
         }
@@ -11934,6 +11370,7 @@
         ],
         "summary": "Create a new mute timing.",
         "operationId": "RoutePostMuteTiming",
+        "deprecated": true,
         "parameters": [
           {
             "name": "Body",
@@ -11959,6 +11396,18 @@
             "description": "ValidationError",
             "schema": {
               "$ref": "#/definitions/ValidationError"
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
+          },
+          "409": {
+            "description": "PublicError",
+            "schema": {
+              "$ref": "#/definitions/PublicError"
             }
           }
         }
@@ -12022,6 +11471,7 @@
         ],
         "summary": "Get a mute timing.",
         "operationId": "RouteGetMuteTiming",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -12038,6 +11488,12 @@
               "$ref": "#/definitions/MuteTimeInterval"
             }
           },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
+          },
           "404": {
             "description": " Not found."
           }
@@ -12052,6 +11508,7 @@
         ],
         "summary": "Replace an existing mute timing.",
         "operationId": "RoutePutMuteTiming",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -12086,6 +11543,12 @@
               "$ref": "#/definitions/ValidationError"
             }
           },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
+          },
           "409": {
             "description": "PublicError",
             "schema": {
@@ -12100,6 +11563,7 @@
         ],
         "summary": "Delete a mute timing.",
         "operationId": "RouteDeleteMuteTiming",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -12123,6 +11587,12 @@
         "responses": {
           "204": {
             "description": " The mute timing was deleted successfully."
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
           },
           "409": {
             "description": "PublicError",
@@ -12198,11 +11668,18 @@
         ],
         "summary": "Get the notification policy tree.",
         "operationId": "RouteGetPolicyTree",
+        "deprecated": true,
         "responses": {
           "200": {
             "description": "Route",
             "schema": {
               "$ref": "#/definitions/Route"
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
             }
           }
         }
@@ -12216,6 +11693,7 @@
         ],
         "summary": "Sets the notification policy tree.",
         "operationId": "RoutePutPolicyTree",
+        "deprecated": true,
         "parameters": [
           {
             "description": "The new notification routing tree to use",
@@ -12243,6 +11721,18 @@
             "schema": {
               "$ref": "#/definitions/ValidationError"
             }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
+          },
+          "409": {
+            "description": "PublicError",
+            "schema": {
+              "$ref": "#/definitions/PublicError"
+            }
           }
         }
       },
@@ -12255,11 +11745,24 @@
         ],
         "summary": "Clears the notification policy tree.",
         "operationId": "RouteResetPolicyTree",
+        "deprecated": true,
         "responses": {
           "202": {
             "description": "Ack",
             "schema": {
               "$ref": "#/definitions/Ack"
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
+          },
+          "409": {
+            "description": "PublicError",
+            "schema": {
+              "$ref": "#/definitions/PublicError"
             }
           }
         }
@@ -12286,6 +11789,12 @@
               "$ref": "#/definitions/AlertingFileExport"
             }
           },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
+          },
           "404": {
             "description": "NotFound",
             "schema": {
@@ -12302,11 +11811,18 @@
         ],
         "summary": "Get all notification template groups.",
         "operationId": "RouteGetTemplates",
+        "deprecated": true,
         "responses": {
           "200": {
             "description": "NotificationTemplates",
             "schema": {
               "$ref": "#/definitions/NotificationTemplates"
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
             }
           }
         }
@@ -12319,6 +11835,7 @@
         ],
         "summary": "Get a notification template group.",
         "operationId": "RouteGetTemplate",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -12333,6 +11850,12 @@
             "description": "NotificationTemplate",
             "schema": {
               "$ref": "#/definitions/NotificationTemplate"
+            }
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
             }
           },
           "404": {
@@ -12352,6 +11875,7 @@
         ],
         "summary": "Updates an existing notification template group.",
         "operationId": "RoutePutTemplate",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -12386,6 +11910,12 @@
               "$ref": "#/definitions/PublicError"
             }
           },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
+          },
           "409": {
             "description": "PublicError",
             "schema": {
@@ -12400,6 +11930,7 @@
         ],
         "summary": "Delete a notification template group.",
         "operationId": "RouteDeleteTemplate",
+        "deprecated": true,
         "parameters": [
           {
             "type": "string",
@@ -12418,6 +11949,12 @@
         "responses": {
           "204": {
             "description": " The template was deleted successfully."
+          },
+          "403": {
+            "description": "ForbiddenError",
+            "schema": {
+              "$ref": "#/definitions/ForbiddenError"
+            }
           },
           "409": {
             "description": "PublicError",
@@ -12574,10 +12111,65 @@
             "$ref": "#/responses/internalServerError"
           }
         }
+      },
+      "patch": {
+        "description": "Partially updates the SSO Settings for a provider. Only provided fields are updated.\n\nYou need to have a permission with action `settings:write` and scope `settings:auth.\u003cprovider\u003e:*`.",
+        "tags": [
+          "sso_settings"
+        ],
+        "summary": "Patch SSO Settings",
+        "operationId": "patchProviderSettings",
+        "parameters": [
+          {
+            "type": "string",
+            "name": "key",
+            "in": "path",
+            "required": true
+          },
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "type": "object",
+              "properties": {
+                "settings": {
+                  "type": "object",
+                  "additionalProperties": {}
+                }
+              }
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "$ref": "#/responses/okResponse"
+          },
+          "400": {
+            "$ref": "#/responses/badRequestError"
+          },
+          "401": {
+            "$ref": "#/responses/unauthorisedError"
+          },
+          "403": {
+            "$ref": "#/responses/forbiddenError"
+          },
+          "500": {
+            "$ref": "#/responses/internalServerError"
+          }
+        }
       }
     }
   },
   "definitions": {
+    "AccessControlStatus": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
     "Ack": {
       "type": "object"
     },
@@ -13285,6 +12877,11 @@
             "maintenance"
           ]
         },
+        "policy": {
+          "description": "Name of the notification policy to route alerts through.\nMutually exclusive with all other fields, cannot be used with contact point routing via the \"receiver\" field.",
+          "type": "string",
+          "example": "\"Alerting Team\""
+        },
         "receiver": {
           "description": "Name of the receiver to send notifications to.",
           "type": "string",
@@ -13535,7 +13132,8 @@
         "dashboardId": {
           "description": "Deprecated: Use DashboardUID and OrgID instead",
           "type": "integer",
-          "format": "int64"
+          "format": "int64",
+          "x-deprecated": true
         },
         "dashboardUID": {
           "type": "string"
@@ -13587,11 +13185,13 @@
         "userId": {
           "type": "integer",
           "format": "int64"
+        },
+        "userUID": {
+          "type": "string"
         }
       }
     },
     "AnnotationActions": {
-      "description": "+k8s:deepcopy-gen=true",
       "type": "object",
       "properties": {
         "canAdd": {
@@ -13669,13 +13269,9 @@
       }
     },
     "AnnotationPermission": {
-      "description": "+k8s:deepcopy-gen=true",
       "type": "object",
       "properties": {
         "dashboard": {
-          "$ref": "#/definitions/AnnotationActions"
-        },
-        "organization": {
           "$ref": "#/definitions/AnnotationActions"
         }
       }
@@ -13800,8 +13396,9 @@
       }
     },
     "AttributeTypeAndValue": {
-      "description": "AttributeTypeAndValue mirrors the ASN.1 structure of the same name in\nRFC 5280, Section 4.1.2.4.",
+      "description": "When parsed as part of a pkix.Name structure in a crypto/x509 type,\nthe Value will be\n\n- a string if the ASN.1 type is PrintableString, IA5String,\nNumericString, BMPString, T61String, or UTF8String;\n- an int64 if the ASN.1 type is INTEGER;\n- an asn1.BitString if the ASN.1 type is BIT STRING;\n- a []byte if the ASN.1 type is OCTET STRING;\n- an asn1.ObjectIdentifier if the ASN.1 type is OBJECT IDENTIFIER;\n- a time.Time if the ASN.1 type is UTCTIME or GENERALIZEDTIME;\n- a bool if the ASN.1 type is BOOLEAN;\n- nil if the ASN.1 type is NULL;\n- an asn1.RawValue otherwise.",
       "type": "object",
+      "title": "AttributeTypeAndValue mirrors the ASN.1 structure of the same name in\nRFC 5280, Section 4.1.2.4.",
       "properties": {
         "Type": {
           "$ref": "#/definitions/ObjectIdentifier"
@@ -13831,12 +13428,6 @@
     "BacktestConfig": {
       "type": "object",
       "properties": {
-        "annotations": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          }
-        },
         "condition": {
           "type": "string"
         },
@@ -13846,8 +13437,16 @@
             "$ref": "#/definitions/AlertQuery"
           }
         },
+        "exec_err_state": {
+          "type": "string",
+          "enum": [
+            "OK",
+            "Alerting",
+            "Error"
+          ]
+        },
         "for": {
-          "$ref": "#/definitions/Duration"
+          "type": "string"
         },
         "from": {
           "type": "string",
@@ -13856,11 +13455,21 @@
         "interval": {
           "$ref": "#/definitions/Duration"
         },
+        "keep_firing_for": {
+          "type": "string"
+        },
         "labels": {
           "type": "object",
           "additionalProperties": {
             "type": "string"
           }
+        },
+        "missing_series_evals_to_resolve": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "namespace_uid": {
+          "type": "string"
         },
         "no_data_state": {
           "type": "string",
@@ -13870,12 +13479,18 @@
             "OK"
           ]
         },
+        "rule_group": {
+          "type": "string"
+        },
         "title": {
           "type": "string"
         },
         "to": {
           "type": "string",
           "format": "date-time"
+        },
+        "uid": {
+          "type": "string"
         }
       }
     },
@@ -14168,6 +13783,10 @@
           "description": "MaxPathLenZero indicates that BasicConstraintsValid==true\nand MaxPathLen==0 should be interpreted as an actual\nmaximum path length of zero. Otherwise, that combination is\ninterpreted as MaxPathLen not being set.",
           "type": "boolean"
         },
+        "NotAfter": {
+          "type": "string",
+          "format": "date-time"
+        },
         "NotBefore": {
           "type": "string",
           "format": "date-time"
@@ -14246,6 +13865,13 @@
             "format": "uint8"
           }
         },
+        "RawSignatureAlgorithm": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint8"
+          }
+        },
         "RawSubject": {
           "type": "array",
           "items": {
@@ -14277,7 +13903,7 @@
           "type": "boolean"
         },
         "SerialNumber": {
-          "type": "string"
+          "type": "integer"
         },
         "Signature": {
           "type": "array",
@@ -14451,6 +14077,26 @@
         "$ref": "#/definitions/EmbeddedContactPoint"
       }
     },
+    "ConvertAlertmanagerResponse": {
+      "type": "object",
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "errorType": {
+          "type": "string"
+        },
+        "rename_resources": {
+          "$ref": "#/definitions/RenameResources"
+        },
+        "stats": {
+          "$ref": "#/definitions/MergeStats"
+        },
+        "status": {
+          "type": "string"
+        }
+      }
+    },
     "ConvertPrometheusResponse": {
       "type": "object",
       "properties": {
@@ -14464,9 +14110,6 @@
           "type": "string"
         }
       }
-    },
-    "CookieType": {
-      "type": "string"
     },
     "Correlation": {
       "description": "Correlation is the model for correlations definitions",
@@ -14581,7 +14224,7 @@
       }
     },
     "CorrelationType": {
-      "description": "the type of correlation, either query for containing query information, or external for containing an external URL\n+enum",
+      "description": "the type of correlation, either query for containing query information, or external for containing an external URL",
       "type": "string"
     },
     "CounterResetHint": {
@@ -14649,7 +14292,7 @@
       ],
       "properties": {
         "apiVersion": {
-          "description": "APIVersion defines the versioned schema of this representation of an object.\nServers should convert recognized schemas to the latest internal value, and\nmay reject unrecognized values.\nMore info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources\n+optional",
+          "description": "APIVersion defines the versioned schema of this representation of an object.\nServers should convert recognized schemas to the latest internal value, and\nmay reject unrecognized values.\nMore info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
           "type": "string"
         },
         "dashboard": {
@@ -14675,7 +14318,7 @@
           "type": "string"
         },
         "kind": {
-          "description": "Kind is a string value representing the REST resource this object represents.\nServers may infer this from the endpoint the client submits requests to.\nCannot be updated.\nIn CamelCase.\nMore info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds\n+optional",
+          "description": "Kind is a string value representing the REST resource this object represents.\nServers may infer this from the endpoint the client submits requests to.\nCannot be updated.\nIn CamelCase.\nMore info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
           "type": "string"
         },
         "name": {
@@ -14709,14 +14352,15 @@
         "folderId": {
           "description": "ID of the folder where the library element is stored.\n\nDeprecated: use FolderUID instead",
           "type": "integer",
-          "format": "int64"
+          "format": "int64",
+          "x-deprecated": true
         },
         "folderUid": {
           "description": "UID of the folder where the library element is stored.",
           "type": "string"
         },
         "kind": {
-          "description": "Kind of element to create, Use 1 for library panels or 2 for c.\nDescription:\n1 - library panels",
+          "description": "Kind of element to create, Use 1 for library panels or 2 for c.\nDescription:\n- 1 - library panels",
           "type": "integer",
           "format": "int64",
           "enum": [
@@ -14784,6 +14428,12 @@
         },
         "subject": {
           "type": "string"
+        },
+        "urls": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ReportURLItem"
+          }
         }
       }
     },
@@ -14858,10 +14508,6 @@
         },
         "uid": {
           "type": "string"
-        },
-        "version": {
-          "type": "integer",
-          "format": "int64"
         }
       }
     },
@@ -14948,7 +14594,8 @@
         "folderId": {
           "description": "Deprecated: use FolderUID instead",
           "type": "integer",
-          "format": "int64"
+          "format": "int64",
+          "x-deprecated": true
         },
         "folderUid": {
           "type": "string"
@@ -14960,7 +14607,7 @@
           "type": "boolean"
         },
         "permission": {
-          "$ref": "#/definitions/PermissionType"
+          "$ref": "#/definitions/DashboardaccessPermissionType"
         },
         "permissionName": {
           "type": "string"
@@ -15028,7 +14675,7 @@
       "type": "object",
       "properties": {
         "permission": {
-          "$ref": "#/definitions/PermissionType"
+          "$ref": "#/definitions/DashboardaccessPermissionType"
         },
         "role": {
           "type": "string",
@@ -15050,14 +14697,14 @@
       }
     },
     "DashboardCreateCommand": {
-      "description": "These are the values expected to be sent from an end user\n+k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object",
+      "description": "These are the values expected to be sent from an end user",
       "type": "object",
       "required": [
         "dashboard"
       ],
       "properties": {
         "apiVersion": {
-          "description": "APIVersion defines the versioned schema of this representation of an object.\nServers should convert recognized schemas to the latest internal value, and\nmay reject unrecognized values.\nMore info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources\n+optional",
+          "description": "APIVersion defines the versioned schema of this representation of an object.\nServers should convert recognized schemas to the latest internal value, and\nmay reject unrecognized values.\nMore info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
           "type": "string"
         },
         "dashboard": {
@@ -15075,7 +14722,7 @@
           "default": false
         },
         "kind": {
-          "description": "Kind is a string value representing the REST resource this object represents.\nServers may infer this from the endpoint the client submits requests to.\nCannot be updated.\nIn CamelCase.\nMore info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds\n+optional",
+          "description": "Kind is a string value representing the REST resource this object represents.\nServers may infer this from the endpoint the client submits requests to.\nCannot be updated.\nIn CamelCase.\nMore info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
           "type": "string"
         },
         "name": {
@@ -15133,7 +14780,8 @@
         "folderId": {
           "description": "Deprecated: use FolderUID instead",
           "type": "integer",
-          "format": "int64"
+          "format": "int64",
+          "x-deprecated": true
         },
         "folderTitle": {
           "type": "string"
@@ -15151,9 +14799,6 @@
           "type": "boolean"
         },
         "isSnapshot": {
-          "type": "boolean"
-        },
-        "isStarred": {
           "type": "boolean"
         },
         "provisioned": {
@@ -15184,14 +14829,6 @@
         "version": {
           "type": "integer",
           "format": "int64"
-        }
-      }
-    },
-    "DashboardRedirect": {
-      "type": "object",
-      "properties": {
-        "redirectUri": {
-          "type": "string"
         }
       }
     },
@@ -15292,6 +14929,10 @@
           }
         }
       }
+    },
+    "DashboardaccessPermissionType": {
+      "type": "integer",
+      "format": "int64"
     },
     "DataLink": {
       "description": "DataLink define what",
@@ -15472,7 +15113,6 @@
       }
     },
     "DataTopic": {
-      "description": "nolint:revive",
       "type": "string",
       "title": "DataTopic is used to identify which topic the frame should be assigned to."
     },
@@ -15585,7 +15225,7 @@
       "type": "string"
     },
     "DsPermissionType": {
-      "description": "Datasource permission\nDescription:\n`0` - No Access\n`1` - Query\n`2` - Edit\nEnum: 0,1,2",
+      "description": "Datasource permission\nDescription:\n- `0` - No Access\n- `1` - Query\n- `2` - Edit",
       "type": "integer",
       "format": "int64"
     },
@@ -15876,6 +15516,44 @@
         }
       }
     },
+    "ExternalAlertmanagerConfig": {
+      "type": "object",
+      "properties": {
+        "alertmanager_config": {
+          "$ref": "#/definitions/Config"
+        },
+        "template_files": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "ExternalAlertmanagerStatus": {
+      "type": "object",
+      "required": [
+        "cluster",
+        "config",
+        "uptime",
+        "versionInfo"
+      ],
+      "properties": {
+        "cluster": {
+          "$ref": "#/definitions/clusterStatus"
+        },
+        "config": {
+          "$ref": "#/definitions/Config"
+        },
+        "uptime": {
+          "description": "uptime",
+          "type": "string"
+        },
+        "versionInfo": {
+          "$ref": "#/definitions/versionInfo"
+        }
+      }
+    },
     "ExtraConfiguration": {
       "type": "object",
       "properties": {
@@ -15885,8 +15563,9 @@
         "identifier": {
           "type": "string"
         },
-        "merge_matchers": {
-          "$ref": "#/definitions/Matchers"
+        "managed_by": {
+          "description": "ManagedBy is \"manual\" or \"auto-sync\", computed server-side so callers don't need configs:get\nto tell the two apart.",
+          "type": "string"
         },
         "template_files": {
           "type": "object",
@@ -16117,7 +15796,8 @@
         "id": {
           "description": "Deprecated: use UID instead",
           "type": "integer",
-          "format": "int64"
+          "format": "int64",
+          "x-deprecated": true
         },
         "managedBy": {
           "$ref": "#/definitions/ManagerKind"
@@ -16176,6 +15856,29 @@
           "type": "string"
         },
         "uid": {
+          "type": "string"
+        }
+      }
+    },
+    "FooterItem": {
+      "type": "object",
+      "properties": {
+        "color": {
+          "type": "string"
+        },
+        "fontSize": {
+          "type": "string"
+        },
+        "fontStyle": {
+          "type": "string"
+        },
+        "fontWeight": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        },
+        "value": {
           "type": "string"
         }
       }
@@ -16286,7 +15989,7 @@
       }
     },
     "FrameType": {
-      "description": "A FrameType string, when present in a frame's metadata, asserts that the\nframe's structure conforms to the FrameType's specification.\nThis property is currently optional, so FrameType may be FrameTypeUnknown even if the properties of\nthe Frame correspond to a defined FrameType.\n+enum",
+      "description": "A FrameType string, when present in a frame's metadata, asserts that the\nframe's structure conforms to the FrameType's specification.\nThis property is currently optional, so FrameType may be FrameTypeUnknown even if the properties of\nthe Frame correspond to a defined FrameType.",
       "type": "string"
     },
     "FrameTypeVersion": {
@@ -16630,6 +16333,9 @@
         },
         "uid": {
           "type": "string"
+        },
+        "version": {
+          "type": "string"
         }
       }
     },
@@ -16738,8 +16444,7 @@
           "format": "int64"
         },
         "last_applied": {
-          "type": "string",
-          "format": "date-time"
+          "type": "string"
         },
         "template_file_provenances": {
           "type": "object",
@@ -16765,6 +16470,10 @@
             "internal",
             "external"
           ]
+        },
+        "external_alertmanager_uid": {
+          "description": "ExternalAlertmanagerUID is the UID of the Mimir/Cortex Alertmanager datasource being\nsynced, or empty if sync is not configured for this org.",
+          "type": "string"
         }
       }
     },
@@ -16780,6 +16489,12 @@
         "interval": {
           "$ref": "#/definitions/Duration"
         },
+        "labels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
         "limit": {
           "type": "integer",
           "format": "int64"
@@ -16789,6 +16504,12 @@
         },
         "query_offset": {
           "type": "string"
+        },
+        "remote_write": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RemoteWriteConfig"
+          }
         },
         "rules": {
           "type": "array",
@@ -16827,8 +16548,7 @@
         },
         "uptime": {
           "description": "uptime",
-          "type": "string",
-          "format": "date-time"
+          "type": "string"
         },
         "versionInfo": {
           "$ref": "#/definitions/versionInfo"
@@ -16948,25 +16668,8 @@
         }
       }
     },
-    "Group": {
-      "type": "object",
-      "properties": {
-        "groupID": {
-          "type": "string"
-        },
-        "mappings": {}
-      }
-    },
-    "GroupAttributes": {
-      "type": "object",
-      "properties": {
-        "roles": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        }
-      }
+    "Gone": {
+      "type": "object"
     },
     "HTTPClientConfig": {
       "type": "object",
@@ -17194,7 +16897,8 @@
         "folderId": {
           "description": "Deprecated: use FolderUID instead",
           "type": "integer",
-          "format": "int64"
+          "format": "int64",
+          "x-deprecated": true
         },
         "folderUid": {
           "type": "string"
@@ -17230,7 +16934,8 @@
         "folderId": {
           "description": "Deprecated: use FolderUID instead",
           "type": "integer",
-          "format": "int64"
+          "format": "int64",
+          "x-deprecated": true
         },
         "folderUid": {
           "type": "string"
@@ -17321,8 +17026,7 @@
       "properties": {
         "lastNotifyAttempt": {
           "description": "A timestamp indicating the last attempt to deliver a notification regardless of the outcome.\nFormat: date-time",
-          "type": "string",
-          "format": "date-time"
+          "type": "string"
         },
         "lastNotifyAttemptDuration": {
           "description": "Duration of the last attempt to deliver a notification in humanized format (`1s` or `15ms`, etc).",
@@ -17402,7 +17106,7 @@
           "$ref": "#/definitions/URL"
         },
         "Key": {
-          "description": "Key is the Go in-memory representation of this key. It must have one\nof these types:\ned25519.PublicKey\ned25519.PrivateKey\necdsa.PublicKey\necdsa.PrivateKey\nrsa.PublicKey\nrsa.PrivateKey\n[]byte (a symmetric key)\n\nWhen marshaling this JSONWebKey into JSON, the \"kty\" header parameter\nwill be automatically set based on the type of this field."
+          "description": "Key is the Go in-memory representation of this key. It must have one\nof these types:\n- ed25519.PublicKey\n- ed25519.PrivateKey\n- *ecdsa.PublicKey\n- *ecdsa.PrivateKey\n- *rsa.PublicKey\n- *rsa.PrivateKey\n- []byte (a symmetric key)\n\nWhen marshaling this JSONWebKey into JSON, the \"kty\" header parameter\nwill be automatically set based on the type of this field."
         },
         "KeyID": {
           "description": "Key identifier, parsed from `kid` header.",
@@ -17473,32 +17177,10 @@
       "type": "integer",
       "format": "int64"
     },
-    "Label": {
-      "type": "object",
-      "title": "Label is a key/value pair of strings.",
-      "properties": {
-        "Name": {
-          "type": "string"
-        }
-      }
-    },
-    "LabelSet": {
-      "description": "A LabelSet is a collection of LabelName and LabelValue pairs.  The LabelSet\nmay be fully-qualified down to the point where it may resolve to a single\nMetric in the data store or not.  All operations that occur within the realm\nof a LabelSet can emit a vector of Metric entities to which the LabelSet may\nmatch.",
-      "type": "object",
-      "additionalProperties": {
-        "$ref": "#/definitions/LabelValue"
-      }
-    },
-    "LabelValue": {
-      "type": "string",
-      "title": "A LabelValue is an associated value for a LabelName."
-    },
     "Labels": {
-      "description": "Labels is a sorted set of labels. Order has to be guaranteed upon\ninstantiation.",
-      "type": "array",
-      "items": {
-        "$ref": "#/definitions/Label"
-      }
+      "description": "Each name and value is preceded by its length, encoded as a single byte\nfor size 0-254, or the following 3 bytes little-endian, if the first byte is 255.\nMaximum length allowed is 2^24 or 16MB.\nNames are in order.",
+      "type": "object",
+      "title": "Labels is implemented by a single flat string holding name/value pairs."
     },
     "LibraryElementArrayResponse": {
       "type": "object",
@@ -17537,7 +17219,8 @@
         "id": {
           "description": "Deprecated: this field will be removed in the future",
           "type": "integer",
-          "format": "int64"
+          "format": "int64",
+          "x-deprecated": true
         },
         "kind": {
           "type": "integer",
@@ -17567,7 +17250,8 @@
         "folderId": {
           "description": "Deprecated: use FolderUID instead",
           "type": "integer",
-          "format": "int64"
+          "format": "int64",
+          "x-deprecated": true
         },
         "folderUid": {
           "type": "string"
@@ -17583,9 +17267,7 @@
         "meta": {
           "$ref": "#/definitions/LibraryElementDTOMeta"
         },
-        "model": {
-          "type": "object"
-        },
+        "model": {},
         "name": {
           "type": "string"
         },
@@ -17763,7 +17445,7 @@
       }
     },
     "ManagerKind": {
-      "description": "It can be a user or a tool or a generic API client.\n+enum",
+      "description": "It can be a user or a tool or a generic API client.",
       "type": "string",
       "title": "ManagerKind is the type of manager, which is responsible for managing the resource."
     },
@@ -17819,6 +17501,44 @@
       "type": "array",
       "items": {
         "$ref": "#/definitions/Matcher"
+      }
+    },
+    "MergeStats": {
+      "type": "object",
+      "title": "MergeStats describes which resources were added during configuration merge.",
+      "properties": {
+        "added_inhibition_rules": {
+          "description": "AddedInhibitionRules contains the names of inhibition rules added",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "added_receivers": {
+          "description": "AddedReceivers contains the names of receivers added (post-rename if renamed)",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "added_route": {
+          "description": "AddedRoute is the identifier of the routing sub-tree added to the configuration",
+          "type": "string"
+        },
+        "added_templates": {
+          "description": "AddedTemplates contains the names of templates added",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "added_time_intervals": {
+          "description": "AddedTimeIntervals contains the names of time intervals added (post-rename if renamed)",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
       }
     },
     "Metadata": {
@@ -18013,6 +17733,9 @@
       "description": "Name represents an X.509 distinguished name. This only includes the common\nelements of a DN. Note that Name is only an approximation of the X.509\nstructure. If an accurate representation is needed, asn1.Unmarshal the raw\nsubject or issuer as an [RDNSequence].",
       "type": "object",
       "properties": {
+        "CommonName": {
+          "type": "string"
+        },
         "Country": {
           "type": "array",
           "items": {
@@ -18037,6 +17760,30 @@
           "type": "array",
           "items": {
             "$ref": "#/definitions/AttributeTypeAndValue"
+          }
+        },
+        "Organization": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "OrganizationalUnit": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "PostalCode": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "Province": {
+          "type": "array",
+          "items": {
+            "type": "string"
           }
         },
         "SerialNumber": {
@@ -18455,6 +18202,10 @@
         "avatarUrl": {
           "type": "string"
         },
+        "created": {
+          "type": "string",
+          "format": "date-time"
+        },
         "email": {
           "type": "string"
         },
@@ -18631,14 +18382,15 @@
         "folderId": {
           "description": "ID of the folder where the library element is stored.\n\nDeprecated: use FolderUID instead",
           "type": "integer",
-          "format": "int64"
+          "format": "int64",
+          "x-deprecated": true
         },
         "folderUid": {
           "description": "UID of the folder where the library element is stored.",
           "type": "string"
         },
         "kind": {
-          "description": "Kind of element to create, Use 1 for library panels or 2 for c.\nDescription:\n1 - library panels",
+          "description": "Kind of element to create, Use 1 for library panels or 2 for c.\nDescription:\n- 1 - library panels",
           "type": "integer",
           "format": "int64",
           "enum": [
@@ -18646,8 +18398,7 @@
           ]
         },
         "model": {
-          "description": "The JSON model for the library element.",
-          "type": "object"
+          "description": "The JSON model for the library element."
         },
         "name": {
           "description": "Name of the library element.",
@@ -18666,14 +18417,8 @@
     "PatchPrefsCmd": {
       "type": "object",
       "properties": {
-        "cookies": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/CookieType"
-          }
-        },
         "homeDashboardId": {
-          "description": "The numerical :id of a favorited dashboard",
+          "description": "The numerical :id of a favorited dashboard\nDeprecated: Use HomeDashboardUID instead",
           "type": "integer",
           "format": "int64",
           "default": 0
@@ -18690,9 +18435,6 @@
         "queryHistory": {
           "$ref": "#/definitions/QueryHistoryPreference"
         },
-        "regionalFormat": {
-          "type": "string"
-        },
         "theme": {
           "type": "string",
           "enum": [
@@ -18701,11 +18443,8 @@
           ]
         },
         "timezone": {
-          "type": "string",
-          "enum": [
-            "utc",
-            "browser"
-          ]
+          "description": "Any IANA timezone string (e.g. America/New_York), 'utc', 'browser', or empty string",
+          "type": "string"
         },
         "weekStart": {
           "type": "string"
@@ -18744,10 +18483,6 @@
     },
     "PermissionDenied": {
       "type": "object"
-    },
-    "PermissionType": {
-      "type": "integer",
-      "format": "int64"
     },
     "Playlist": {
       "description": "Playlist model",
@@ -18861,7 +18596,7 @@
           "type": "string"
         },
         "value": {
-          "description": "Value depends on type and describes the playlist item.\n\ndashboard_by_id: The value is an internal numerical identifier set by Grafana. This\nis not portable as the numerical identifier is non-deterministic between different instances.\nWill be replaced by dashboard_by_uid in the future. (deprecated)\ndashboard_by_tag: The value is a tag which is set on any number of dashboards. All\ndashboards behind the tag will be added to the playlist.\ndashboard_by_uid: The value is the dashboard UID",
+          "description": "Value depends on type and describes the playlist item.\n\n- dashboard_by_id: The value is an internal numerical identifier set by Grafana. This\nis not portable as the numerical identifier is non-deterministic between different instances.\nWill be replaced by dashboard_by_uid in the future. (deprecated)\n- dashboard_by_tag: The value is a tag which is set on any number of dashboards. All\ndashboards behind the tag will be added to the playlist.\n- dashboard_by_uid: The value is the dashboard UID",
           "type": "string"
         }
       }
@@ -18989,105 +18724,14 @@
       "description": "nolint:revive",
       "type": "object",
       "properties": {
-        "discord_configs": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/DiscordConfig"
-          }
-        },
-        "email_configs": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/EmailConfig"
-          }
-        },
         "grafana_managed_receiver_configs": {
           "type": "array",
           "items": {
             "$ref": "#/definitions/PostableGrafanaReceiver"
           }
         },
-        "jira_configs": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/JiraConfig"
-          }
-        },
-        "msteams_configs": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/MSTeamsConfig"
-          }
-        },
-        "msteamsv2_configs": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/MSTeamsV2Config"
-          }
-        },
         "name": {
-          "description": "A unique identifier for this receiver.",
           "type": "string"
-        },
-        "opsgenie_configs": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/OpsGenieConfig"
-          }
-        },
-        "pagerduty_configs": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/PagerdutyConfig"
-          }
-        },
-        "pushover_configs": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/PushoverConfig"
-          }
-        },
-        "slack_configs": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/SlackConfig"
-          }
-        },
-        "sns_configs": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/SNSConfig"
-          }
-        },
-        "telegram_configs": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/TelegramConfig"
-          }
-        },
-        "victorops_configs": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/VictorOpsConfig"
-          }
-        },
-        "webex_configs": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/WebexConfig"
-          }
-        },
-        "webhook_configs": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/WebhookConfig"
-          }
-        },
-        "wechat_configs": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/WechatConfig"
-          }
         }
       }
     },
@@ -19172,6 +18816,9 @@
         },
         "uid": {
           "type": "string"
+        },
+        "version": {
+          "type": "string"
         }
       }
     },
@@ -19250,6 +18897,10 @@
             "internal",
             "external"
           ]
+        },
+        "external_alertmanager_uid": {
+          "description": "ExternalAlertmanagerUID is the UID of the Mimir/Cortex Alertmanager datasource to sync\nconfiguration from. Empty string disables sync for this org.",
+          "type": "string"
         }
       }
     },
@@ -19265,6 +18916,12 @@
         "interval": {
           "$ref": "#/definitions/Duration"
         },
+        "labels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
         "limit": {
           "type": "integer",
           "format": "int64"
@@ -19274,6 +18931,12 @@
         },
         "query_offset": {
           "type": "string"
+        },
+        "remote_write": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RemoteWriteConfig"
+          }
         },
         "rules": {
           "type": "array",
@@ -19289,37 +18952,7 @@
         }
       }
     },
-    "PostableUserConfig": {
-      "type": "object",
-      "properties": {
-        "alertmanager_config": {
-          "$ref": "#/definitions/PostableApiAlertingConfig"
-        },
-        "extra_config": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/ExtraConfiguration"
-          }
-        },
-        "template_files": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          }
-        }
-      }
-    },
-    "PreferencesCookiePreferences": {
-      "description": "+k8s:openapi-gen=true",
-      "type": "object",
-      "properties": {
-        "analytics": {},
-        "functional": {},
-        "performance": {}
-      }
-    },
     "PreferencesNavbarPreference": {
-      "description": "+k8s:openapi-gen=true",
       "type": "object",
       "properties": {
         "bookmarkUrls": {
@@ -19331,7 +18964,6 @@
       }
     },
     "PreferencesQueryHistoryPreference": {
-      "description": "+k8s:openapi-gen=true",
       "type": "object",
       "properties": {
         "homeTab": {
@@ -19341,18 +18973,18 @@
       }
     },
     "PreferencesSpec": {
-      "description": "+k8s:openapi-gen=true",
       "type": "object",
       "properties": {
-        "cookiePreferences": {
-          "$ref": "#/definitions/PreferencesCookiePreferences"
-        },
         "homeDashboardUID": {
-          "description": "UID for the home dashboard",
+          "description": "UID for the home dashboard. The reserved value \"global-home\" is not a\ndashboard UID: it selects the instance default home (home_page, the\nconfigured home dashboard file, or the built-in home page) instead of\nfalling through to lower-precedence preferences.",
+          "type": "string"
+        },
+        "homeURL": {
+          "description": "Explicit home URL (NOTE: this can only be modified in the system settings)",
           "type": "string"
         },
         "language": {
-          "description": "Selected language (beta)",
+          "description": "Selected language",
           "type": "string"
         },
         "navbar": {
@@ -19361,16 +18993,12 @@
         "queryHistory": {
           "$ref": "#/definitions/PreferencesQueryHistoryPreference"
         },
-        "regionalFormat": {
-          "description": "Selected locale (beta)",
-          "type": "string"
-        },
         "theme": {
-          "description": "light, dark, empty is default",
+          "description": "user interface theme",
           "type": "string"
         },
         "timezone": {
-          "description": "The timezone selection\nTODO: this should use the timezone defined in common",
+          "description": "The timezone selection",
           "type": "string"
         },
         "weekStart": {
@@ -20312,6 +19940,34 @@
         }
       }
     },
+    "RemoteWriteConfig": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string"
+        }
+      }
+    },
+    "RenameResources": {
+      "description": "RenameResources describes which resources were renamed to avoid conflicts",
+      "type": "object",
+      "properties": {
+        "receivers": {
+          "description": "Receivers maps old receiver names to new receiver names",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "time_intervals": {
+          "description": "TimeIntervals maps old time interval names to new time interval names",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "Report": {
       "type": "object",
       "properties": {
@@ -20380,6 +20036,12 @@
           "type": "string",
           "format": "date-time"
         },
+        "urls": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ReportURLItem"
+          }
+        },
         "userId": {
           "type": "integer",
           "format": "int64"
@@ -20412,9 +20074,7 @@
         "dashboard": {
           "$ref": "#/definitions/ReportDashboardID"
         },
-        "reportVariables": {
-          "type": "object"
-        },
+        "reportVariables": {},
         "timeRange": {
           "$ref": "#/definitions/ReportTimeRange"
         }
@@ -20443,9 +20103,13 @@
           "type": "string"
         },
         "id": {
-          "description": "Send the report to the emails specified in the report. Required if emails is not present.",
+          "description": "Numeric ID of the report. Can send either ID or UID. If both are present, UID takes precedence.",
           "type": "string",
           "format": "int64"
+        },
+        "uid": {
+          "description": "UID of the report. Can send either ID or UID. If both are present, UID takes precedence.",
+          "type": "string"
         },
         "useEmailsFromReport": {
           "description": "Send the report to the emails specified in the report. Required if emails is not present.",
@@ -20456,6 +20120,9 @@
     "ReportOptions": {
       "type": "object",
       "properties": {
+        "csvEncoding": {
+          "type": "string"
+        },
         "layout": {
           "type": "string"
         },
@@ -20514,6 +20181,15 @@
         "embeddedImageTheme": {
           "type": "string"
         },
+        "footerFontFamily": {
+          "type": "string"
+        },
+        "footerItems": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/FooterItem"
+          }
+        },
         "id": {
           "type": "integer",
           "format": "int64"
@@ -20522,8 +20198,17 @@
           "type": "integer",
           "format": "int64"
         },
+        "pdfDashboardTitleEnabled": {
+          "type": "boolean"
+        },
+        "pdfHeaderEnabled": {
+          "type": "boolean"
+        },
         "pdfTheme": {
           "type": "string"
+        },
+        "pdfTimeRangeEnabled": {
+          "type": "boolean"
         },
         "userId": {
           "type": "integer",
@@ -20538,6 +20223,17 @@
           "type": "string"
         },
         "to": {
+          "type": "string"
+        }
+      }
+    },
+    "ReportURLItem": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "url": {
           "type": "string"
         }
       }
@@ -21011,6 +20707,12 @@
         "interval": {
           "$ref": "#/definitions/Duration"
         },
+        "labels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
         "limit": {
           "type": "integer",
           "format": "int64"
@@ -21020,6 +20722,12 @@
         },
         "query_offset": {
           "type": "string"
+        },
+        "remote_write": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RemoteWriteConfig"
+          }
         },
         "rules": {
           "type": "array",
@@ -21130,7 +20838,8 @@
         "folderId": {
           "description": "Deprecated: use FolderUID instead",
           "type": "integer",
-          "format": "int64"
+          "format": "int64",
+          "x-deprecated": true
         },
         "folderUid": {
           "type": "string"
@@ -21147,32 +20856,6 @@
         "userId": {
           "type": "integer",
           "format": "int64"
-        }
-      }
-    },
-    "SearchDTO": {
-      "type": "object",
-      "properties": {
-        "action": {
-          "type": "string"
-        },
-        "basicRole": {
-          "type": "string"
-        },
-        "onlyRoles": {
-          "type": "boolean"
-        },
-        "roleName": {
-          "type": "string"
-        },
-        "scope": {
-          "type": "string"
-        },
-        "teamId": {
-          "type": "string"
-        },
-        "userId": {
-          "type": "string"
         }
       }
     },
@@ -21200,7 +20883,6 @@
       }
     },
     "SearchOrgServiceAccountsResult": {
-      "description": "swagger: model",
       "type": "object",
       "properties": {
         "page": {
@@ -21242,50 +20924,6 @@
           "format": "int64"
         },
         "totalCount": {
-          "type": "integer",
-          "format": "int64"
-        }
-      }
-    },
-    "SearchResult": {
-      "type": "object",
-      "properties": {
-        "result": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/SearchResultItem"
-          }
-        }
-      }
-    },
-    "SearchResultItem": {
-      "type": "object",
-      "properties": {
-        "action": {
-          "type": "string"
-        },
-        "basicRole": {
-          "type": "string"
-        },
-        "orgId": {
-          "type": "integer",
-          "format": "int64"
-        },
-        "roleName": {
-          "type": "string"
-        },
-        "scope": {
-          "type": "string"
-        },
-        "teamId": {
-          "type": "integer",
-          "format": "int64"
-        },
-        "userId": {
-          "type": "integer",
-          "format": "int64"
-        },
-        "version": {
           "type": "integer",
           "format": "int64"
         }
@@ -21369,7 +21007,6 @@
       "$ref": "#/definitions/URL"
     },
     "ServiceAccountDTO": {
-      "description": "swagger: model",
       "type": "object",
       "properties": {
         "accessControl": {
@@ -21885,7 +21522,6 @@
       }
     },
     "State": {
-      "description": "+enum",
       "type": "string"
     },
     "Status": {
@@ -22057,7 +21693,7 @@
           "format": "int64"
         },
         "permission": {
-          "$ref": "#/definitions/PermissionType"
+          "$ref": "#/definitions/TeamPermissionType"
         },
         "uid": {
           "type": "string"
@@ -22078,12 +21714,18 @@
           "type": "integer",
           "format": "int64"
         },
-        "uid": {
+        "teamUid": {
           "type": "string"
+        },
+        "uid": {
+          "description": "Deprecated: always empty; no per-entry id.",
+          "type": "string",
+          "x-deprecated": true
         }
       }
     },
     "TeamGroupMapping": {
+      "description": "---------------------",
       "type": "object",
       "properties": {
         "groupId": {
@@ -22148,7 +21790,7 @@
           "format": "int64"
         },
         "permission": {
-          "$ref": "#/definitions/PermissionType"
+          "$ref": "#/definitions/TeamPermissionType"
         },
         "teamId": {
           "type": "integer",
@@ -22168,6 +21810,10 @@
           "type": "string"
         }
       }
+    },
+    "TeamPermissionType": {
+      "type": "integer",
+      "format": "int64"
     },
     "TelegramConfig": {
       "type": "object",
@@ -22263,79 +21909,8 @@
     "TempUserStatus": {
       "type": "string"
     },
-    "TestReceiverConfigResult": {
-      "type": "object",
-      "properties": {
-        "error": {
-          "type": "string"
-        },
-        "name": {
-          "type": "string"
-        },
-        "status": {
-          "type": "string"
-        },
-        "uid": {
-          "type": "string"
-        }
-      }
-    },
-    "TestReceiverResult": {
-      "type": "object",
-      "properties": {
-        "grafana_managed_receiver_configs": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/TestReceiverConfigResult"
-          }
-        },
-        "name": {
-          "type": "string"
-        }
-      }
-    },
-    "TestReceiversConfigAlertParams": {
-      "type": "object",
-      "properties": {
-        "annotations": {
-          "$ref": "#/definitions/LabelSet"
-        },
-        "labels": {
-          "$ref": "#/definitions/LabelSet"
-        }
-      }
-    },
-    "TestReceiversConfigBodyParams": {
-      "type": "object",
-      "properties": {
-        "alert": {
-          "$ref": "#/definitions/TestReceiversConfigAlertParams"
-        },
-        "receivers": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/PostableApiReceiver"
-          }
-        }
-      }
-    },
-    "TestReceiversResult": {
-      "type": "object",
-      "properties": {
-        "alert": {
-          "$ref": "#/definitions/TestReceiversConfigAlertParams"
-        },
-        "notified_at": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "receivers": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/TestReceiverResult"
-          }
-        }
-      }
+    "TemplateKind": {
+      "type": "string"
     },
     "TestRulePayload": {
       "type": "object",
@@ -22369,6 +21944,9 @@
           "items": {
             "$ref": "#/definitions/postableAlert"
           }
+        },
+        "kind": {
+          "$ref": "#/definitions/TemplateKind"
         },
         "name": {
           "description": "Name of the template file.",
@@ -22718,65 +22296,27 @@
       }
     },
     "Type": {
-      "description": "+enum",
       "type": "string"
     },
     "TypeMeta": {
-      "description": "+k8s:deepcopy-gen=false",
+      "description": "TypeMeta describes an individual object in an API response or request\nwith strings representing the type of the object and its API schema version.\nStructures that are versioned or persisted should inline TypeMeta.",
       "type": "object",
-      "title": "TypeMeta describes an individual object in an API response or request\nwith strings representing the type of the object and its API schema version.\nStructures that are versioned or persisted should inline TypeMeta.",
       "properties": {
         "apiVersion": {
-          "description": "APIVersion defines the versioned schema of this representation of an object.\nServers should convert recognized schemas to the latest internal value, and\nmay reject unrecognized values.\nMore info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources\n+optional",
+          "description": "APIVersion defines the versioned schema of this representation of an object.\nServers should convert recognized schemas to the latest internal value, and\nmay reject unrecognized values.\nMore info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
           "type": "string"
         },
         "kind": {
-          "description": "Kind is a string value representing the REST resource this object represents.\nServers may infer this from the endpoint the client submits requests to.\nCannot be updated.\nIn CamelCase.\nMore info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds\n+optional",
+          "description": "Kind is a string value representing the REST resource this object represents.\nServers may infer this from the endpoint the client submits requests to.\nCannot be updated.\nIn CamelCase.\nMore info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
           "type": "string"
         }
       }
     },
-    "URL": {
-      "description": "The general form represented is:\n\n[scheme:][//[userinfo@]host][/]path[?query][#fragment]\n\nURLs that do not start with a slash after the scheme are interpreted as:\n\nscheme:opaque[?query][#fragment]\n\nThe Host field contains the host and port subcomponents of the URL.\nWhen the port is present, it is separated from the host with a colon.\nWhen the host is an IPv6 address, it must be enclosed in square brackets:\n\"[fe80::1]:80\". The [net.JoinHostPort] function combines a host and port\ninto a string suitable for the Host field, adding square brackets to\nthe host when necessary.\n\nNote that the Path field is stored in decoded form: /%47%6f%2f becomes /Go/.\nA consequence is that it is impossible to tell which slashes in the Path were\nslashes in the raw URL and which were %2f. This distinction is rarely important,\nbut when it is, the code should use the [URL.EscapedPath] method, which preserves\nthe original encoding of Path.\n\nThe RawPath field is an optional field which is only set when the default\nencoding of Path is different from the escaped path. See the EscapedPath method\nfor more details.\n\nURL's String method uses the EscapedPath method to obtain the path.",
-      "type": "object",
-      "title": "A URL represents a parsed URL (technically, a URI reference).",
-      "properties": {
-        "ForceQuery": {
-          "type": "boolean"
-        },
-        "Fragment": {
-          "type": "string"
-        },
-        "Host": {
-          "type": "string"
-        },
-        "OmitHost": {
-          "type": "boolean"
-        },
-        "Opaque": {
-          "type": "string"
-        },
-        "Path": {
-          "type": "string"
-        },
-        "RawFragment": {
-          "type": "string"
-        },
-        "RawPath": {
-          "type": "string"
-        },
-        "RawQuery": {
-          "type": "string"
-        },
-        "Scheme": {
-          "type": "string"
-        },
-        "User": {
-          "$ref": "#/definitions/Userinfo"
-        }
-      }
-    },
-    "Unstructured": {
+    "URL": { 
+			"type": "string", 
+			"format": "url" 
+		},
+		"Unstructured": {
       "description": "Unstructured allows objects that do not have Golang structs registered to be manipulated\ngenerically.",
       "type": "object",
       "properties": {
@@ -23021,14 +22561,8 @@
     "UpdatePrefsCmd": {
       "type": "object",
       "properties": {
-        "cookies": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/CookieType"
-          }
-        },
         "homeDashboardId": {
-          "description": "The numerical :id of a favorited dashboard",
+          "description": "The numerical :id of a favorited dashboard\nDeprecated: Use HomeDashboardUID instead",
           "type": "integer",
           "format": "int64",
           "default": 0
@@ -23045,9 +22579,6 @@
         "queryHistory": {
           "$ref": "#/definitions/QueryHistoryPreference"
         },
-        "regionalFormat": {
-          "type": "string"
-        },
         "theme": {
           "type": "string",
           "enum": [
@@ -23057,11 +22588,8 @@
           ]
         },
         "timezone": {
-          "type": "string",
-          "enum": [
-            "utc",
-            "browser"
-          ]
+          "description": "Any IANA timezone string (e.g. America/New_York), 'utc', 'browser', or empty string",
+          "type": "string"
         },
         "weekStart": {
           "type": "string"
@@ -23111,10 +22639,6 @@
           "items": {
             "$ref": "#/definitions/Permission"
           }
-        },
-        "version": {
-          "type": "integer",
-          "format": "int64"
         }
       }
     },
@@ -23194,7 +22718,7 @@
       "type": "object",
       "properties": {
         "permission": {
-          "$ref": "#/definitions/PermissionType"
+          "$ref": "#/definitions/TeamPermissionType"
         }
       }
     },
@@ -23338,6 +22862,12 @@
     "UserSearchHitDTO": {
       "type": "object",
       "properties": {
+        "accessControl": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "boolean"
+          }
+        },
         "authLabels": {
           "type": "array",
           "items": {
@@ -23346,6 +22876,10 @@
         },
         "avatarUrl": {
           "type": "string"
+        },
+        "created": {
+          "type": "string",
+          "format": "date-time"
         },
         "email": {
           "type": "string"
@@ -23374,6 +22908,9 @@
           "type": "string"
         },
         "name": {
+          "type": "string"
+        },
+        "role": {
           "type": "string"
         },
         "uid": {
@@ -23608,8 +23145,7 @@
       "properties": {
         "generatorURL": {
           "description": "generator URL\nFormat: uri",
-          "type": "string",
-          "format": "uri"
+          "type": "string"
         },
         "labels": {
           "$ref": "#/definitions/labelSet"
@@ -23711,8 +23247,7 @@
         },
         "uptime": {
           "description": "uptime",
-          "type": "string",
-          "format": "date-time"
+          "type": "string"
         },
         "versionInfo": {
           "$ref": "#/definitions/versionInfo"
@@ -23774,21 +23309,6 @@
         }
       }
     },
-    "getGroupsResponse": {
-      "type": "object",
-      "properties": {
-        "groups": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/Group"
-          }
-        },
-        "total": {
-          "type": "integer",
-          "format": "int64"
-        }
-      }
-    },
     "gettableAlert": {
       "description": "GettableAlert gettable alert",
       "type": "object",
@@ -23808,8 +23328,7 @@
         },
         "endsAt": {
           "description": "ends at",
-          "type": "string",
-          "format": "date-time"
+          "type": "string"
         },
         "fingerprint": {
           "description": "fingerprint",
@@ -23817,8 +23336,7 @@
         },
         "generatorURL": {
           "description": "generator URL\nFormat: uri",
-          "type": "string",
-          "format": "uri"
+          "type": "string"
         },
         "labels": {
           "$ref": "#/definitions/labelSet"
@@ -23832,16 +23350,14 @@
         },
         "startsAt": {
           "description": "starts at",
-          "type": "string",
-          "format": "date-time"
+          "type": "string"
         },
         "status": {
           "$ref": "#/definitions/alertStatus"
         },
         "updatedAt": {
           "description": "updated at",
-          "type": "string",
-          "format": "date-time"
+          "type": "string"
         }
       }
     },
@@ -23887,8 +23403,7 @@
         },
         "endsAt": {
           "description": "ends at",
-          "type": "string",
-          "format": "date-time"
+          "type": "string"
         },
         "id": {
           "description": "id",
@@ -23902,16 +23417,14 @@
         },
         "startsAt": {
           "description": "starts at",
-          "type": "string",
-          "format": "date-time"
+          "type": "string"
         },
         "status": {
           "$ref": "#/definitions/silenceStatus"
         },
         "updatedAt": {
           "description": "updated at",
-          "type": "string",
-          "format": "date-time"
+          "type": "string"
         }
       }
     },
@@ -23945,8 +23458,7 @@
         },
         "endsAt": {
           "description": "ends at",
-          "type": "string",
-          "format": "date-time"
+          "type": "string"
         },
         "id": {
           "description": "id",
@@ -23957,16 +23469,14 @@
         },
         "startsAt": {
           "description": "starts at",
-          "type": "string",
-          "format": "date-time"
+          "type": "string"
         },
         "status": {
           "$ref": "#/definitions/silenceStatus"
         },
         "updatedAt": {
           "description": "updated at",
-          "type": "string",
-          "format": "date-time"
+          "type": "string"
         }
       }
     },
@@ -23981,6 +23491,9 @@
     "healthResponse": {
       "type": "object",
       "properties": {
+        "apiserver": {
+          "type": "string"
+        },
         "commit": {
           "type": "string"
         },
@@ -24036,14 +23549,6 @@
         "$ref": "#/definitions/matcher"
       }
     },
-    "messageResponse": {
-      "type": "object",
-      "properties": {
-        "message": {
-          "type": "string"
-        }
-      }
-    },
     "peerStatus": {
       "description": "PeerStatus peer status",
       "type": "object",
@@ -24083,21 +23588,18 @@
         },
         "endsAt": {
           "description": "ends at\nFormat: date-time",
-          "type": "string",
-          "format": "date-time"
+          "type": "string"
         },
         "generatorURL": {
           "description": "generator URL\nFormat: uri",
-          "type": "string",
-          "format": "uri"
+          "type": "string"
         },
         "labels": {
           "$ref": "#/definitions/labelSet"
         },
         "startsAt": {
           "description": "starts at\nFormat: date-time",
-          "type": "string",
-          "format": "date-time"
+          "type": "string"
         }
       }
     },
@@ -24129,8 +23631,7 @@
         },
         "endsAt": {
           "description": "ends at",
-          "type": "string",
-          "format": "date-time"
+          "type": "string"
         },
         "id": {
           "description": "id",
@@ -24141,8 +23642,7 @@
         },
         "startsAt": {
           "description": "starts at",
-          "type": "string",
-          "format": "date-time"
+          "type": "string"
         }
       }
     },
@@ -24286,16 +23786,14 @@
         },
         "endsAt": {
           "description": "ends at",
-          "type": "string",
-          "format": "date-time"
+          "type": "string"
         },
         "matchers": {
           "$ref": "#/definitions/matchers"
         },
         "startsAt": {
           "description": "starts at",
-          "type": "string",
-          "format": "date-time"
+          "type": "string"
         }
       }
     },
@@ -24365,7 +23863,10 @@
       }
     },
     "SMTPNotEnabledError": {
-      "description": "(empty)"
+      "description": "(empty)",
+      "schema": {
+        "$ref": "#/definitions/ErrorResponseBody"
+      }
     },
     "StateHistory": {
       "description": "(empty)",
@@ -24413,12 +23914,6 @@
         "items": {
           "$ref": "#/definitions/UserToken"
         }
-      }
-    },
-    "apiResponse": {
-      "description": "(empty)",
-      "schema": {
-        "$ref": "#/definitions/messageResponse"
       }
     },
     "badRequestError": {
@@ -24802,7 +24297,7 @@
     "getAccessControlStatusResponse": {
       "description": "(empty)",
       "schema": {
-        "$ref": "#/definitions/Status"
+        "$ref": "#/definitions/AccessControlStatus"
       }
     },
     "getAllRolesResponse": {
@@ -24875,7 +24370,10 @@
       }
     },
     "getDashboardSnapshotResponse": {
-      "description": "(empty)"
+      "description": "(empty)",
+      "schema": {
+        "$ref": "#/definitions/DashboardFullWithMeta"
+      }
     },
     "getDashboardsTagsResponse": {
       "description": "(empty)",
@@ -24937,21 +24435,6 @@
         "items": {
           "$ref": "#/definitions/FolderSearchHit"
         }
-      }
-    },
-    "getGroupRolesResponse": {
-      "description": "(empty)",
-      "schema": {
-        "type": "array",
-        "items": {
-          "$ref": "#/definitions/RoleDTO"
-        }
-      }
-    },
-    "getGroupsResponse": {
-      "description": "(empty)",
-      "schema": {
-        "$ref": "#/definitions/getGroupsResponse"
       }
     },
     "getHomeDashboardResponse": {
@@ -25212,7 +24695,10 @@
       }
     },
     "getStatusResponse": {
-      "description": "(empty)"
+      "description": "(empty)",
+      "schema": {
+        "type": "boolean"
+      }
     },
     "getSyncStatusResponse": {
       "description": "(empty)",
@@ -25281,21 +24767,6 @@
       "description": "GoneError is returned when the requested endpoint was removed.",
       "schema": {
         "$ref": "#/definitions/ErrorResponseBody"
-      }
-    },
-    "helpFlagResponse": {
-      "description": "(empty)",
-      "schema": {
-        "type": "object",
-        "properties": {
-          "helpFlags1": {
-            "type": "integer",
-            "format": "int64"
-          },
-          "message": {
-            "type": "string"
-          }
-        }
       }
     },
     "importDashboardResponse": {
@@ -25552,7 +25023,10 @@
       }
     },
     "postRenewLicenseTokenResponse": {
-      "description": "(empty)"
+      "description": "(empty)",
+      "schema": {
+        "type": "boolean"
+      }
     },
     "preconditionFailedError": {
       "description": "PreconditionFailedError",
@@ -25665,16 +25139,13 @@
         "$ref": "#/definitions/HitList"
       }
     },
-    "searchResultResponse": {
-      "description": "(empty)",
-      "schema": {
-        "$ref": "#/definitions/SearchResult"
-      }
-    },
     "searchTeamGroupsResponse": {
       "description": "(empty)",
       "schema": {
-        "$ref": "#/definitions/SearchTeamGroupsQueryResult"
+        "type": "array",
+        "items": {
+          "$ref": "#/definitions/SearchTeamGroupsQueryResult"
+        }
       }
     },
     "searchTeamsResponse": {

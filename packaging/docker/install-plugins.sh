@@ -1,71 +1,60 @@
-if [ ! -d "$GF_PATHS_PLUGINS" ]; then
-    mkdir "$GF_PATHS_PLUGINS"
-fi
+#!/bin/bash
+set -e
 
-if [ ! -z "${GF_INSTALL_PLUGINS}" ]; then
-  >&2 echo "\033[0;33mWARN\033[0m: GF_INSTALL_PLUGINS is deprecated. Use GF_PLUGINS_PREINSTALL or GF_PLUGINS_PREINSTALL_SYNC instead. Checkout the documentation for more info."
-  OLDIFS=$IFS
-  IFS=','
-  for plugin in ${GF_INSTALL_PLUGINS}; do
-      IFS=$OLDIFS
-      if [[ $plugin =~ .*\;.* ]]; then
-          pluginUrl=$(echo "$plugin" | cut -d';' -f 1)
-          pluginInstallFolder=$(echo "$plugin" | cut -d';' -f 2)
-          grafana cli --pluginUrl ${pluginUrl} --pluginsDir "${GF_PATHS_PLUGINS}" plugins install "${pluginInstallFolder}"
-      else
-          grafana cli --pluginsDir "${GF_PATHS_PLUGINS}" plugins install ${plugin}
-      fi
+mkdir -p "${GF_PATHS_PLUGINS:?}"
+
+# On startup Grafana migrates GF_INSTALL_PLUGINS to preinstall_sync unless the CLI is forced.
+if [[ ${1:-} == --startup && ${GF_INSTALL_PLUGINS_FORCE:-} != true ]]; then
+  unset GF_INSTALL_PLUGINS
+fi
+if [[ -n ${GF_INSTALL_PLUGINS:-} ]]; then
+  echo "GF_INSTALL_PLUGINS is deprecated. Use GF_PLUGINS_PREINSTALL or GF_PLUGINS_PREINSTALL_SYNC instead." >&2
+  IFS=, read -ra plugins <<< "$GF_INSTALL_PLUGINS"
+  for plugin in "${plugins[@]}"; do
+    options=(--pluginsDir "$GF_PATHS_PLUGINS")
+    if [[ $plugin == *';'* ]]; then
+      options=(--pluginUrl "${plugin%%;*}" "${options[@]}")
+      args=("${plugin#*;}")
+    else
+      # The marketplace syntax is an ID optionally followed by a space and a version.
+      read -ra args <<< "$plugin"
+    fi
+    # Offline edge installations still need to start with their installed plugins.
+    if ! grafana cli "${options[@]}" plugins install "${args[@]}" && [[ ${1:-} != --startup ]]; then
+      exit 1
+    fi
   done
 fi
 
-REPO_OWNER="Nortech-ai"
-
-if [ -n "${NORTECH_PLUGINS}" ] && [ -n "${NORTECH_GITHUB_TOKEN}" ]; then
-  OLDIFS=$IFS
-  IFS=','
-  for plugin in ${NORTECH_PLUGINS}; do
-    IFS=$OLDIFS
-    echo "Downloading ${plugin} from Github"
-    
-    response=$(curl -sH "Authorization: Bearer ${NORTECH_GITHUB_TOKEN}" https://api.github.com/repos/${REPO_OWNER}/${plugin}/releases/latest)
-    asset_id=$(echo "$response" | jq -r '.assets[0].id')
-
-    if [ "$asset_id" == "null" ] || [ -z "$asset_id" ]; then
-      url=$(echo "$response" | jq -r '.url')
-      if [ "$url" != "null" ] && [ -n "$url" ]; then
-        response=$(curl -sH "Authorization: Bearer ${NORTECH_GITHUB_TOKEN}" "$url")
-        asset_id=$(echo "$response" | jq -r '.assets[0].id')
-        if [ "$asset_id" == "null" ] || [ -z "$asset_id" ]; then
-          echo "Could not retrieve asset_id for $plugin release. Exiting..."
-          exit 1
-        fi
-      else
-        echo "Could not retrieve asset URL for $plugin release. Exiting..."
-        exit 1
-      fi
-    fi
-
-    echo "Asset ID: $asset_id"
-    if ! curl -L \
-        -H "Accept: application/octet-stream" \
-        -H "Authorization: Bearer ${NORTECH_GITHUB_TOKEN}" \
-        "https://api.github.com/repos/${REPO_OWNER}/${plugin}/releases/assets/${asset_id}" -o "${GF_PATHS_PLUGINS}/plugin.zip"; then
-      echo "Failed to download ${plugin}. Exiting..."
-      exit 1
-    fi
-    echo "Downloaded ${plugin} successfully"
-
-    if [ -d "${GF_PATHS_PLUGINS}/${plugin}" ]; then
-      rm -rf "${GF_PATHS_PLUGINS}/${plugin}"
-      echo "Removed existing ${plugin} plugin"
-    fi
-    
-    if ! unzip -o "${GF_PATHS_PLUGINS}/plugin.zip" -d "${GF_PATHS_PLUGINS}"; then
-      echo "Failed to unzip ${plugin}. Exiting..."
-      exit 1
-    fi
-    rm "${GF_PATHS_PLUGINS}/plugin.zip"
-  done
-else
-  echo "NORTECH_PLUGINS or NORTECH_GITHUB_TOKEN is not set. Skipping plugin installation."
+if [[ -z ${NORTECH_GITHUB_TOKEN:-} && -r /run/secrets/NORTECH_GITHUB_TOKEN ]]; then
+  NORTECH_GITHUB_TOKEN=$(< /run/secrets/NORTECH_GITHUB_TOKEN)
 fi
+if [[ -z ${NORTECH_PLUGINS:-} || -z ${NORTECH_GITHUB_TOKEN:-} ]]; then
+  exit 0
+fi
+
+staging=$(mktemp -d "$GF_PATHS_PLUGINS/.nortech-XXXXXX")
+trap 'rm -rf -- "$staging"' EXIT
+IFS=, read -ra plugins <<< "$NORTECH_PLUGINS"
+for plugin in "${plugins[@]}"; do
+  if [[ ! $plugin =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]]; then
+    echo "Invalid plugin ID: $plugin" >&2
+    exit 1
+  fi
+  echo "Downloading $plugin from GitHub"
+  repo="https://api.github.com/repos/Nortech-ai/$plugin"
+  auth="Authorization: Bearer $NORTECH_GITHUB_TOKEN"
+  # The repository may have been renamed. Its release response has canonical asset URLs.
+  release=$(curl -fsSL -H "$auth" "$repo/releases/latest")
+  asset=$(jq -er '[.assets[] | select(.name | endswith(".zip"))][0].url' <<< "$release")
+  curl -fsSL -H "$auth" -H "Accept: application/octet-stream" "$asset" -o "$staging/plugin.zip"
+
+  # Extract first so a failed download or corrupt archive leaves the installed plugin intact.
+  unzip -qo "$staging/plugin.zip" "$plugin/*" -d "$staging"
+  if ! jq -e --arg plugin "$plugin" '.id == $plugin' "$staging/$plugin/plugin.json" >/dev/null; then
+    echo "Release manifest does not match the requested plugin $plugin." >&2
+    exit 1
+  fi
+  rm -rf -- "$GF_PATHS_PLUGINS/$plugin"
+  mv -- "$staging/$plugin" "$GF_PATHS_PLUGINS/"
+done

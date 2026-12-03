@@ -3,6 +3,8 @@ package folderimpl
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"go.opentelemetry.io/otel/trace"
@@ -12,7 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/selection"
 
 	claims "github.com/grafana/authlib/types"
-	folderv1 "github.com/grafana/grafana/apps/folder/pkg/apis/folder/v1beta1"
+	folderv1 "github.com/grafana/grafana/apps/folder/pkg/apis/folder/v1"
 	"github.com/grafana/grafana/pkg/apimachinery/utils"
 	"github.com/grafana/grafana/pkg/infra/log"
 	internalfolders "github.com/grafana/grafana/pkg/registry/apis/folders"
@@ -22,6 +24,7 @@ import (
 	dashboardsearch "github.com/grafana/grafana/pkg/services/dashboards/service/search"
 	"github.com/grafana/grafana/pkg/services/folder"
 	"github.com/grafana/grafana/pkg/services/user"
+	"github.com/grafana/grafana/pkg/setting"
 	"github.com/grafana/grafana/pkg/storage/unified/resource"
 	"github.com/grafana/grafana/pkg/storage/unified/resourcepb"
 	"github.com/grafana/grafana/pkg/util"
@@ -29,22 +32,36 @@ import (
 
 const tracePrefix = "folder.unifiedstore."
 
+// Large name filters can cost more than a full search because Bleve opens a term query per UID.
+const maxFolderUIDFilterSize = 1000
+
+var folderReferenceFields = []string{
+	resource.SEARCH_FIELD_TITLE,
+	resource.SEARCH_FIELD_FOLDER,
+	resource.SEARCH_FIELD_MANAGER_KIND,
+	resource.SEARCH_FIELD_LEGACY_ID,
+	// The numeric legacy ID is derived from this stored label.
+	resource.SEARCH_FIELD_LABELS + "." + resource.SEARCH_FIELD_LEGACY_ID,
+}
+
 type FolderUnifiedStoreImpl struct {
 	log         log.Logger
 	k8sclient   client.K8sHandler
 	userService user.Service
 	tracer      trace.Tracer
+	maxDepth    int
 }
 
 // sqlStore implements the store interface.
 var _ folder.Store = (*FolderUnifiedStoreImpl)(nil)
 
-func ProvideUnifiedStore(k8sHandler client.K8sHandler, userService user.Service, tracer trace.Tracer) *FolderUnifiedStoreImpl {
+func ProvideUnifiedStore(k8sHandler client.K8sHandler, userService user.Service, tracer trace.Tracer, cfg *setting.Cfg) *FolderUnifiedStoreImpl {
 	return &FolderUnifiedStoreImpl{
 		k8sclient:   k8sHandler,
 		log:         log.New("folder-store"),
 		userService: userService,
 		tracer:      tracer,
+		maxDepth:    cfg.MaxNestedFolderDepth,
 	}
 }
 
@@ -56,6 +73,17 @@ func (ss *FolderUnifiedStoreImpl) Create(ctx context.Context, cmd folder.CreateF
 	if err != nil {
 		return nil, err
 	}
+
+	// Request default permissions for new root folders via the App Platform path; the folder API
+	// server's permission setter acts on this annotation. Root-only (nested inherit from the parent).
+	if folder.IsRootFolderUID(cmd.ParentUID) {
+		meta, err := utils.MetaAccessor(obj)
+		if err != nil {
+			return nil, err
+		}
+		meta.SetAnnotation(utils.AnnoKeyGrantPermissions, utils.AnnoGrantPermissionsDefault)
+	}
+
 	out, err := ss.k8sclient.Create(ctx, obj, cmd.OrgID, v1.CreateOptions{
 		FieldValidation: v1.FieldValidationIgnore})
 	if err != nil {
@@ -210,12 +238,6 @@ func (ss *FolderUnifiedStoreImpl) GetChildren(ctx context.Context, q folder.GetC
 	if q.UID == folder.GeneralFolderUID {
 		q.UID = ""
 	}
-	if q.Limit == 0 {
-		q.Limit = folderSearchLimit
-	}
-	if q.Page == 0 {
-		q.Page = 1
-	}
 
 	if q.UID != "" {
 		// the original get children query fails if the parent folder does not exist
@@ -226,93 +248,76 @@ func (ss *FolderUnifiedStoreImpl) GetChildren(ctx context.Context, q folder.GetC
 		}
 	}
 
-	req := &resourcepb.ResourceSearchRequest{
-		Options: &resourcepb.ListOptions{
-			Fields: []*resourcepb.Requirement{
-				{
-					Key:      resource.SEARCH_FIELD_FOLDER,
-					Operator: string(selection.In),
-					Values:   []string{q.UID},
-				},
-			},
-		},
-		Limit: q.Limit,
-		// legacy fallback search requires page, unistore requires offset,
-		// so set both
-		Offset: q.Limit * (q.Page - 1),
-		Page:   q.Page,
+	if q.Limit == 0 {
+		q.Limit = folderSearchLimit
+	}
+	if q.Page == 0 {
+		q.Page = 1
 	}
 
+	// A root folder UID ("" or "general") is expanded to match both root
+	// sentinels by the search backend, so pass q.UID through unchanged.
+	fields := []*resourcepb.Requirement{{
+		Key:      resource.SEARCH_FIELD_FOLDER,
+		Operator: string(selection.In),
+		Values:   []string{q.UID},
+	}}
 	// only filter the folder UIDs if they are provided in the query
 	if len(q.FolderUIDs) > 0 {
-		req.Options.Fields = append(req.Options.Fields, &resourcepb.Requirement{
+		fields = append(fields, &resourcepb.Requirement{
 			Key:      resource.SEARCH_FIELD_NAME,
 			Operator: string(selection.In),
 			Values:   q.FolderUIDs,
 		})
 	}
-
-	// now, get children of the parent folder
-	out, err := ss.k8sclient.Search(ctx, q.OrgID, req)
-	if err != nil {
-		return nil, err
+	// Exclude k6 folder for non-service-account callers. Bleve honours NotIn
+	// at the query level.
+	allowK6Folder := q.SignedInUser != nil && q.SignedInUser.IsIdentityType(claims.TypeServiceAccount)
+	if !allowK6Folder {
+		fields = append(fields, &resourcepb.Requirement{
+			Key:      resource.SEARCH_FIELD_NAME,
+			Operator: string(selection.NotIn),
+			Values:   []string{accesscontrol.K6FolderUID},
+		})
 	}
 
-	res, err := dashboardsearch.ParseResults(out, 0)
-	if err != nil {
-		return nil, err
+	req := &resourcepb.ResourceSearchRequest{
+		Options:      &resourcepb.ListOptions{Fields: fields},
+		Limit:        q.Limit,
+		Offset:       q.Limit * (q.Page - 1),
+		ResultFormat: resourcepb.ResourceSearchRequest_FIELD_VALUES,
 	}
-
-	allowK6Folder := (q.SignedInUser != nil && q.SignedInUser.IsIdentityType(claims.TypeServiceAccount))
-	hits := make([]*folder.FolderReference, 0)
-	for _, item := range res.Hits {
-		// filter out k6 folders if request is not from a service account
-		if item.Name == accesscontrol.K6FolderUID && !allowK6Folder {
-			continue
-		}
-
-		f := &folder.FolderReference{
-			ID:        item.Field.GetNestedInt64(resource.SEARCH_FIELD_LEGACY_ID),
-			UID:       item.Name,
-			Title:     item.Title,
-			ParentUID: item.Folder,
-			ManagedBy: item.ManagedBy.Kind,
-		}
-		hits = append(hits, f)
-	}
-
-	return hits, nil
+	hits, _, err := ss.doSearchPage(ctx, q.OrgID, req)
+	return hits, err
 }
 
-// TODO use a single query to get the height of a folder
-func (ss *FolderUnifiedStoreImpl) GetHeight(ctx context.Context, foldrUID string, orgID int64, parentUID *string) (int, error) {
-	ctx, span := ss.tracer.Start(ctx, tracePrefix+"GetHeight")
-	defer span.End()
-
-	height := -1
-	queue := []string{foldrUID}
-	for len(queue) > 0 && height <= folder.MaxNestedFolderDepth {
-		length := len(queue)
-		height++
-		for i := 0; i < length; i++ {
-			ele := queue[0]
-			queue = queue[1:]
-			if parentUID != nil && *parentUID == ele {
-				return 0, folder.ErrCircularReference.Errorf("circular reference detected")
-			}
-			folders, err := ss.GetChildren(ctx, folder.GetChildrenQuery{UID: ele, OrgID: orgID})
-			if err != nil {
-				return 0, err
-			}
-			for _, f := range folders {
-				queue = append(queue, f.UID)
-			}
-		}
+// doSearchPage performs one Search round-trip against the unified resource
+// index and reports whether pagination is complete. A short page alone is not
+// enough: authorization can stop at its candidate budget with more hits remaining.
+func (ss *FolderUnifiedStoreImpl) doSearchPage(ctx context.Context, orgID int64, req *resourcepb.ResourceSearchRequest) ([]*folder.FolderReference, bool, error) {
+	req.Fields = folderReferenceFields
+	out, err := ss.k8sclient.Search(ctx, orgID, req)
+	if err := resource.ErrorFromResponse(out.GetError(), err); err != nil {
+		return nil, false, err
 	}
-	if height > folder.MaxNestedFolderDepth {
-		ss.log.Warn("folder height exceeds the maximum allowed depth, You might have a circular reference", "uid", foldrUID, "orgId", orgID, "maxDepth", folder.MaxNestedFolderDepth)
+	res, err := dashboardsearch.ParseResults(out, 0)
+	if err != nil {
+		return nil, false, err
 	}
-	return height, nil
+	hits := make([]*folder.FolderReference, 0, len(res.Hits))
+	for _, item := range res.Hits {
+		hits = append(hits, &folder.FolderReference{
+			ID:    item.Field.GetNestedInt64(resource.SEARCH_FIELD_LEGACY_ID), //nolint:staticcheck // Preserve legacy field compatibility.
+			UID:   item.Name,
+			Title: item.Title,
+			// Legacy responses convey root with an empty ParentUID; the apistore
+			// now stores it as "general", so convert back here.
+			ParentUID: folder.ToLegacyFolderUID(item.Folder),
+			ManagedBy: item.ManagedBy.Kind,
+		})
+	}
+	done := len(hits) == 0 || (out.GetTotalHitsExact() && req.Offset+int64(len(hits)) >= out.GetTotalHits())
+	return hits, done, nil
 }
 
 // GetFolders returns org folders by their UIDs.
@@ -350,14 +355,14 @@ func (ss *FolderUnifiedStoreImpl) GetFolders(ctx context.Context, q folder.GetFo
 	ctx, span := ss.tracer.Start(ctx, tracePrefix+"GetFolders")
 	defer span.End()
 
-	opts := v1.ListOptions{}
-	if q.WithFullpath || q.WithFullpathUIDs {
-		// only supported in modes 0-2, to keep the alerting queries from causing tons of get folder requests
-		// to retrieve the parent for all folders in grafana
-		opts.LabelSelector = utils.LabelGetFullpath + "=true"
+	// Serve metadata-only callers from the search index to avoid the serial
+	// full-object BatchGet that dominates LIST cost on large orgs. The index is
+	// RBAC filtered the same way as the storage list path.
+	if q.MetadataOnly {
+		return ss.getFoldersMetadata(ctx, q)
 	}
 
-	out, err := ss.list(ctx, q.OrgID, opts)
+	out, err := ss.list(ctx, q.OrgID, v1.ListOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -403,76 +408,252 @@ func (ss *FolderUnifiedStoreImpl) GetFolders(ctx context.Context, q folder.GetFo
 	return hits, nil
 }
 
-func (ss *FolderUnifiedStoreImpl) GetDescendants(ctx context.Context, orgID int64, ancestor_uid string) ([]*folder.Folder, error) {
+// getFoldersMetadata loads readable parents only when full paths need them.
+// Parent lookups use the same permissions as the requested folders.
+func (ss *FolderUnifiedStoreImpl) getFoldersMetadata(ctx context.Context, q folder.GetFoldersFromStoreQuery) ([]*folder.Folder, error) {
+	ctx, span := ss.tracer.Start(ctx, tracePrefix+"getFoldersMetadata")
+	defer span.End()
+
+	filters := make(map[string]struct{}, len(q.UIDs))
+	for _, uid := range q.UIDs {
+		filters[uid] = struct{}{}
+	}
+
+	uids := q.UIDs
+	if len(filters) > maxFolderUIDFilterSize {
+		uids = nil
+	}
+	refs, err := ss.searchAllFolders(ctx, q.OrgID, uids...)
+	if err != nil {
+		return nil, err
+	}
+	if len(refs) == 0 {
+		return []*folder.Folder{}, nil
+	}
+
+	if len(uids) > 0 && (q.WithFullpath || q.WithFullpathUIDs) {
+		seen := maps.Clone(filters)
+		foldersToCheck := make([]*folder.FolderReference, 0, len(refs))
+		for _, ref := range refs {
+			seen[ref.UID] = struct{}{}
+			if _, requested := filters[ref.UID]; requested {
+				foldersToCheck = append(foldersToCheck, ref)
+			}
+		}
+		for len(foldersToCheck) > 0 {
+			parents := make([]string, 0, len(foldersToCheck))
+			for _, ref := range foldersToCheck {
+				if _, ok := seen[ref.ParentUID]; ok || ref.ParentUID == "" {
+					continue
+				}
+				// Remember absent and unreadable parents too, so shared paths do not retry them.
+				seen[ref.ParentUID] = struct{}{}
+				parents = append(parents, ref.ParentUID)
+			}
+			if len(parents) == 0 {
+				break
+			}
+			foldersToCheck, err = ss.searchAllFolders(ctx, q.OrgID, parents...)
+			if err != nil {
+				return nil, err
+			}
+			refs = append(refs, foldersToCheck...)
+		}
+	}
+
+	folders := make([]*folder.Folder, len(refs))
+	for i, ref := range refs {
+		folders[i] = &folder.Folder{
+			ID:        ref.ID, // nolint:staticcheck
+			OrgID:     q.OrgID,
+			UID:       ref.UID,
+			ParentUID: ref.ParentUID,
+			Title:     ref.Title,
+			ManagedBy: ref.ManagedBy,
+		}
+	}
+
+	folderMap := make(map[string]*folder.Folder)
+	relations := make(map[string]string)
+	if q.WithFullpath || q.WithFullpathUIDs {
+		for _, f := range folders {
+			folderMap[f.UID] = f
+			relations[f.UID] = f.ParentUID
+		}
+	}
+
+	hits := make([]*folder.Folder, 0, len(folders))
+	for _, f := range folders {
+		if shouldSkipFolder(f, filters) {
+			continue
+		}
+
+		if (q.WithFullpath || q.WithFullpathUIDs) && f.Fullpath == "" {
+			if err := buildFolderFullPaths(f, relations, folderMap); err != nil {
+				return nil, err
+			}
+		}
+
+		hits = append(hits, f)
+	}
+
+	return hits, nil
+}
+
+// searchAllFolders paginates through readable metadata, optionally limited to UIDs.
+// An omitted UID filter preserves the all-folders behavior of GetFolders.
+func (ss *FolderUnifiedStoreImpl) searchAllFolders(ctx context.Context, orgID int64, uids ...string) ([]*folder.FolderReference, error) {
+	ctx, span := ss.tracer.Start(ctx, tracePrefix+"searchAllFolders")
+	defer span.End()
+
+	var fields []*resourcepb.Requirement
+	limit := int64(searchPageSize)
+	if len(uids) > 0 {
+		uids = slices.Clone(uids)
+		slices.Sort(uids)
+		uids = slices.Compact(uids)
+		if uids[0] == "" {
+			uids = uids[1:]
+		}
+		// An empty In selector matches everything, not an empty requested set.
+		if len(uids) == 0 {
+			return nil, nil
+		}
+		fields = []*resourcepb.Requirement{{
+			Key: resource.SEARCH_FIELD_NAME, Operator: string(selection.In), Values: uids,
+		}}
+		// Leave room past every possible match so authorization can establish an exact total.
+		limit = min(limit, int64(len(uids))+1)
+	}
+
+	var all []*folder.FolderReference
+	for offset := int64(0); ; {
+		req := &resourcepb.ResourceSearchRequest{
+			Options:      &resourcepb.ListOptions{Fields: fields},
+			Limit:        limit,
+			Offset:       offset,
+			ResultFormat: resourcepb.ResourceSearchRequest_FIELD_VALUES,
+		}
+		hits, done, err := ss.doSearchPage(ctx, orgID, req)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, hits...)
+		if done {
+			return all, nil
+		}
+		offset += int64(len(hits))
+	}
+}
+
+// searchChildren returns ALL direct children of any of the given parent UIDs
+// via k8sclient.Search (multi-value `In` filter on the folder field),
+// paginating to exhaustion. Used internally by GetDescendants.
+//
+// Returns every direct child without filtering. End-user visibility filters
+// (e.g. hiding the k6 folder from non-service-account callers) belong to the
+// user-facing GetChildren path, not internal traversal. Does not validate
+// that the parents exist; the caller is responsible.
+//
+// Each round-trip is bounded by searchPageSize hits to keep individual
+// responses under the default 4 MiB gRPC max receive size. Folders only hit
+// the unified bleve backend, which honours Offset and ignores Page.
+func (ss *FolderUnifiedStoreImpl) searchChildren(ctx context.Context, orgID int64, parents []string) ([]*folder.FolderReference, error) {
+	ctx, span := ss.tracer.Start(ctx, tracePrefix+"searchChildren")
+	defer span.End()
+
+	fields := []*resourcepb.Requirement{{
+		Key:      resource.SEARCH_FIELD_FOLDER,
+		Operator: string(selection.In),
+		Values:   parents,
+	}}
+
+	var all []*folder.FolderReference
+	for offset := int64(0); ; {
+		req := &resourcepb.ResourceSearchRequest{
+			Options:      &resourcepb.ListOptions{Fields: fields},
+			Limit:        searchPageSize,
+			Offset:       offset,
+			ResultFormat: resourcepb.ResourceSearchRequest_FIELD_VALUES,
+		}
+		hits, done, err := ss.doSearchPage(ctx, orgID, req)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, hits...)
+		if done {
+			return all, nil
+		}
+		offset += int64(len(hits))
+	}
+}
+
+// GetDescendants returns all descendants of ancestorUID by walking the tree
+// level by level via k8sclient.Search, batching up to descendantsBatchSize
+// parents into each Search call via a multi-value `In` filter. Cost scales
+// with subtree size, not org size.
+//
+// The returned folders are minimal: only UID, ID, OrgID, ParentUID, Title and
+// ManagedBy are populated (the fields available on folder.FolderReference).
+// Callers needing fuller folders (Created, Updated, Description, ...) should
+// pass the returned UIDs to GetFolders.
+//
+// The traversal is bounded by ss.maxDepth. If the bound is exceeded with
+// descendants still queued, ErrMaximumDepthReached is returned. Genuine
+// cycles are caught earlier by the in-loop visited check.
+func (ss *FolderUnifiedStoreImpl) GetDescendants(ctx context.Context, orgID int64, ancestorUID string) ([]*folder.Folder, error) {
 	ctx, span := ss.tracer.Start(ctx, tracePrefix+"GetDescendants")
 	defer span.End()
 
-	out, err := ss.list(ctx, orgID, v1.ListOptions{})
-	if err != nil {
+	// Validate the ancestor exists once. Without this we could not distinguish
+	// "not found" from "found but has no children".
+	if _, err := ss.Get(ctx, folder.GetFolderQuery{UID: &ancestorUID, OrgID: orgID}); err != nil {
 		return nil, err
 	}
 
-	// convert item to legacy folder format
-	folders, err := ss.UnstructuredToLegacyFolderList(ctx, out)
-	if err != nil {
-		return nil, err
-	}
-
-	nodes := map[string]*folder.Folder{}
-	for _, f := range folders {
-		nodes[f.UID] = f
-	}
-
-	tree := map[string]map[string]*folder.Folder{}
-
-	for uid, f := range nodes {
-		parentUID := f.ParentUID
-		if parentUID == "" {
-			parentUID = "general"
-		}
-
-		if tree[parentUID] == nil {
-			tree[parentUID] = map[string]*folder.Folder{}
-		}
-
-		tree[parentUID][uid] = f
-	}
-
-	descendantsMap := map[string]*folder.Folder{}
-	err = getDescendants(nodes, tree, ancestor_uid, descendantsMap, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	descendants := []*folder.Folder{}
-	for _, f := range descendantsMap {
-		descendants = append(descendants, f)
-	}
-
-	return descendants, nil
-}
-
-func getDescendants(
-	nodes map[string]*folder.Folder,
-	tree map[string]map[string]*folder.Folder,
-	ancestorUID string,
-	descendantsMap map[string]*folder.Folder,
-	seen map[string]bool,
-) error {
-	if seen == nil {
-		seen = map[string]bool{}
-	}
-	if seen[ancestorUID] {
-		return folder.ErrCircularReference.Errorf("circular reference detected at folder uid: %s", ancestorUID)
-	}
-	seen[ancestorUID] = true
-	for uid := range tree[ancestorUID] {
-		descendantsMap[uid] = nodes[uid]
-		if err := getDescendants(nodes, tree, uid, descendantsMap, seen); err != nil {
-			return err
+	var out []*folder.Folder
+	queue := []string{ancestorUID}
+	visited := map[string]bool{ancestorUID: true}
+	// Mirrors the loop shape of GetHeight: depth starts at -1 and is
+	// incremented before each level is processed. After the loop, depth
+	// equals the deepest level reached; depth > maxDepth means we hit the
+	// cap with items still queued.
+	depth := -1
+	for len(queue) > 0 && depth <= ss.maxDepth {
+		depth++
+		level := queue
+		queue = nil // next level fills here
+		for chunk := range slices.Chunk(level, descendantsBatchSize) {
+			children, err := ss.searchChildren(ctx, orgID, chunk)
+			if err != nil {
+				return nil, err
+			}
+			for _, ref := range children {
+				if visited[ref.UID] {
+					return nil, folder.ErrCircularReference.Errorf("circular reference detected at folder uid: %s", ref.UID)
+				}
+				visited[ref.UID] = true
+				out = append(out, &folder.Folder{
+					ID:        ref.ID, // nolint:staticcheck
+					OrgID:     orgID,
+					UID:       ref.UID,
+					ParentUID: ref.ParentUID,
+					Title:     ref.Title,
+					ManagedBy: ref.ManagedBy,
+				})
+				queue = append(queue, ref.UID)
+			}
 		}
 	}
-	return nil
+	if depth > ss.maxDepth && len(queue) > 0 {
+		// Hit the depth cap with descendants still queued. The traversal is
+		// incomplete; rather than silently truncate (which would let
+		// Service.Delete leave orphaned subtrees behind) we surface an error.
+		// Genuine cycles are caught earlier by the visited check, so this
+		// path indicates a tree deeper than maxDepth.
+		return nil, folder.ErrMaximumDepthReached.Errorf("folder depth exceeds the maximum allowed depth %d", ss.maxDepth)
+	}
+	return out, nil
 }
 
 func (ss *FolderUnifiedStoreImpl) CountFolderContent(ctx context.Context, orgID int64, ancestor_uid string) (folder.DescendantCounts, error) {
@@ -494,7 +675,7 @@ func (ss *FolderUnifiedStoreImpl) CountFolderContent(ctx context.Context, orgID 
 
 func (ss *FolderUnifiedStoreImpl) CountInOrg(ctx context.Context, orgID int64) (int64, error) {
 	resp, err := ss.k8sclient.GetStats(ctx, orgID)
-	if err != nil {
+	if err := resource.ErrorFromResponse(resp.GetError(), err); err != nil {
 		return 0, err
 	}
 
@@ -555,15 +736,13 @@ func toFolderLegacyCounts(u *unstructured.Unstructured) (*folder.DescendantCount
 		return nil, err
 	}
 
+	// A resource can be reported twice, by unified storage and by the "sql-fallback"
+	// group. Resources not yet in unified storage still get an entry there with a count
+	// of 0, so treat 0 as no data, otherwise a folder holding only alert rules looks empty.
 	var out = make(folder.DescendantCounts)
 	for _, v := range ds.Counts {
-		// if stats come from unified storage, we will use them
-		if v.Group != "sql-fallback" {
-			out[v.Resource] = v.Count
-			continue
-		}
-		// if stats are from single tenant DB and they are not in unified storage, we will use them
-		if _, ok := out[v.Resource]; !ok {
+		current, seen := out[v.Resource]
+		if !seen || current == 0 || (v.Group != "sql-fallback" && v.Count != 0) {
 			out[v.Resource] = v.Count
 		}
 	}
@@ -574,17 +753,22 @@ func computeFullPath(parents []*folder.Folder) (string, string) {
 	fullpath := make([]string, len(parents))
 	fullpathUIDs := make([]string, len(parents))
 	for i, p := range parents {
-		fullpath[i] = p.Title
+		fullpath[i] = escapeSlashes(p.Title)
 		fullpathUIDs[i] = p.UID
 	}
 	return strings.Join(fullpath, "/"), strings.Join(fullpathUIDs, "/")
+}
+
+func escapeSlashes(title string) string {
+	title = strings.ReplaceAll(title, "\\", "\\\\")
+	return strings.ReplaceAll(title, "/", "\\/")
 }
 
 func buildFolderFullPaths(f *folder.Folder, relations map[string]string, folderMap map[string]*folder.Folder) error {
 	titles := make([]string, 0)
 	uids := make([]string, 0)
 
-	titles = append(titles, f.Title)
+	titles = append(titles, escapeSlashes(f.Title))
 	uids = append(uids, f.UID)
 
 	seen := make(map[string]bool)
@@ -607,7 +791,7 @@ func buildFolderFullPaths(f *folder.Folder, relations map[string]string, folderM
 		if !exists {
 			break
 		}
-		titles = append(titles, parentFolder.Title)
+		titles = append(titles, escapeSlashes(parentFolder.Title))
 		uids = append(uids, parentFolder.UID)
 		currentUID = parentFolder.UID
 	}

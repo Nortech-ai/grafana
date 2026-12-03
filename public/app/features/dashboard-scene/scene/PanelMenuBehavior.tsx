@@ -1,64 +1,55 @@
+import { firstValueFrom } from 'rxjs';
+
 import {
   getTimeZone,
-  InterpolateFunction,
-  LinkModel,
+  type InterpolateFunction,
+  type LinkModel,
   locationUtil,
-  PanelMenuItem,
-  PanelPlugin,
-  PluginExtensionLink,
-  PluginExtensionPanelContext,
+  type PanelMenuItem,
+  type PanelPlugin,
+  type PluginExtensionPanelContext,
   PluginExtensionPoints,
-  PluginExtensionTypes,
   urlUtil,
 } from '@grafana/data';
 import { t } from '@grafana/i18n';
-import { config, locationService } from '@grafana/runtime';
-import { LocalValueVariable, sceneGraph, VizPanel, VizPanelMenu } from '@grafana/scenes';
-import { DataQuery, OptionsWithLegend } from '@grafana/schema';
+import { config, getObservablePluginLinks, locationService } from '@grafana/runtime';
+import { FlagKeys, getFeatureFlagClient } from '@grafana/runtime/internal';
+import { LocalValueVariable, sceneGraph, VizPanel, type VizPanelMenu } from '@grafana/scenes';
+import { type DataQuery, LegendDisplayMode, type OptionsWithLegend } from '@grafana/schema';
+import { shouldShowLegend } from '@grafana/ui/internal';
 import { appEvents } from 'app/core/app_events';
 import { createErrorNotification } from 'app/core/copy/appNotification';
 import { notifyApp } from 'app/core/reducers/appNotification';
 import { contextSrv } from 'app/core/services/context_srv';
 import { getMessageFromError } from 'app/core/utils/errors';
-import { getCreateAlertInMenuAvailability } from 'app/features/alerting/unified/utils/access-control';
-import { scenesPanelToRuleFormValues } from 'app/features/alerting/unified/utils/rule-form';
+import { isOnPrem } from 'app/core/utils/isOnPrem';
+import { type RuleFormValues } from 'app/features/alerting/unified/types/rule-form';
 import { getTrackingSource, shareDashboardType } from 'app/features/dashboard/components/ShareModal/utils';
+import { appendExtensionsToPanelMenu } from 'app/features/dashboard/utils/appendExtensionsToPanelMenu';
+import { isFullDashboardEditing } from 'app/features/dashboard-scene/scene/types/dashboard';
 import { InspectTab } from 'app/features/inspector/types';
+import { AddPanelToNotebookScene } from 'app/features/notebook/addPanel/AddPanelToNotebookScene';
+import { canAddPanelToNotebook } from 'app/features/notebook/permissions';
 import { getScenePanelLinksSupplier } from 'app/features/panel/panellinks/linkSuppliers';
-import { createPluginExtensionsGetter } from 'app/features/plugins/extensions/getPluginExtensions';
-import { pluginExtensionRegistries } from 'app/features/plugins/extensions/registry/setup';
-import { GetPluginExtensions } from 'app/features/plugins/extensions/types';
-import { createExtensionSubMenu } from 'app/features/plugins/extensions/utils';
 import { dispatch } from 'app/store/store';
 import { AccessControlAction } from 'app/types/accessControl';
 import { ShowConfirmModalEvent } from 'app/types/events';
 
-import { PanelInspectDrawer } from '../inspect/PanelInspectDrawer';
-import { ShareDrawer } from '../sharing/ShareDrawer/ShareDrawer';
+import { openPanelInspector } from '../inspect/panelInspectorOpener';
+import { openShareDrawer } from '../sharing/ShareDrawer/openShareDrawer';
 import { isRepeatCloneOrChildOf } from '../utils/clone';
+import { getQueryRunnerFor } from '../utils/getQueryRunnerFor';
 import { DashboardInteractions } from '../utils/interactions';
+import { getPanelStyleConfig } from '../utils/panelStyleConfigs';
 import { getEditPanelUrl, tryGetExploreUrlForPanel } from '../utils/urlBuilders';
-import { getDashboardSceneFor, getPanelIdForVizPanel, getQueryRunnerFor, isLibraryPanel } from '../utils/utils';
+import { getDashboardSceneFor, isLibraryPanel } from '../utils/utils';
+import { getPanelIdForVizPanel } from '../utils/utils-panels';
 
 import { DashboardScene } from './DashboardScene';
-import { VizPanelLinks, VizPanelLinksMenu } from './PanelLinks';
+import { VizPanelLinks, type VizPanelLinksMenu } from './PanelLinks';
 import { UnlinkLibraryPanelModal } from './UnlinkLibraryPanelModal';
+import { canManuallyEditDashboard, dashboardModesEnabled, isViewingDashboard } from './dashboardModes';
 import { PanelTimeRangeDrawer } from './panel-timerange/PanelTimeRangeDrawer';
-
-let getPluginExtensions: GetPluginExtensions;
-
-function setupGetPluginExtensions() {
-  if (getPluginExtensions) {
-    return getPluginExtensions;
-  }
-
-  getPluginExtensions = createPluginExtensionsGetter(pluginExtensionRegistries);
-
-  return getPluginExtensions;
-}
-
-// Define the category for metrics drilldown links
-const METRICS_DRILLDOWN_CATEGORY = 'metrics-drilldown';
 
 /**
  * Behavior is called when VizPanelMenu is activated (ie when it's opened).
@@ -101,7 +92,13 @@ export function panelMenuBehavior(menu: VizPanelMenu) {
       });
     }
 
-    if (dashboard.canEditDashboard() && dashboard.state.editable && !isReadOnlyRepeat && !isEditingPanel) {
+    if (
+      (canManuallyEditDashboard(dashboard.state) || isViewingDashboard(dashboard.state)) &&
+      dashboard.canEditDashboard() &&
+      dashboard.state.editable &&
+      !isReadOnlyRepeat &&
+      !isEditingPanel
+    ) {
       // We could check isEditing here but I kind of think this should always be in the menu,
       // and going into panel edit should make the dashboard go into edit mode is it's not already
       items.push({
@@ -110,7 +107,10 @@ export function panelMenuBehavior(menu: VizPanelMenu) {
         shortcut: 'e',
         href: getEditPanelUrl(getPanelIdForVizPanel(panel)),
         onClick: () => {
-          DashboardInteractions.panelActionClicked('edit', getPanelIdForVizPanel(panel), 'panel');
+          if (dashboardModesEnabled() && isViewingDashboard(dashboard.state)) {
+            dashboard.setDashboardMode('edit', 'panel_menu');
+          }
+          DashboardInteractions.panelActionClicked('edit', getPanelIdForVizPanel(panel), 'panel', panel.state.pluginId);
         },
       });
     }
@@ -119,19 +119,16 @@ export function panelMenuBehavior(menu: VizPanelMenu) {
     subMenu.push({
       text: t('share-panel.menu.share-link-title', 'Share link'),
       iconClassName: 'link',
-      shortcut: 'p u',
       onClick: () => {
         DashboardInteractions.sharingCategoryClicked({
           item: shareDashboardType.link,
           shareResource: getTrackingSource(panel?.getRef()),
         });
 
-        const drawer = new ShareDrawer({
+        openShareDrawer(dashboard, {
           shareView: shareDashboardType.link,
           panelRef: panel.getRef(),
         });
-
-        dashboard.showModal(drawer);
       },
     });
     subMenu.push({
@@ -144,12 +141,10 @@ export function panelMenuBehavior(menu: VizPanelMenu) {
           shareResource: getTrackingSource(panel.getRef()),
         });
 
-        const drawer = new ShareDrawer({
+        openShareDrawer(dashboard, {
           shareView: shareDashboardType.embed,
           panelRef: panel.getRef(),
         });
-
-        dashboard.showModal(drawer);
       },
     });
 
@@ -168,12 +163,10 @@ export function panelMenuBehavior(menu: VizPanelMenu) {
             shareResource: getTrackingSource(panel.getRef()),
           });
 
-          const drawer = new ShareDrawer({
+          openShareDrawer(dashboard, {
             shareView: shareDashboardType.snapshot,
             panelRef: panel.getRef(),
           });
-
-          dashboard.showModal(drawer);
         },
       });
     }
@@ -188,7 +181,7 @@ export function panelMenuBehavior(menu: VizPanelMenu) {
       },
     });
 
-    if (dashboard.state.isEditing && !isReadOnlyRepeat && !isEditingPanel) {
+    if (isFullDashboardEditing(dashboard.state) && !isReadOnlyRepeat && !isEditingPanel) {
       moreSubMenu.push({
         text: t('panel.header-menu.duplicate', `Duplicate`),
         iconClassName: 'file-copy-alt',
@@ -208,10 +201,11 @@ export function panelMenuBehavior(menu: VizPanelMenu) {
           DashboardInteractions.panelActionClicked('copy', getPanelIdForVizPanel(panel), 'panel');
           dashboard.copyPanel(panel);
         },
+        shortcut: 'p c',
       });
     }
 
-    if (dashboard.state.isEditing && !isReadOnlyRepeat && !isEditingPanel) {
+    if (isFullDashboardEditing(dashboard.state) && !isReadOnlyRepeat && !isEditingPanel) {
       if (isLibraryPanel(panel)) {
         moreSubMenu.push({
           text: t('panel.header-menu.unlink-library-panel', `Unlink library panel`),
@@ -237,33 +231,34 @@ export function panelMenuBehavior(menu: VizPanelMenu) {
           text: t('share-panel.menu.new-library-panel-title', 'New library panel'),
           iconClassName: 'plus-square',
           onClick: () => {
-            const drawer = new ShareDrawer({
+            openShareDrawer(dashboard, {
               shareView: shareDashboardType.libraryPanel,
               panelRef: panel.getRef(),
             });
-
-            dashboard.showModal(drawer);
           },
         });
       }
     }
 
-    const isCreateAlertMenuOptionAvailable = getCreateAlertInMenuAvailability();
+    const isCreateAlertMenuOptionAvailable =
+      config.unifiedAlertingEnabled &&
+      contextSrv.hasPermission(AccessControlAction.AlertingRuleRead) &&
+      contextSrv.hasPermission(AccessControlAction.AlertingRuleUpdate);
 
     if (isCreateAlertMenuOptionAvailable) {
       moreSubMenu.push({
         text: t('panel.header-menu.new-alert-rule', `New alert rule`),
         iconClassName: 'bell',
-        onClick: (e) => onCreateAlert(panel),
+        onClick: () => onCreateAlert(panel, dashboard),
       });
     }
 
-    if (hasLegendOptions(panel.state.options) && !isEditingPanel) {
+    if (canManuallyEditDashboard(dashboard.state) && hasLegendOptions(panel.state.options) && !isEditingPanel) {
       moreSubMenu.push({
-        text: panel.state.options.legend.showLegend
+        text: shouldShowLegend(panel.state.options.legend)
           ? t('panel.header-menu.hide-legend', 'Hide legend')
           : t('panel.header-menu.show-legend', 'Show legend'),
-        iconClassName: panel.state.options.legend.showLegend ? 'legend-hide' : 'legend-show',
+        iconClassName: shouldShowLegend(panel.state.options.legend) ? 'legend-hide' : 'legend-show',
         onClick: (e) => {
           e.preventDefault();
           toggleVizPanelLegend(panel);
@@ -278,7 +273,28 @@ export function panelMenuBehavior(menu: VizPanelMenu) {
         iconClassName: 'question-circle',
         onClick: (e: React.MouseEvent) => {
           e.preventDefault();
-          dashboard.showModal(new PanelInspectDrawer({ panelRef: panel.getRef(), currentTab: InspectTab.Help }));
+          openPanelInspector(panel, InspectTab.Help);
+        },
+      });
+    }
+
+    if (
+      isOnPrem() &&
+      contextSrv.isGrafanaAdmin &&
+      plugin &&
+      !plugin.meta.skipDataQuery &&
+      !isReadOnlyRepeat &&
+      getFeatureFlagClient().getBooleanValue(FlagKeys.GrafanaOnDemandDiagnostics, false)
+    ) {
+      moreSubMenu.push({
+        text: t('panel.header-menu.download-diagnostics', 'Download diagnostics'),
+        iconClassName: 'download-alt',
+        onClick: (e: React.MouseEvent) => {
+          e.preventDefault();
+          openShareDrawer(dashboard, {
+            shareView: shareDashboardType.downloadDiagnostics,
+            panelRef: panel.getRef(),
+          });
         },
       });
     }
@@ -289,7 +305,10 @@ export function panelMenuBehavior(menu: VizPanelMenu) {
 
     items.push(getInspectMenuItem(plugin, panel, dashboard));
 
-    if (config.featureToggles.panelTimeSettings) {
+    if (
+      getFeatureFlagClient().getBooleanValue(FlagKeys.PanelTimeSettings, true) &&
+      canManuallyEditDashboard(dashboard.state)
+    ) {
       items.push({
         text: t('panel.header-menu.time-settings', 'Time settings'),
         iconClassName: 'clock-nine',
@@ -300,49 +319,70 @@ export function panelMenuBehavior(menu: VizPanelMenu) {
       });
     }
 
-    setupGetPluginExtensions();
+    const extensions = await firstValueFrom(
+      getObservablePluginLinks({
+        extensionPointId: PluginExtensionPoints.DashboardPanelMenu,
+        context: createExtensionContext(panel, dashboard),
+        limitPerPlugin: 3,
+      })
+    );
 
-    const { extensions } = getPluginExtensions({
-      extensionPointId: PluginExtensionPoints.DashboardPanelMenu,
-      context: createExtensionContext(panel, dashboard),
-      limitPerPlugin: 3,
-    });
+    if (extensions.length > 0 && !isFullDashboardEditing(dashboard.state)) {
+      const extensionsSubmenuName = t('dashboard-scene.panel-menu-behavior.async-func.text.extensions', 'Extensions');
+      const reservedNames = new Set<string>(items.map((m) => m.text));
+      reservedNames.add(t('panel.header-menu.styles', `Styles`));
+      reservedNames.add(t('panel.header-menu.more', `More...`));
+      reservedNames.add(t('panel.header-menu.remove', `Remove`));
+      reservedNames.add(extensionsSubmenuName);
 
-    if (extensions.length > 0 && !dashboard.state.isEditing) {
-      const linkExtensions = extensions.filter((extension) => extension.type === PluginExtensionTypes.link);
+      appendExtensionsToPanelMenu({
+        extensions,
+        extensionsSubmenuName,
+        rootMenu: items,
+        reservedNames,
+      });
+    }
 
-      // Separate metrics drilldown links from other links
-      const [metricsDrilldownLinks, otherLinks] = linkExtensions.reduce<[PluginExtensionLink[], PluginExtensionLink[]]>(
-        ([metricsDrilldownLinks, otherLinks], link) => {
-          if (link.category === METRICS_DRILLDOWN_CATEGORY) {
-            metricsDrilldownLinks.push(link);
-          } else {
-            otherLinks.push(link);
-          }
-          return [metricsDrilldownLinks, otherLinks];
+    if (getPanelStyleConfig(panel.state.pluginId) && isFullDashboardEditing(dashboard.state)) {
+      const stylesSubMenu: PanelMenuItem[] = [];
+
+      stylesSubMenu.push({
+        text: t('panel.header-menu.copy-styles', `Copy styles`),
+        iconClassName: 'copy',
+        onClick: () => {
+          DashboardInteractions.panelStylesMenuClicked(
+            'copy',
+            panel.state.pluginId,
+            getPanelIdForVizPanel(panel) ?? -1
+          );
+          dashboard.copyPanelStyles(panel);
         },
-        [[], []]
-      );
+      });
 
-      // Add specific "Metrics drilldown" menu
-      if (metricsDrilldownLinks.length > 0) {
-        items.push({
-          text: t('dashboard-scene.panel-menu-behavior.async-func.text.metrics-drilldown', 'Metrics drilldown'),
-          iconClassName: 'code-branch',
-          type: 'submenu',
-          subMenu: createExtensionSubMenu(metricsDrilldownLinks),
+      if (DashboardScene.hasPanelStylesToPaste(panel.state.pluginId)) {
+        stylesSubMenu.push({
+          text: t('panel.header-menu.paste-styles', `Paste styles`),
+          iconClassName: 'clipboard-alt',
+          onClick: () => {
+            DashboardInteractions.panelStylesMenuClicked(
+              'paste',
+              panel.state.pluginId,
+              getPanelIdForVizPanel(panel) ?? -1
+            );
+            dashboard.pastePanelStyles(panel);
+          },
         });
       }
 
-      // Add generic "Extensions" menu for other links
-      if (otherLinks.length > 0) {
-        items.push({
-          text: t('dashboard-scene.panel-menu-behavior.async-func.text.extensions', 'Extensions'),
-          iconClassName: 'plug',
-          type: 'submenu',
-          subMenu: createExtensionSubMenu(otherLinks),
-        });
-      }
+      items.push({
+        type: 'submenu',
+        text: t('panel.header-menu.styles', `Styles`),
+        iconClassName: 'palette',
+        subMenu: stylesSubMenu,
+        onClick: (e) => {
+          e.preventDefault();
+        },
+      });
     }
 
     if (moreSubMenu.length) {
@@ -357,7 +397,24 @@ export function panelMenuBehavior(menu: VizPanelMenu) {
       });
     }
 
-    if (dashboard.state.isEditing && !isReadOnlyRepeat && !isEditingPanel) {
+    // Not gated on edit mode: putting a panel into a notebook writes to the notebook, not to the
+    // dashboard, so it needs no right to edit the dashboard you happen to be reading.
+    if (getFeatureFlagClient().getBooleanValue(FlagKeys.DashboardNotebooks, false) && canAddPanelToNotebook()) {
+      items.push({
+        text: '',
+        type: 'divider',
+      });
+
+      items.push({
+        text: t('panel.header-menu.add-to-notebook', 'Add to notebook'),
+        iconClassName: 'book',
+        onClick: () => {
+          dashboard.showModal(new AddPanelToNotebookScene({ panelRef: panel.getRef() }));
+        },
+      });
+    }
+
+    if (isFullDashboardEditing(dashboard.state) && !isReadOnlyRepeat && !isEditingPanel) {
       items.push({
         text: '',
         type: 'divider',
@@ -406,7 +463,7 @@ function getInspectMenuItem(
       text: t('panel.header-menu.inspect-data', `Data`),
       onClick: (e) => {
         e.preventDefault();
-        dashboard.showModal(new PanelInspectDrawer({ panelRef: panel.getRef(), currentTab: InspectTab.Data }));
+        openPanelInspector(panel, InspectTab.Data);
       },
     });
 
@@ -415,7 +472,7 @@ function getInspectMenuItem(
         text: t('panel.header-menu.query', `Query`),
         onClick: (e) => {
           e.preventDefault();
-          dashboard.showModal(new PanelInspectDrawer({ panelRef: panel.getRef(), currentTab: InspectTab.Query }));
+          openPanelInspector(panel, InspectTab.Query);
         },
       });
     }
@@ -425,7 +482,7 @@ function getInspectMenuItem(
     text: t('panel.header-menu.inspect-json', `Panel JSON`),
     onClick: (e) => {
       e.preventDefault();
-      dashboard.showModal(new PanelInspectDrawer({ panelRef: panel.getRef(), currentTab: InspectTab.JSON }));
+      openPanelInspector(panel, InspectTab.JSON);
     },
   });
 
@@ -435,7 +492,7 @@ function getInspectMenuItem(
     shortcut: 'i',
     onClick: (e) => {
       if (!e.isDefaultPrevented()) {
-        dashboard.showModal(new PanelInspectDrawer({ panelRef: panel.getRef(), currentTab: InspectTab.Data }));
+        openPanelInspector(panel, InspectTab.Data);
       }
     },
     subMenu: inspectSubMenu.length > 0 ? inspectSubMenu : undefined,
@@ -486,7 +543,7 @@ export function getPanelLinks(panel: VizPanel) {
 function createExtensionContext(panel: VizPanel, dashboard: DashboardScene): PluginExtensionPanelContext {
   const timeRange = sceneGraph.getTimeRange(panel);
   let queryRunner = getQueryRunnerFor(panel);
-  const targets: DataQuery[] = queryRunner?.state.queries as DataQuery[];
+  const targets: DataQuery[] = queryRunner?.state.queries ?? [];
   const id = getPanelIdForVizPanel(panel);
 
   let scopedVars = {};
@@ -519,6 +576,7 @@ function createExtensionContext(panel: VizPanel, dashboard: DashboardScene): Plu
     targets,
     scopedVars,
     data: queryRunner?.state.data,
+    panelPathId: panel.getPathId(),
   };
 }
 
@@ -527,34 +585,85 @@ export function onRemovePanel(dashboard: DashboardScene, panel: VizPanel) {
     new ShowConfirmModalEvent({
       title: t('dashboard-scene.on-remove-panel.title.remove-panel', 'Remove panel'),
       text: t('dashboard-scene.on-remove-panel.text.remove-panel', 'Are you sure you want to remove this panel?'),
-      icon: 'trash-alt',
       yesText: 'Remove',
       onConfirm: () => dashboard.removePanel(panel),
     })
   );
 }
 
-const onCreateAlert = async (panel: VizPanel) => {
+const onCreateAlert = async (panel: VizPanel, dashboard: DashboardScene) => {
+  let formValues: Partial<RuleFormValues> | undefined;
   try {
-    const formValues = await scenesPanelToRuleFormValues(panel);
-    const ruleFormUrl = urlUtil.renderUrl('/alerting/new', {
-      defaults: JSON.stringify(formValues),
-      returnTo: window.location.pathname + window.location.search,
-    });
-    locationService.push(ruleFormUrl);
+    const { scenesPanelToRuleFormValues } = await import(
+      /* webpackChunkName: "DashboardAlertingCreate" */ 'app/features/alerting/unified/utils/rule-form'
+    );
+    formValues = await scenesPanelToRuleFormValues(panel);
   } catch (err) {
     const message = `Error getting rule values from the panel: ${getMessageFromError(err)}`;
     dispatch(notifyApp(createErrorNotification(message)));
     return;
   }
+
+  // When the drawer flow is disabled, fall back to the legacy full-page rule editor.
+  // This preserves the historical behaviour of navigating with whatever defaults are available
+  // (including undefined, which simply lands the user in a blank form).
+  if (!config.featureToggles.createAlertRuleFromPanel) {
+    const ruleFormUrl = urlUtil.renderUrl('/alerting/new', {
+      defaults: JSON.stringify(formValues),
+      returnTo: window.location.pathname + window.location.search,
+    });
+    locationService.push(ruleFormUrl);
+    return;
+  }
+
+  // The drawer is intentionally narrower than the full rule editor and has no datasource picker,
+  // so a blank drawer would leave the user with no way to recover. Surface the same info as the
+  // edit-panel button's inline Alert and skip opening the drawer.
+  if (!formValues) {
+    dispatch(
+      notifyApp(
+        createErrorNotification(
+          t(
+            'alerting.new-rule-from-panel-button.title-no-alerting-capable-query-found',
+            'No alerting capable query found'
+          ),
+          t(
+            'alerting.new-rule-from-panel-button.body-no-alerting-capable-query-found',
+            'Cannot create alerts from this panel because no query to an alerting capable datasource is found.'
+          )
+        )
+      )
+    );
+    return;
+  }
+
+  const [{ LogMessages, logInfo, trackCreateRuleFromPanelDrawerOpened }, { NewAlertRuleDrawer }] = await Promise.all([
+    import(/* webpackChunkName: "DashboardAlertingCreate" */ 'app/features/alerting/unified/Analytics'),
+    import(/* webpackChunkName: "DashboardAlertingCreate" */ './NewAlertRuleDrawer'),
+  ]);
+
+  logInfo(LogMessages.alertRuleFromPanel);
+  trackCreateRuleFromPanelDrawerOpened();
+
+  dashboard.showModal(new NewAlertRuleDrawer({ prefill: formValues }));
 };
 
 export function toggleVizPanelLegend(vizPanel: VizPanel): void {
+  if (dashboardModesEnabled() && !canManuallyEditDashboard(getDashboardSceneFor(vizPanel).state)) {
+    return;
+  }
   const options = vizPanel.state.options;
   if (hasLegendOptions(options) && typeof options.legend.showLegend === 'boolean') {
+    if (shouldShowLegend(options.legend)) {
+      vizPanel.onOptionsChange({ legend: { showLegend: false } });
+      return;
+    }
+
+    // The deprecated hidden mode renders no legend at all, so showing it also needs a real display mode.
     vizPanel.onOptionsChange({
       legend: {
-        showLegend: options.legend.showLegend ? false : true,
+        showLegend: true,
+        ...(options.legend.displayMode === LegendDisplayMode.Hidden && { displayMode: LegendDisplayMode.List }),
       },
     });
   }

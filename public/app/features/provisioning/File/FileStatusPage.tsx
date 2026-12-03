@@ -1,14 +1,13 @@
 import { useEffect, useState } from 'react';
-import { useLocation } from 'react-router';
-import { useParams } from 'react-router-dom-v5-compat';
-import AutoSizer from 'react-virtualized-auto-sizer';
+import { useLocation, useParams } from 'react-router-dom-v5-compat';
 
 import { urlUtil } from '@grafana/data';
 import { Trans, t } from '@grafana/i18n';
 import { isFetchError } from '@grafana/runtime';
-import { Alert, Button, CodeEditor, DeleteButton, LinkButton, Stack, Tab, TabContent, TabsBar } from '@grafana/ui';
+import { Alert, Button, DeleteButton, LinkButton, Stack, Tab, TabContent, TabsBar } from '@grafana/ui';
+import { CodeMirrorEditor } from '@grafana/ui/unstable';
 import {
-  ResourceWrapper,
+  type ResourceWrapper,
   useDeleteRepositoryFilesWithPathMutation,
   useGetRepositoryFilesWithPathQuery,
   useReplaceRepositoryFilesWithPathMutation,
@@ -16,7 +15,7 @@ import {
 import { Page } from 'app/core/components/Page/Page';
 import { useQueryParams } from 'app/core/hooks/useQueryParams';
 
-import { PROVISIONING_URL } from '../constants';
+import { PROVISIONING_PREVIEW_URL, PROVISIONING_URL } from '../constants';
 import { useGetResourceRepositoryView } from '../hooks/useGetResourceRepositoryView';
 import { usePRBranch } from '../hooks/usePRBranch';
 
@@ -115,7 +114,7 @@ function ResourceView({ wrap, repo, repoRef, tab, isReadOnlyRepo }: Props) {
     <div>
       <Stack>
         {isDashboard && (
-          <LinkButton target={'_blank'} href={`${PROVISIONING_URL}/${repo}/dashboard/preview/${wrap.path}`}>
+          <LinkButton target={'_blank'} href={`${PROVISIONING_PREVIEW_URL}/${repo}/preview/${wrap.path}`}>
             <Trans i18nKey="provisioning.resource-view.dashboard-preview">Dashboard Preview</Trans>
           </LinkButton>
         )}
@@ -153,20 +152,15 @@ function ResourceView({ wrap, repo, repoRef, tab, isReadOnlyRepo }: Props) {
       <TabContent>
         <div>
           <div style={{ height: 700, marginBottom: 10 }}>
-            <AutoSizer disableWidth>
-              {({ height }) => (
-                <CodeEditor
-                  width="100%"
-                  height={height}
-                  language={'json'}
-                  showLineNumbers={true}
-                  showMiniMap={true}
-                  value={jsonView}
-                  onBlur={setJsonView}
-                  onSave={setJsonView}
-                />
-              )}
-            </AutoSizer>
+            <CodeMirrorEditor
+              height="700px"
+              language="json"
+              aria-label={t('provisioning.resource-view.editor-label', 'Resource JSON')}
+              value={jsonView}
+              onChange={setJsonView}
+              onBlur={setJsonView}
+              onSave={setJsonView}
+            />
           </div>
           <Stack alignItems="flex-end" justifyContent="end">
             <Button

@@ -1,10 +1,11 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
-import { dateTime, makeTimeRange, TimeRange, BootData } from '@grafana/data';
+import { dateTime, dateTimeFormat, guessBrowserTimeZone, makeTimeRange, type TimeRange } from '@grafana/data';
 import { selectors as e2eSelectors } from '@grafana/e2e-selectors';
 
-import { TimeRangeProvider } from './TimeRangeContext';
+import { TimeRangeProvider } from '../../graveyard/TimeRangeContext/TimeRangeContext';
+
 import { TimePickerTooltip, TimeRangePicker } from './TimeRangePicker';
 
 const selectors = e2eSelectors.components.TimePicker;
@@ -94,6 +95,107 @@ describe('TimePicker', () => {
     expect(overlayContent).not.toBeInTheDocument();
   });
 
+  it('renders the open overlay outside the control and fixed to the viewport', async () => {
+    render(
+      <TimeRangePicker
+        onChangeTimeZone={() => {}}
+        onChange={() => {}}
+        value={value}
+        onMoveBackward={() => {}}
+        onMoveForward={() => {}}
+        onZoom={() => {}}
+      />
+    );
+
+    const openButton = screen.getByTestId(selectors.openButton);
+    const control = openButton.closest('.button-group');
+    if (!control) {
+      throw new Error('time picker control not found');
+    }
+
+    await userEvent.click(openButton);
+
+    const overlay = screen.getByTestId(selectors.overlayContent);
+    // Outside the control, so an overflow ancestor can't clip it.
+    expect(control.contains(overlay)).toBe(false);
+    const dialog = overlay.querySelector<HTMLElement>('[role="dialog"]');
+    expect(dialog).toHaveStyle({ position: 'fixed' });
+    // A transform would misplace the fixed time zone Select menu inside.
+    expect(dialog?.style.transform).toBe('');
+    // Toasts portal at zIndex.portal (1061) and must stay above the panel.
+    expect(overlay.parentElement).toHaveStyle({ zIndex: '1060' });
+  });
+
+  it('closes when the backdrop is clicked', async () => {
+    render(
+      <TimeRangePicker
+        onChangeTimeZone={() => {}}
+        onChange={() => {}}
+        value={value}
+        onMoveBackward={() => {}}
+        onMoveForward={() => {}}
+        onZoom={() => {}}
+      />
+    );
+
+    await userEvent.click(screen.getByTestId(selectors.openButton));
+    const overlay = screen.getByTestId(selectors.overlayContent);
+    const backdrop = overlay.querySelector('[role="presentation"]');
+    if (!backdrop) {
+      throw new Error('backdrop not found');
+    }
+
+    // jsdom has no PointerEvent, so react-aria listens for mouse events, which userEvent.click skips here.
+    // eslint-disable-next-line testing-library/prefer-user-event
+    fireEvent.mouseDown(backdrop);
+    // eslint-disable-next-line testing-library/prefer-user-event
+    fireEvent.mouseUp(backdrop);
+
+    expect(screen.queryByTestId(selectors.overlayContent)).not.toBeInTheDocument();
+  });
+
+  it('shows the "change time settings" footer by default', async () => {
+    render(
+      <TimeRangePicker
+        onChangeTimeZone={() => {}}
+        onChange={() => {}}
+        value={value}
+        timeZone="utc"
+        onMoveBackward={() => {}}
+        onMoveForward={() => {}}
+        onZoom={() => {}}
+      />
+    );
+
+    await userEvent.click(screen.getByTestId(selectors.openButton));
+
+    expect(screen.getByTestId(e2eSelectors.components.TimeZonePicker.changeTimeSettingsButton)).toBeInTheDocument();
+  });
+
+  it('hides the "change time settings" footer when hideTimeZone is set, without affecting the from/to fields', async () => {
+    render(
+      <TimeRangePicker
+        onChangeTimeZone={() => {}}
+        onChange={() => {}}
+        value={value}
+        timeZone="utc"
+        hideTimeZone
+        onMoveBackward={() => {}}
+        onMoveForward={() => {}}
+        onZoom={() => {}}
+      />
+    );
+
+    await userEvent.click(screen.getByTestId(selectors.openButton));
+
+    expect(
+      screen.queryByTestId(e2eSelectors.components.TimeZonePicker.changeTimeSettingsButton)
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId(selectors.fromField)).toHaveValue(dateTimeFormat(value.raw.from, { timeZone: 'utc' }));
+    expect(screen.getByTestId(selectors.toField)).toHaveValue(dateTimeFormat(value.raw.to, { timeZone: 'utc' }));
+  });
+
+  // TODO: Delete this test when TimeRangeProvider is removed.
   it('shows a sync button if two are rendered inside a TimeRangeProvider', async () => {
     const onChange1 = jest.fn();
     const onChange2 = jest.fn();
@@ -145,48 +247,16 @@ it('does not submit wrapping forms', async () => {
     </form>
   );
 
-  const clicks = screen.getAllByRole('button').map((button) => userEvent.click(button));
+  const buttons = screen.getAllByRole('button');
 
-  await Promise.all(clicks);
+  for (const button of buttons) {
+    await userEvent.click(button);
+  }
 
   expect(onSubmit).not.toHaveBeenCalled();
 });
 
-it('shows CTRL+Z in zoom out tooltip when feature flag is disabled', async () => {
-  window.grafanaBootData = {
-    settings: {
-      featureToggles: {
-        newTimeRangeZoomShortcuts: false,
-      },
-    },
-  } as BootData;
-
-  render(
-    <TimeRangePicker
-      onChangeTimeZone={() => {}}
-      onChange={(value) => {}}
-      value={value}
-      onMoveBackward={() => {}}
-      onMoveForward={() => {}}
-      onZoom={() => {}}
-    />
-  );
-
-  const zoomButton = screen.getByLabelText('Zoom out time range');
-  await userEvent.hover(zoomButton);
-
-  expect(await screen.findByText(/CTRL\+Z/)).toBeInTheDocument();
-});
-
-it('shows t - in zoom out tooltip when feature flag is enabled', async () => {
-  window.grafanaBootData = {
-    settings: {
-      featureToggles: {
-        newTimeRangeZoomShortcuts: true,
-      },
-    },
-  } as BootData;
-
+it('shows t - in zoom out tooltip', async () => {
   render(
     <TimeRangePicker
       onChangeTimeZone={() => {}}
@@ -213,10 +283,16 @@ describe('TimePickerTooltip', () => {
     };
 
     jest.spyOn(Intl, 'DateTimeFormat').mockImplementation(() => mockIntl as Intl.DateTimeFormat);
+
+    // the browser timezone is cached process-wide and was already resolved (to jest's
+    // Pacific/Easter TZ) before this mock was installed, so force a refresh through the mock
+    guessBrowserTimeZone(true);
   });
 
   afterAll(() => {
     jest.restoreAllMocks();
+    // re-resolve the real zone so the mocked America/New_York doesn't leak into later tests
+    guessBrowserTimeZone(true);
   });
 
   const timeRange: TimeRange = {
@@ -245,13 +321,14 @@ describe('TimePickerTooltip', () => {
   it('renders time range with browser timezone', () => {
     render(<TimePickerTooltip timeRange={timeRange} timeZone="browser" />);
 
-    expect(screen.getByText('Local browser time')).toBeInTheDocument();
-    expect(screen.getByText(/United States, E[DS]T/)).toBeInTheDocument(); // this was mocked at the beginning, in beforeAll block. matches either daylight savings time or standard time
+    expect(screen.getByText('Browser Time')).toBeInTheDocument();
+    expect(screen.getByText(/E[DS]T/)).toBeInTheDocument(); // this was mocked at the beginning, in beforeAll block. matches either daylight savings time or standard time
   });
 
   it('renders time range with specific timezone', () => {
     render(<TimePickerTooltip timeRange={timeRange} timeZone="Africa/Accra" />);
 
-    expect(screen.getByText('Ghana, GMT')).toBeInTheDocument();
+    expect(screen.getByText('Accra')).toBeInTheDocument();
+    expect(screen.getByText('GMT')).toBeInTheDocument();
   });
 });

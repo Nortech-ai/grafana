@@ -1,22 +1,55 @@
-import { css } from '@emotion/css';
+import { css, cx } from '@emotion/css';
 import { isEqual } from 'lodash';
 import { parse, stringify } from 'lossless-json';
-import { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
-import { CoreApp, Field, fuzzySearch, GrafanaTheme2, IconName, LinkModel, LogLabelStatsModel } from '@grafana/data';
+import {
+  CoreApp,
+  type Field,
+  fuzzySearch,
+  type GrafanaTheme2,
+  type IconName,
+  type LinkModel,
+  type LogLabelStatsModel,
+  textUtil,
+} from '@grafana/data';
 import { t } from '@grafana/i18n';
 import { reportInteraction } from '@grafana/runtime';
-import { ClipboardButton, DataLinkButton, IconButton, useStyles2 } from '@grafana/ui';
+import { Box, ClipboardButton, Dropdown, Icon, IconButton, Menu, Pagination, Stack, useStyles2 } from '@grafana/ui';
 
 import { logRowToSingleRowDataFrame } from '../../logsModel';
 import { calculateLogsLabelStats, calculateStats } from '../../utils';
 import { LogLabelStats } from '../LogLabelStats';
-import { FieldDef } from '../logParser';
-import { OTEL_LOG_LINE_ATTRIBUTES_FIELD_NAME } from '../otel/formats';
+import { OTEL_LOG_LINE_ATTRIBUTES_FIELD_NAME } from '../fieldSelector/logFields';
+import { type FieldDef } from '../logParser';
 
-import { useLogDetailsContext } from './LogDetailsContext';
+import { AsyncIconButton } from './AsyncIconButton';
+import { LogLinksResolver } from './LogLinksResolver';
+import { type LogListFontSize } from './LogList';
 import { useLogListContext } from './LogListContext';
-import { LogListModel, getNormalizedFieldName } from './processing';
+import { getIconButtonStyles } from './activeIconButtonStyles';
+import { type LogListModel, getNormalizedFieldName } from './processing';
+
+// Paginate fields above this number.
+const FIELDS_PAGE_SIZE = 50;
+
+export function usePagedItems<T>(items: T[]) {
+  const [page, setPage] = useState(1);
+
+  useEffect(() => {
+    setPage(1);
+  }, [items]);
+
+  const numberOfPages = Math.max(1, Math.ceil(items.length / FIELDS_PAGE_SIZE));
+  const currentPage = Math.min(page, numberOfPages);
+  const pagedItems = useMemo(
+    () => items.slice((currentPage - 1) * FIELDS_PAGE_SIZE, currentPage * FIELDS_PAGE_SIZE),
+    [items, currentPage]
+  );
+  const showTopPagination = pagedItems.length === FIELDS_PAGE_SIZE;
+
+  return { pagedItems, currentPage, numberOfPages, onNavigate: setPage, showTopPagination };
+}
 
 interface LogLineDetailsFieldsProps {
   disableActions?: boolean;
@@ -27,36 +60,62 @@ interface LogLineDetailsFieldsProps {
 }
 
 export const LogLineDetailsFields = memo(({ disableActions, fields, log, logs, search }: LogLineDetailsFieldsProps) => {
-  const styles = useStyles2(getFieldsStyles);
+  const { onClickShowField, fontSize } = useLogListContext();
+  const styles = useStyles2(getFieldsStyles, fontSize, onClickShowField);
   const getLogs = useCallback(() => logs, [logs]);
   const filteredFields = useMemo(() => (search ? filterFields(fields, search) : fields), [fields, search]);
+  const { pagedItems, currentPage, numberOfPages, onNavigate, showTopPagination } = usePagedItems(filteredFields);
 
   if (!fields.length) {
     return null;
   } else if (filteredFields.length === 0) {
-    return t('logs.log-line-details.search.no-results', 'No results to display.');
+    return t('logs.log-line-details.search.no-results', 'No matching results.');
   }
 
   return (
-    <div className={disableActions ? styles.fieldsTableNoActions : styles.fieldsTable}>
-      {filteredFields.map((field, i) => (
-        <LogLineDetailsField
-          key={`${field.keys[0]}=${field.values[0]}-${i}`}
-          disableActions={disableActions}
-          getLogs={getLogs}
-          fieldIndex={field.fieldIndex}
-          keys={field.keys}
-          links={field.links}
-          log={log}
-          values={field.values}
-        />
-      ))}
-    </div>
+    <>
+      {showTopPagination && (
+        <Stack justifyContent="center">
+          <Box marginBottom={1}>
+            <Pagination
+              currentPage={currentPage}
+              numberOfPages={numberOfPages}
+              onNavigate={onNavigate}
+              hideWhenSinglePage
+            />
+          </Box>
+        </Stack>
+      )}
+      <div className={disableActions ? styles.fieldsTableNoActions : styles.fieldsTable}>
+        {pagedItems.map((field, i) => (
+          <LogLineDetailsField
+            key={`${field.keys[0]}=${field.values[0]}-${i}`}
+            disableActions={disableActions}
+            getLogs={getLogs}
+            fieldIndex={field.fieldIndex}
+            keys={field.keys}
+            links={field.links}
+            log={log}
+            values={field.values}
+          />
+        ))}
+      </div>
+      <Stack justifyContent="center">
+        <Box marginTop={1}>
+          <Pagination
+            currentPage={currentPage}
+            numberOfPages={numberOfPages}
+            onNavigate={onNavigate}
+            hideWhenSinglePage
+          />
+        </Box>
+      </Stack>
+    </>
   );
 });
 LogLineDetailsFields.displayName = 'LogLineDetailsFields';
 
-interface LinkModelWithIcon extends LinkModel<Field> {
+export interface LinkModelWithIcon extends LinkModel<Field> {
   icon?: IconName;
 }
 
@@ -74,42 +133,73 @@ interface LogLineDetailsLabelFieldsProps {
 }
 
 export const LogLineDetailsLabelFields = ({ fields, log, logs, search }: LogLineDetailsLabelFieldsProps) => {
-  const styles = useStyles2(getFieldsStyles);
+  const { fontSize, onClickShowField } = useLogListContext();
+  const styles = useStyles2(getFieldsStyles, fontSize, onClickShowField);
   const getLogs = useCallback(() => logs, [logs]);
   const filteredFields = useMemo(() => (search ? filterLabels(fields, search) : fields), [fields, search]);
+  const { pagedItems, currentPage, numberOfPages, onNavigate, showTopPagination } = usePagedItems(filteredFields);
 
   if (!fields.length) {
     return null;
   } else if (filteredFields.length === 0) {
-    return t('logs.log-line-details.search.no-results', 'No results to display.');
+    return t('logs.log-line-details.search.no-results', 'No matching results.');
   }
 
   return (
-    <div className={styles.fieldsTable}>
-      {filteredFields.map((field, i) => (
-        <LogLineDetailsField
-          key={`${field.key}=${field.value}-${i}`}
-          getLogs={getLogs}
-          isLabel
-          keys={[field.key]}
-          links={field.links}
-          log={log}
-          values={[field.value]}
-        />
-      ))}
-    </div>
+    <>
+      {showTopPagination && (
+        <Stack justifyContent="center">
+          <Box marginBottom={1}>
+            <Pagination
+              currentPage={currentPage}
+              numberOfPages={numberOfPages}
+              onNavigate={onNavigate}
+              hideWhenSinglePage
+            />
+          </Box>
+        </Stack>
+      )}
+      <div className={styles.fieldsTable}>
+        {pagedItems.map((field, i) => (
+          <LogLineDetailsField
+            key={`${field.key}=${field.value}-${i}`}
+            getLogs={getLogs}
+            isLabel
+            keys={[field.key]}
+            links={field.links}
+            log={log}
+            values={[field.value]}
+          />
+        ))}
+      </div>
+      <Stack justifyContent="center">
+        <Box marginTop={1}>
+          <Pagination
+            currentPage={currentPage}
+            numberOfPages={numberOfPages}
+            onNavigate={onNavigate}
+            hideWhenSinglePage
+          />
+        </Box>
+      </Stack>
+    </>
   );
 };
 
-const getFieldsStyles = (theme: GrafanaTheme2) => ({
+const getFieldsStyles = (
+  theme: GrafanaTheme2,
+  fontSize: LogListFontSize,
+  onClickShowField?: (key: string) => void
+) => ({
   fieldsTable: css({
     display: 'grid',
-    gap: theme.spacing(1),
-    gridTemplateColumns: `${theme.spacing(11.5)} fit-content(30%) 1fr`,
+    gap: fontSize === 'small' ? theme.spacing(0.25, 0.5) : theme.spacing(0.5, 1),
+    // Icon buttons are 24px (sm) or 26px (md). Fit 3, or 4 when the show-field toggle is available.
+    gridTemplateColumns: `${fontSize === 'small' ? (onClickShowField ? theme.spacing(12) : theme.spacing(9)) : onClickShowField ? theme.spacing(13) : theme.spacing(9.75)} fit-content(30%) 1fr`,
   }),
   fieldsTableNoActions: css({
     display: 'grid',
-    gap: theme.spacing(1),
+    gap: fontSize === 'small' ? theme.spacing(0.25, 0.5) : theme.spacing(0.5, 1),
     gridTemplateColumns: `auto 1fr`,
   }),
 });
@@ -121,11 +211,11 @@ interface LogLineDetailsFieldProps {
   fieldIndex?: number;
   getLogs(): LogListModel[];
   isLabel?: boolean;
-  links?: LinkModelWithIcon[];
+  links?: readonly LinkModelWithIcon[];
   log: LogListModel;
 }
 
-export const LogLineDetailsField = ({
+const LogLineDetailsField = ({
   disableActions = false,
   fieldIndex,
   getLogs,
@@ -138,6 +228,7 @@ export const LogLineDetailsField = ({
   const [showFieldsStats, setShowFieldStats] = useState(false);
   const [fieldCount, setFieldCount] = useState(0);
   const [fieldStats, setFieldStats] = useState<LogLabelStatsModel[] | null>(null);
+  const { fontSize } = useLogListContext();
   const {
     app,
     displayedFields,
@@ -147,11 +238,8 @@ export const LogLineDetailsField = ({
     onClickFilterOutLabel,
     onClickShowField,
     onClickHideField,
-    onPinLine,
-    pinLineButtonTooltipTitle,
     prettifyJSON,
   } = useLogListContext();
-  const { closeDetails } = useLogDetailsContext();
 
   const styles = useStyles2(getFieldStyles);
 
@@ -234,12 +322,41 @@ export const LogLineDetailsField = ({
     });
   }, [onClickFilterOutLabel, reportInteractionWrapper, log, keys, values]);
 
-  const labelFilterActive = useCallback(async () => {
-    if (isLabelFilterActive) {
-      return await isLabelFilterActive(keys[0], values[0], log.dataFrame?.refId);
-    }
-    return false;
-  }, [isLabelFilterActive, keys, values, log.dataFrame?.refId]);
+  const includeAdhocValue = useCallback(
+    (value: string) => {
+      onClickFilterLabel?.(keys[0], value, logRowToSingleRowDataFrame(log) || undefined);
+
+      reportInteractionWrapper('logs_log_line_details_ad_hoc_filter_clicked', {
+        datasourceType: log.datasourceType,
+        filterType: 'include',
+        logRowUid: log.uid,
+      });
+    },
+    [onClickFilterLabel, reportInteractionWrapper, log, keys]
+  );
+
+  const excludeAdhocValue = useCallback(
+    (value: string) => {
+      onClickFilterOutLabel?.(keys[0], value, logRowToSingleRowDataFrame(log) || undefined);
+
+      reportInteractionWrapper('logs_log_line_details_ad_hoc_filter_clicked', {
+        datasourceType: log.datasourceType,
+        filterType: 'exclude',
+        logRowUid: log.uid,
+      });
+    },
+    [onClickFilterOutLabel, reportInteractionWrapper, log, keys]
+  );
+
+  const labelFilterActive = useCallback(
+    async (value?: string) => {
+      if (isLabelFilterActive) {
+        return await isLabelFilterActive(keys[0], value ?? values[0], log.dataFrame?.refId);
+      }
+      return false;
+    },
+    [isLabelFilterActive, keys, values, log.dataFrame?.refId]
+  );
 
   const showStats = useCallback(() => {
     setShowFieldStats((showFieldStats: boolean) => !showFieldStats);
@@ -252,6 +369,20 @@ export const LogLineDetailsField = ({
       app,
     });
   }, [app, isLabel, log.datasourceType, log.uid, reportInteractionWrapper, showFieldsStats]);
+
+  const reportLinkClick = useCallback(
+    (link: LinkModelWithIcon) => {
+      reportInteractionWrapper('logs_log_line_details_extension_link_clicked', {
+        app,
+        linkApp: resolveAppFromLink(link.href),
+        fieldKey: keys[0],
+        fieldType: isLabel ? 'label' : 'field',
+        datasourceType: log.datasourceType,
+        logLevel: log.logLevel,
+      });
+    },
+    [app, isLabel, keys, log.datasourceType, log.logLevel, reportInteractionWrapper]
+  );
 
   const refIdTooltip = useMemo(
     () => (app === CoreApp.Explore && log.dataFrame?.refId ? ` in query ${log.dataFrame?.refId}` : ''),
@@ -267,54 +398,62 @@ export const LogLineDetailsField = ({
       <div className={styles.row}>
         {!disableActions && (
           <div className={styles.actions}>
-            {onClickFilterLabel && fieldSupportsFilters && (
-              <AsyncIconButton
-                name="search-plus"
-                onClick={filterLabel}
-                // We purposely want to pass a new function on every render to allow the active state to be updated when log details remains open between updates.
-                isActive={labelFilterActive}
-                tooltipSuffix={refIdTooltip}
-              />
-            )}
-            {onClickFilterOutLabel && fieldSupportsFilters && (
+            <div className={styles.actionIcons}>
+              {onClickFilterLabel && fieldSupportsFilters && (
+                <AsyncIconButton
+                  name="filter-plus"
+                  size={fontSize === 'small' ? 'sm' : undefined}
+                  onClick={filterLabel}
+                  // We purposely want to pass a new function on every render to allow the active state to be updated when log details remains open between updates.
+                  isActive={labelFilterActive}
+                  tooltipSuffix={refIdTooltip}
+                />
+              )}
+              {onClickFilterOutLabel && fieldSupportsFilters && (
+                <IconButton
+                  className={styles.iconButton}
+                  name="filter-minus"
+                  size={fontSize === 'small' ? 'sm' : undefined}
+                  tooltip={
+                    app === CoreApp.Explore && log.dataFrame?.refId
+                      ? t('logs.log-line-details.fields.filter-out-query', 'Filter out value in query {{query}}', {
+                          query: log.dataFrame?.refId,
+                        })
+                      : t('logs.log-line-details.fields.filter-out', 'Filter out value')
+                  }
+                  onClick={filterOutLabel}
+                />
+              )}
+              {onClickHideField && singleKey && displayedFields.includes(keys[0]) && (
+                <IconButton
+                  className={cx(styles.iconButton, styles.activeIconButton)}
+                  size={fontSize === 'small' ? 'sm' : undefined}
+                  tooltip={t('logs.log-line-details.fields.toggle-field-button.hide-this-field', 'Hide this field')}
+                  name="eye"
+                  onClick={hideField}
+                />
+              )}
+              {onClickShowField && singleKey && !displayedFields.includes(keys[0]) && (
+                <IconButton
+                  className={styles.iconButton}
+                  tooltip={t(
+                    'logs.log-line-details.fields.toggle-field-button.field-instead-message',
+                    'Show this field instead of the message'
+                  )}
+                  name="eye"
+                  size={fontSize === 'small' ? 'sm' : undefined}
+                  onClick={showField}
+                />
+              )}
               <IconButton
-                name="search-minus"
-                tooltip={
-                  app === CoreApp.Explore && log.dataFrame?.refId
-                    ? t('logs.log-line-details.fields.filter-out-query', 'Filter out value in query {{query}}', {
-                        query: log.dataFrame?.refId,
-                      })
-                    : t('logs.log-line-details.fields.filter-out', 'Filter out value')
-                }
-                onClick={filterOutLabel}
+                name="signal"
+                size={fontSize === 'small' ? 'sm' : undefined}
+                tooltip={t('logs.log-line-details.fields.adhoc-statistics', 'Ad-hoc statistics')}
+                className={cx(styles.iconButton, styles.statsIcon, showFieldsStats && styles.activeIconButton)}
+                disabled={!singleKey}
+                onClick={showStats}
               />
-            )}
-            {singleKey && displayedFields.includes(keys[0]) && (
-              <IconButton
-                variant="primary"
-                tooltip={t('logs.log-line-details.fields.toggle-field-button.hide-this-field', 'Hide this field')}
-                name="eye"
-                onClick={hideField}
-              />
-            )}
-            {singleKey && !displayedFields.includes(keys[0]) && (
-              <IconButton
-                tooltip={t(
-                  'logs.log-line-details.fields.toggle-field-button.field-instead-message',
-                  'Show this field instead of the message'
-                )}
-                name="eye"
-                onClick={showField}
-              />
-            )}
-            <IconButton
-              variant={showFieldsStats ? 'primary' : 'secondary'}
-              name="signal"
-              tooltip={t('logs.log-line-details.fields.adhoc-statistics', 'Ad-hoc statistics')}
-              className="stats-button"
-              disabled={!singleKey}
-              onClick={showStats}
-            />
+            </div>
           </div>
         )}
         <div className={styles.label}>
@@ -322,51 +461,31 @@ export const LogLineDetailsField = ({
         </div>
         <div className={styles.value}>
           <div className={styles.valueContainer}>
-            {singleValue ? (
-              <SingleValue value={values[0]} prettifyJSON={prettifyJSON} />
-            ) : (
-              <MultipleValue showCopy={true} values={values} />
-            )}
+            <LogLinksResolver links={links}>
+              {(resolvedLinks) =>
+                singleValue ? (
+                  <SingleValue
+                    value={values[0]}
+                    links={resolvedLinks}
+                    prettifyJSON={prettifyJSON}
+                    onLinkClick={reportLinkClick}
+                  />
+                ) : (
+                  <MultipleValue showCopy={true} values={values} links={resolvedLinks} onLinkClick={reportLinkClick} />
+                )
+              }
+            </LogLinksResolver>
           </div>
         </div>
       </div>
-      {links?.map((link, i) => {
-        if (link.onClick && onPinLine) {
-          const originalOnClick = link.onClick;
-          link.onClick = (e, origin) => {
-            // Pin the line
-            onPinLine(log);
-
-            // Execute the link onClick function
-            originalOnClick(e, origin);
-
-            closeDetails();
-          };
-        }
-        return (
-          <div className={styles.row} key={`${link.title}-${i}`}>
-            <div className={disableActions ? styles.linkNoActions : styles.link}>
-              <DataLinkButton
-                buttonProps={{
-                  // Show tooltip message if max number of pinned lines has been reached
-                  tooltip:
-                    typeof pinLineButtonTooltipTitle === 'object' && link.onClick
-                      ? pinLineButtonTooltipTitle
-                      : undefined,
-                  variant: 'secondary',
-                  fill: 'outline',
-                  ...(link.icon && { icon: link.icon }),
-                }}
-                link={link}
-              />
-            </div>
-          </div>
-        );
-      })}
       {showFieldsStats && fieldStats && (
         <div className={styles.row}>
           <div className={disableActions ? undefined : styles.statsColumn}>
             <LogLabelStats
+              include={includeAdhocValue}
+              exclude={excludeAdhocValue}
+              isValueActive={labelFilterActive}
+              iconSize={fontSize === 'small' ? 'sm' : undefined}
               className={styles.stats}
               stats={fieldStats}
               label={keys[0]}
@@ -381,6 +500,10 @@ export const LogLineDetailsField = ({
   );
 };
 
+export function resolveAppFromLink(href: string): string | undefined {
+  return href.match(/\/a\/([^/?#]+)/)?.[1];
+}
+
 const getFieldStyles = (theme: GrafanaTheme2) => ({
   row: css({
     display: 'contents',
@@ -388,6 +511,15 @@ const getFieldStyles = (theme: GrafanaTheme2) => ({
   actions: css({
     whiteSpace: 'nowrap',
   }),
+  actionIcons: css({
+    display: 'flex',
+    justifyContent: 'space-between',
+  }),
+  statsIcon: css({
+    margin: 0,
+    paddingRight: 4,
+  }),
+  ...getIconButtonStyles(theme),
   label: css({
     paddingRight: theme.spacing(1),
     overflowWrap: 'break-word',
@@ -396,21 +528,14 @@ const getFieldStyles = (theme: GrafanaTheme2) => ({
   value: css({
     overflowWrap: 'break-word',
     wordBreak: 'break-word',
-    button: {
+    'button:not([aria-haspopup])': {
       visibility: 'hidden',
     },
     '&:hover': {
-      button: {
+      'button:not([aria-haspopup])': {
         visibility: 'visible',
       },
     },
-  }),
-  link: css({
-    gridColumn: '2 / 4',
-  }),
-  linkNoActions: css({
-    gridColumn: 'span 2',
-    paddingBottom: theme.spacing(0.5),
   }),
   stats: css({
     paddingRight: theme.spacing(1),
@@ -471,7 +596,17 @@ const getClipboardButtonStyles = (theme: GrafanaTheme2) => ({
   }),
 });
 
-export const MultipleValue = ({ showCopy, values = [] }: { showCopy?: boolean; values: string[] }) => {
+export const MultipleValue = ({
+  links,
+  onLinkClick,
+  showCopy,
+  values = [],
+}: {
+  links?: readonly LinkModelWithIcon[];
+  onLinkClick?: (link: LinkModelWithIcon) => void;
+  showCopy?: boolean;
+  values: string[];
+}) => {
   if (values.every((val) => val === '')) {
     return null;
   }
@@ -481,7 +616,11 @@ export const MultipleValue = ({ showCopy, values = [] }: { showCopy?: boolean; v
         {values.map((val, i) => {
           return (
             <tr key={`${val}-${i}`}>
-              <td>{val}</td>
+              <td>
+                <LinkedValue links={links} onLinkClick={onLinkClick}>
+                  {val}
+                </LinkedValue>
+              </td>
               <td>{showCopy && val !== '' && <ClipboardButtonWrapper value={val} />}</td>
             </tr>
           );
@@ -491,7 +630,17 @@ export const MultipleValue = ({ showCopy, values = [] }: { showCopy?: boolean; v
   );
 };
 
-export const SingleValue = ({ value: originalValue, prettifyJSON }: { value: string; prettifyJSON?: boolean }) => {
+export const SingleValue = ({
+  links,
+  value: originalValue,
+  prettifyJSON,
+  onLinkClick,
+}: {
+  links?: readonly LinkModelWithIcon[];
+  value: string;
+  prettifyJSON?: boolean;
+  onLinkClick?: (link: LinkModelWithIcon) => void;
+}) => {
   const value = useMemo(() => {
     if (!prettifyJSON) {
       return originalValue;
@@ -507,28 +656,188 @@ export const SingleValue = ({ value: originalValue, prettifyJSON }: { value: str
 
   return (
     <>
-      {value}
+      <LinkedValue links={links} onLinkClick={onLinkClick}>
+        {value}
+      </LinkedValue>
       <ClipboardButtonWrapper value={value} />
     </>
   );
 };
 
-interface AsyncIconButtonProps extends Pick<React.ButtonHTMLAttributes<HTMLButtonElement>, 'onClick'> {
-  name: IconName;
-  isActive(): Promise<boolean>;
-  tooltipSuffix: string;
+function LinkedValue({
+  children,
+  links,
+  onLinkClick,
+}: {
+  children: ReactNode;
+  links?: readonly LinkModelWithIcon[];
+  onLinkClick?: (link: LinkModelWithIcon) => void;
+}) {
+  if (links && links.length > 1) {
+    return (
+      <LinkValuesMenu links={links} onLinkClick={onLinkClick}>
+        {children}
+      </LinkValuesMenu>
+    );
+  }
+
+  if (links?.length === 1) {
+    return (
+      <Link link={links[0]} onLinkClick={onLinkClick}>
+        {children}
+      </Link>
+    );
+  }
+
+  return children;
 }
 
-const AsyncIconButton = ({ isActive, tooltipSuffix, ...rest }: AsyncIconButtonProps) => {
-  const [active, setActive] = useState(false);
-  const tooltip = active ? 'Remove filter' : 'Filter for value';
+const Link = ({
+  children,
+  link,
+  onLinkClick,
+}: {
+  children: ReactNode;
+  link: LinkModelWithIcon;
+  onLinkClick?: (link: LinkModelWithIcon) => void;
+}) => {
+  const styles = useStyles2(getValueLinkStyles);
+  const icon: IconName = link.icon ?? 'external-link-alt';
+  const href = link.href ? textUtil.sanitizeUrl(link.href) : link.href;
 
-  useEffect(() => {
-    isActive().then(setActive);
-  }, [isActive]);
-
-  return <IconButton {...rest} variant={active ? 'primary' : undefined} tooltip={tooltip + tooltipSuffix} />;
+  return (
+    <a
+      href={href}
+      title={link.title}
+      target={link.target}
+      rel="noopener noreferrer"
+      className={styles.linkValue}
+      onClick={(event) => {
+        onLinkClick?.(link);
+        if (!(event.ctrlKey || event.metaKey || event.shiftKey) && link.onClick) {
+          event.preventDefault();
+          link.onClick(event);
+        }
+      }}
+    >
+      <Icon name={icon} className={styles.linkIcon} />
+      {children}
+    </a>
+  );
 };
+
+const LinkValuesMenu = ({
+  children,
+  links,
+  onLinkClick,
+}: {
+  children: ReactNode;
+  links: readonly LinkModelWithIcon[];
+  onLinkClick?: (link: LinkModelWithIcon) => void;
+}) => {
+  const styles = useStyles2(getValueLinkStyles);
+  const openValueInLabel = t('logs.log-line-details.open-value-in', 'Open value in');
+  const triggerId = useId();
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [menuOffset, setMenuOffset] = useState<[number, number]>([8, 0]);
+
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    const button = container?.querySelector('button');
+    if (!container || !button) {
+      return;
+    }
+    setMenuOffset([8, container.getBoundingClientRect().left - button.getBoundingClientRect().left]);
+  }, [links, children]);
+
+  return (
+    <div className={styles.multiLinkValue} ref={containerRef}>
+      <label htmlFor={triggerId} className={styles.multiLinkContent}>
+        {children}
+      </label>
+      <Dropdown
+        placement="bottom-start"
+        offset={menuOffset}
+        overlay={
+          <Menu>
+            <Menu.Group label={openValueInLabel.toLocaleUpperCase()}>
+              {links.map((link, index) => (
+                <div key={index} title={link.title}>
+                  <Menu.Item
+                    label={link.title || t('logs.log-line-details.link-fallback-label', 'Link')}
+                    icon={link.icon}
+                    url={link.href ? textUtil.sanitizeUrl(link.href) : undefined}
+                    target={link.target}
+                    onClick={(event) => {
+                      onLinkClick?.(link);
+                      if (!(event.ctrlKey || event.metaKey || event.shiftKey) && link.onClick) {
+                        event.preventDefault();
+                        link.onClick(event);
+                      }
+                    }}
+                  />
+                </div>
+              ))}
+            </Menu.Group>
+          </Menu>
+        }
+      >
+        <button
+          id={triggerId}
+          type="button"
+          className={styles.multiLinkTrigger}
+          title={openValueInLabel}
+          aria-haspopup="menu"
+        >
+          <Icon name="angle-down" size="sm" className={styles.multiLinkChevron} />
+        </button>
+      </Dropdown>
+    </div>
+  );
+};
+
+const getValueLinkStyles = (theme: GrafanaTheme2) => ({
+  linkValue: css({
+    '& svg': {
+      color: theme.colors.text.primary,
+    },
+    color: theme.colors.text.link,
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: theme.spacing(0.5),
+  }),
+  linkIcon: css({
+    flexShrink: 0,
+  }),
+  multiLinkValue: css({
+    display: 'inline-flex',
+    alignItems: 'flex-start',
+    gap: theme.spacing(0.25),
+  }),
+  multiLinkContent: css({
+    color: theme.colors.text.link,
+    cursor: 'pointer',
+    '&:hover': {
+      textDecoration: 'underline',
+    },
+  }),
+  multiLinkTrigger: css({
+    display: 'inline-flex',
+    alignItems: 'center',
+    padding: 0,
+    margin: 0,
+    background: 'none',
+    border: 'none',
+    cursor: 'pointer',
+    color: theme.colors.text.link,
+    '&:hover': {
+      textDecoration: 'underline',
+    },
+  }),
+  multiLinkChevron: css({
+    flexShrink: 0,
+  }),
+});
 
 export function filterFields(fields: FieldDef[], search: string) {
   const keys = fields.map((field) => field.keys.join(' '));
@@ -546,7 +855,7 @@ export function filterFields(fields: FieldDef[], search: string) {
   return results;
 }
 
-function filterLabels(labels: LabelWithLinks[], search: string) {
+export function filterLabels(labels: LabelWithLinks[], search: string) {
   const keys = labels.map((field) => field.key);
   const keysIdx = fuzzySearch(keys, search);
   const values = labels.map((field) => field.value);

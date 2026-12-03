@@ -2,12 +2,12 @@ import { set, cloneDeep } from 'lodash';
 import type { JSX } from 'react';
 
 import {
-  FieldNamePickerConfigSettings,
-  NumberFieldConfigSettings,
-  SelectFieldConfigSettings,
-  SliderFieldConfigSettings,
-  StringFieldConfigSettings,
-  UnitFieldConfigSettings,
+  type FieldNamePickerConfigSettings,
+  type NumberFieldConfigSettings,
+  type SelectFieldConfigSettings,
+  type SliderFieldConfigSettings,
+  type StringFieldConfigSettings,
+  type UnitFieldConfigSettings,
   booleanOverrideProcessor,
   identityOverrideProcessor,
   numberOverrideProcessor,
@@ -16,25 +16,32 @@ import {
   unitOverrideProcessor,
 } from '../field/overrides/processors';
 import {
-  StandardEditorContext,
-  StandardEditorProps,
+  type StandardEditorContext,
+  type StandardEditorProps,
   standardEditorsRegistry,
 } from '../field/standardFieldConfigEditorRegistry';
-import { PanelOptionsSupplier } from '../panel/PanelPlugin';
-import { OptionsEditorItem, OptionsUIRegistryBuilder } from '../types/OptionsUIRegistryBuilder';
+import { type PanelOptionsSupplier } from '../panel/PanelPlugin';
+import { type OptionsEditorItem, OptionsUIRegistryBuilder } from '../types/OptionsUIRegistryBuilder';
 import { isObject } from '../types/data';
-import { FieldConfigPropertyItem, FieldConfigEditorConfig } from '../types/fieldOverrides';
-import { PanelOptionsEditorConfig, PanelOptionsEditorItem } from '../types/panel';
+import { type FieldConfigPropertyItem, type FieldConfigEditorConfig } from '../types/fieldOverrides';
+import { type PanelOptionsEditorConfig, type PanelOptionsEditorItem } from '../types/panel';
 
 /**
  * Fluent API for declarative creation of field config option editors
  */
-export class FieldConfigEditorBuilder<TOptions> extends OptionsUIRegistryBuilder<
+export class FieldConfigEditorBuilder<TOptions, TContextOptions = unknown> extends OptionsUIRegistryBuilder<
   TOptions,
   StandardEditorProps,
-  FieldConfigPropertyItem<TOptions>
+  // The item type has to carry TContextOptions too: the base class intersects it with the config
+  // type, and if only one side is typed the context degrades. The `any`s keep the item permissive so each add*
+  // method below can narrow value and settings, as before.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  FieldConfigPropertyItem<TOptions, any, any, TContextOptions>,
+  TContextOptions
 > {
-  addNumberInput<TSettings>(config: FieldConfigEditorConfig<TOptions, TSettings & NumberFieldConfigSettings, number>) {
+  addNumberInput<TSettings>(
+    config: FieldConfigEditorConfig<TOptions, TSettings & NumberFieldConfigSettings, number, TContextOptions>
+  ) {
     return this.addCustomEditor({
       ...config,
       id: config.path,
@@ -46,7 +53,9 @@ export class FieldConfigEditorBuilder<TOptions> extends OptionsUIRegistryBuilder
     });
   }
 
-  addSliderInput<TSettings>(config: FieldConfigEditorConfig<TOptions, TSettings & SliderFieldConfigSettings, number>) {
+  addSliderInput<TSettings>(
+    config: FieldConfigEditorConfig<TOptions, TSettings & SliderFieldConfigSettings, number, TContextOptions>
+  ) {
     return this.addCustomEditor({
       ...config,
       id: config.path,
@@ -58,7 +67,9 @@ export class FieldConfigEditorBuilder<TOptions> extends OptionsUIRegistryBuilder
     });
   }
 
-  addTextInput<TSettings>(config: FieldConfigEditorConfig<TOptions, TSettings & StringFieldConfigSettings, string>) {
+  addTextInput<TSettings>(
+    config: FieldConfigEditorConfig<TOptions, TSettings & StringFieldConfigSettings, string, TContextOptions>
+  ) {
     return this.addCustomEditor({
       ...config,
       id: config.path,
@@ -71,7 +82,7 @@ export class FieldConfigEditorBuilder<TOptions> extends OptionsUIRegistryBuilder
   }
 
   addSelect<TOption, TSettings extends SelectFieldConfigSettings<TOption>>(
-    config: FieldConfigEditorConfig<TOptions, TSettings, TOption>
+    config: FieldConfigEditorConfig<TOptions, TSettings, TOption, TContextOptions>
   ) {
     return this.addCustomEditor({
       ...config,
@@ -85,12 +96,13 @@ export class FieldConfigEditorBuilder<TOptions> extends OptionsUIRegistryBuilder
     });
   }
 
-  addRadio<TOption, TSettings>(config: FieldConfigEditorConfig<TOptions, TSettings, TOption>) {
+  addRadio<TOption, TSettings>(config: FieldConfigEditorConfig<TOptions, TSettings, TOption, TContextOptions>) {
     return this.addCustomEditor({
       ...config,
       id: config.path,
       override: standardEditorsRegistry.get('radio').editor,
       editor: standardEditorsRegistry.get('radio').editor,
+      useFieldset: true,
       process: selectOverrideProcessor,
       // ???
       shouldApply: config.shouldApply ? config.shouldApply : () => true,
@@ -98,7 +110,7 @@ export class FieldConfigEditorBuilder<TOptions> extends OptionsUIRegistryBuilder
     });
   }
 
-  addBooleanSwitch<TSettings>(config: FieldConfigEditorConfig<TOptions, TSettings, boolean>) {
+  addBooleanSwitch<TSettings>(config: FieldConfigEditorConfig<TOptions, TSettings, boolean, TContextOptions>) {
     return this.addCustomEditor({
       ...config,
       id: config.path,
@@ -110,7 +122,7 @@ export class FieldConfigEditorBuilder<TOptions> extends OptionsUIRegistryBuilder
     });
   }
 
-  addColorPicker<TSettings>(config: FieldConfigEditorConfig<TOptions, TSettings, string>) {
+  addColorPicker<TSettings>(config: FieldConfigEditorConfig<TOptions, TSettings, string, TContextOptions>) {
     return this.addCustomEditor({
       ...config,
       id: config.path,
@@ -122,7 +134,9 @@ export class FieldConfigEditorBuilder<TOptions> extends OptionsUIRegistryBuilder
     });
   }
 
-  addUnitPicker<TSettings>(config: FieldConfigEditorConfig<TOptions, TSettings & UnitFieldConfigSettings, string>) {
+  addUnitPicker<TSettings>(
+    config: FieldConfigEditorConfig<TOptions, TSettings & UnitFieldConfigSettings, string, TContextOptions>
+  ) {
     return this.addCustomEditor({
       ...config,
       id: config.path,
@@ -135,7 +149,7 @@ export class FieldConfigEditorBuilder<TOptions> extends OptionsUIRegistryBuilder
   }
 
   addFieldNamePicker<TSettings>(
-    config: FieldConfigEditorConfig<TOptions, TSettings & FieldNamePickerConfigSettings, string>
+    config: FieldConfigEditorConfig<TOptions, TSettings & FieldNamePickerConfigSettings, string, TContextOptions>
   ): this {
     return this.addCustomEditor({
       ...config,
@@ -149,7 +163,7 @@ export class FieldConfigEditorBuilder<TOptions> extends OptionsUIRegistryBuilder
   }
 
   addGenericEditor<TSettings>(
-    config: FieldConfigEditorConfig<TOptions, TSettings & any>, // & any... i give up!
+    config: FieldConfigEditorConfig<TOptions, TSettings & any, unknown, TContextOptions>, // & any... i give up!
     editor: (props: StandardEditorProps<TSettings>) => JSX.Element
   ): this {
     return this.addCustomEditor({
@@ -164,20 +178,37 @@ export class FieldConfigEditorBuilder<TOptions> extends OptionsUIRegistryBuilder
   }
 }
 
+/**
+ * Provides read and write access to a specific path within a parent options object.
+ * Used as the value accessor when building nested panel option editors via
+ * {@link PanelOptionsEditorBuilder.addNestedOptions}.
+ */
 export interface NestedValueAccess {
   getValue: (path: string) => any;
   onChange: (path: string, value: any) => void;
   getContext?: (parent: StandardEditorContext<any>) => StandardEditorContext<any>;
 }
+
+/**
+ * Configuration for a nested sub-section of panel options, used with
+ * {@link PanelOptionsEditorBuilder.addNestedOptions}.
+ *
+ * @typeParam TSub - The type of the nested options object.
+ */
 export interface NestedPanelOptions<TSub = any> {
+  /** The dot-separated path within the parent options object where the sub-options live. */
   path: string;
+  /** Optional category label(s) for grouping in the options pane. */
   category?: string[];
+  /** Default value for the sub-options object. */
   defaultValue?: TSub;
+  /** Builder function that declares the editors for the sub-options. */
   build: PanelOptionsSupplier<TSub>;
+  /** Optional override for how values are read/written relative to the parent accessor. */
   values?: (parent: NestedValueAccess) => NestedValueAccess;
 }
 
-export class NestedPanelOptionsBuilder<TSub = any> implements OptionsEditorItem<TSub, any, any, any> {
+class NestedPanelOptionsBuilder<TSub = any> implements OptionsEditorItem<TSub, any, any, any> {
   path = '';
   category?: string[];
   defaultValue?: TSub;
@@ -212,7 +243,7 @@ export class NestedPanelOptionsBuilder<TSub = any> implements OptionsEditorItem<
     return this.cfg.build;
   };
 
-  getNestedValueAccess = (parent: NestedValueAccess) => {
+  getNestedValueAccess = (parent: NestedValueAccess): NestedValueAccess => {
     const values = this.cfg.values;
     if (values) {
       return values(parent);
@@ -220,11 +251,15 @@ export class NestedPanelOptionsBuilder<TSub = any> implements OptionsEditorItem<
     // by default prefix the path
     return {
       getValue: (path: string) => parent.getValue(`${this.path}.${path}`),
-      onChange: (path: string, value: any) => parent.onChange(`${this.path}.${path}`, value),
+      onChange: (path: string, value: unknown) => parent.onChange(`${this.path}.${path}`, value),
     };
   };
 }
 
+/**
+ * Type guard that returns true if `item` is a {@link NestedPanelOptions} builder instance.
+ * Useful when iterating over registered panel option items to identify and handle nested sub-options.
+ */
 export function isNestedPanelOptions(item: unknown): item is NestedPanelOptionsBuilder {
   return isObject(item) && 'id' in item && item.id === 'nested-panel-options';
 }
@@ -235,7 +270,8 @@ export function isNestedPanelOptions(item: unknown): item is NestedPanelOptionsB
 export class PanelOptionsEditorBuilder<TOptions> extends OptionsUIRegistryBuilder<
   TOptions,
   StandardEditorProps,
-  PanelOptionsEditorItem<TOptions>
+  PanelOptionsEditorItem<TOptions>,
+  TOptions
 > {
   addNestedOptions<Sub>(opts: NestedPanelOptions<Sub>) {
     const s = new NestedPanelOptionsBuilder<Sub>(opts);
@@ -302,6 +338,7 @@ export class PanelOptionsEditorBuilder<TOptions> extends OptionsUIRegistryBuilde
     return this.addCustomEditor({
       ...config,
       id: config.path,
+      useFieldset: true,
       editor: standardEditorsRegistry.get('radio').editor,
     });
   }

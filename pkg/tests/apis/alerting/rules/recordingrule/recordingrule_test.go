@@ -7,18 +7,17 @@ import (
 	"testing"
 	"time"
 
+	prom_model "github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/grafana/grafana-app-sdk/resource"
 	"github.com/grafana/grafana/apps/alerting/rules/pkg/apis/alerting/v0alpha1"
-
 	ngmodels "github.com/grafana/grafana/pkg/services/ngalert/models"
 	"github.com/grafana/grafana/pkg/tests/apis/alerting/rules/common"
 	"github.com/grafana/grafana/pkg/tests/testsuite"
-	"github.com/grafana/grafana/pkg/util"
 	"github.com/grafana/grafana/pkg/util/testutil"
-	prom_model "github.com/prometheus/common/model"
 )
 
 func TestMain(m *testing.M) {
@@ -52,14 +51,15 @@ func TestIntegrationResourceIdentifier(t *testing.T) {
 			},
 		},
 		Spec: v0alpha1.RecordingRuleSpec{
-			Title:  rule.Title,
-			Metric: rule.Record.Metric,
+			Title:               rule.Title,
+			Metric:              v0alpha1.RecordingRuleMetricName(rule.Record.Metric),
+			TargetDatasourceUID: v0alpha1.RecordingRuleDatasourceUID(rule.Record.TargetDatasourceUID),
 			Expressions: v0alpha1.RecordingRuleExpressionMap{
 				"A": {
-					QueryType:     util.Pointer(rule.Data[0].QueryType),
-					DatasourceUID: util.Pointer(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
+					QueryType:     new(rule.Data[0].QueryType),
+					DatasourceUID: new(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
 					Model:         rule.Data[0].Model,
-					Source:        util.Pointer(true),
+					Source:        new(true),
 					RelativeTimeRange: &v0alpha1.RecordingRuleRelativeTimeRange{
 						From: v0alpha1.RecordingRulePromDurationWMillis("5m"),
 						To:   v0alpha1.RecordingRulePromDurationWMillis("0s"),
@@ -150,14 +150,15 @@ func TestIntegrationAccessControl(t *testing.T) {
 			},
 		},
 		Spec: v0alpha1.RecordingRuleSpec{
-			Title:  rule.Title,
-			Metric: rule.Record.Metric,
+			Title:               rule.Title,
+			Metric:              v0alpha1.RecordingRuleMetricName(rule.Record.Metric),
+			TargetDatasourceUID: v0alpha1.RecordingRuleDatasourceUID(rule.Record.TargetDatasourceUID),
 			Expressions: v0alpha1.RecordingRuleExpressionMap{
 				"A": {
-					QueryType:     util.Pointer(rule.Data[0].QueryType),
-					DatasourceUID: util.Pointer(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
+					QueryType:     new(rule.Data[0].QueryType),
+					DatasourceUID: new(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
 					Model:         rule.Data[0].Model,
-					Source:        util.Pointer(true),
+					Source:        new(true),
 					RelativeTimeRange: &v0alpha1.RecordingRuleRelativeTimeRange{
 						From: v0alpha1.RecordingRulePromDurationWMillis("5m"),
 						To:   v0alpha1.RecordingRulePromDurationWMillis("0s"),
@@ -235,14 +236,15 @@ func TestIntegrationCRUD(t *testing.T) {
 				},
 			},
 			Spec: v0alpha1.RecordingRuleSpec{
-				Title:  rule.Title,
-				Metric: rule.Record.Metric,
+				Title:               rule.Title,
+				Metric:              v0alpha1.RecordingRuleMetricName(rule.Record.Metric),
+				TargetDatasourceUID: v0alpha1.RecordingRuleDatasourceUID(rule.Record.TargetDatasourceUID),
 				Expressions: v0alpha1.RecordingRuleExpressionMap{
 					"A": {
-						QueryType:     util.Pointer(rule.Data[0].QueryType),
-						DatasourceUID: util.Pointer(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
+						QueryType:     new(rule.Data[0].QueryType),
+						DatasourceUID: new(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
 						Model:         rule.Data[0].Model,
-						Source:        util.Pointer(true),
+						Source:        new(true),
 						RelativeTimeRange: &v0alpha1.RecordingRuleRelativeTimeRange{
 							From: v0alpha1.RecordingRulePromDurationWMillis("5m"),
 							To:   v0alpha1.RecordingRulePromDurationWMillis("0s"),
@@ -287,14 +289,15 @@ func TestIntegrationCRUD(t *testing.T) {
 				},
 			},
 			Spec: v0alpha1.RecordingRuleSpec{
-				Title:  rule.Title,
-				Metric: rule.Record.Metric,
+				Title:               rule.Title,
+				Metric:              v0alpha1.RecordingRuleMetricName(rule.Record.Metric),
+				TargetDatasourceUID: v0alpha1.RecordingRuleDatasourceUID(rule.Record.TargetDatasourceUID),
 				Expressions: v0alpha1.RecordingRuleExpressionMap{
 					"A": {
-						QueryType:     util.Pointer(rule.Data[0].QueryType),
-						DatasourceUID: util.Pointer(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
+						QueryType:     new(rule.Data[0].QueryType),
+						DatasourceUID: new(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
 						Model:         rule.Data[0].Model,
-						Source:        util.Pointer(true),
+						Source:        new(true),
 						RelativeTimeRange: &v0alpha1.RecordingRuleRelativeTimeRange{
 							From: v0alpha1.RecordingRulePromDurationWMillis("5m"),
 							To:   v0alpha1.RecordingRulePromDurationWMillis("0s"),
@@ -345,14 +348,15 @@ func TestIntegrationCRUD(t *testing.T) {
 				},
 			},
 			Spec: v0alpha1.RecordingRuleSpec{
-				Title:  rule.Title,
-				Metric: rule.Record.Metric,
+				Title:               rule.Title,
+				Metric:              v0alpha1.RecordingRuleMetricName(rule.Record.Metric),
+				TargetDatasourceUID: v0alpha1.RecordingRuleDatasourceUID(rule.Record.TargetDatasourceUID),
 				Expressions: v0alpha1.RecordingRuleExpressionMap{
 					"A": {
-						QueryType:     util.Pointer(rule.Data[0].QueryType),
-						DatasourceUID: util.Pointer(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
+						QueryType:     new(rule.Data[0].QueryType),
+						DatasourceUID: new(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
 						Model:         rule.Data[0].Model,
-						Source:        util.Pointer(true),
+						Source:        new(true),
 						RelativeTimeRange: &v0alpha1.RecordingRuleRelativeTimeRange{
 							From: v0alpha1.RecordingRulePromDurationWMillis("5m"),
 							To:   v0alpha1.RecordingRulePromDurationWMillis("0s"),
@@ -397,12 +401,13 @@ func TestIntegrationCRUD(t *testing.T) {
 				},
 			},
 			Spec: v0alpha1.RecordingRuleSpec{
-				Title:  rule.Title,
-				Metric: rule.Record.Metric,
+				Title:               rule.Title,
+				Metric:              v0alpha1.RecordingRuleMetricName(rule.Record.Metric),
+				TargetDatasourceUID: v0alpha1.RecordingRuleDatasourceUID(rule.Record.TargetDatasourceUID),
 				Expressions: v0alpha1.RecordingRuleExpressionMap{
 					"A": {
-						QueryType:     util.Pointer(rule.Data[0].QueryType),
-						DatasourceUID: util.Pointer(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
+						QueryType:     new(rule.Data[0].QueryType),
+						DatasourceUID: new(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
 						Model:         rule.Data[0].Model,
 						RelativeTimeRange: &v0alpha1.RecordingRuleRelativeTimeRange{
 							From: v0alpha1.RecordingRulePromDurationWMillis("5m"),
@@ -417,7 +422,7 @@ func TestIntegrationCRUD(t *testing.T) {
 		}
 
 		created, err := adminClient.Create(ctx, recordingRule, v1.CreateOptions{})
-		require.ErrorContains(t, err, "no query marked as source")
+		require.ErrorContains(t, err, "one expression must be marked as source")
 		require.Nil(t, created)
 	})
 	t.Run("should not be able to create rule with interval less than base", func(t *testing.T) {
@@ -433,14 +438,15 @@ func TestIntegrationCRUD(t *testing.T) {
 				},
 			},
 			Spec: v0alpha1.RecordingRuleSpec{
-				Title:  rule.Title,
-				Metric: rule.Record.Metric,
+				Title:               rule.Title,
+				Metric:              v0alpha1.RecordingRuleMetricName(rule.Record.Metric),
+				TargetDatasourceUID: v0alpha1.RecordingRuleDatasourceUID(rule.Record.TargetDatasourceUID),
 				Expressions: v0alpha1.RecordingRuleExpressionMap{
 					"A": {
-						QueryType:     util.Pointer(rule.Data[0].QueryType),
-						DatasourceUID: util.Pointer(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
+						QueryType:     new(rule.Data[0].QueryType),
+						DatasourceUID: new(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
 						Model:         rule.Data[0].Model,
-						Source:        util.Pointer(true),
+						Source:        new(true),
 						RelativeTimeRange: &v0alpha1.RecordingRuleRelativeTimeRange{
 							From: v0alpha1.RecordingRulePromDurationWMillis("5m"),
 							To:   v0alpha1.RecordingRulePromDurationWMillis("0s"),
@@ -487,14 +493,15 @@ func TestIntegrationPatch(t *testing.T) {
 			},
 		},
 		Spec: v0alpha1.RecordingRuleSpec{
-			Title:  rule.Title,
-			Metric: rule.Record.Metric,
+			Title:               rule.Title,
+			Metric:              v0alpha1.RecordingRuleMetricName(rule.Record.Metric),
+			TargetDatasourceUID: v0alpha1.RecordingRuleDatasourceUID(rule.Record.TargetDatasourceUID),
 			Expressions: v0alpha1.RecordingRuleExpressionMap{
 				"A": {
-					QueryType:     util.Pointer(rule.Data[0].QueryType),
-					DatasourceUID: util.Pointer(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
+					QueryType:     new(rule.Data[0].QueryType),
+					DatasourceUID: new(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
 					Model:         rule.Data[0].Model,
-					Source:        util.Pointer(true),
+					Source:        new(true),
 					RelativeTimeRange: &v0alpha1.RecordingRuleRelativeTimeRange{
 						From: v0alpha1.RecordingRulePromDurationWMillis("5m"),
 						To:   v0alpha1.RecordingRulePromDurationWMillis("0s"),
@@ -588,14 +595,15 @@ func TestIntegrationFolderLabelSyncAndValidation(t *testing.T) {
 				},
 			},
 			Spec: v0alpha1.RecordingRuleSpec{
-				Title:  rule.Title,
-				Metric: rule.Record.Metric,
+				Title:               rule.Title,
+				Metric:              v0alpha1.RecordingRuleMetricName(rule.Record.Metric),
+				TargetDatasourceUID: v0alpha1.RecordingRuleDatasourceUID(rule.Record.TargetDatasourceUID),
 				Expressions: v0alpha1.RecordingRuleExpressionMap{
 					"A": {
-						QueryType:     util.Pointer(rule.Data[0].QueryType),
-						DatasourceUID: util.Pointer(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
+						QueryType:     new(rule.Data[0].QueryType),
+						DatasourceUID: new(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
 						Model:         rule.Data[0].Model,
-						Source:        util.Pointer(true),
+						Source:        new(true),
 						RelativeTimeRange: &v0alpha1.RecordingRuleRelativeTimeRange{
 							From: v0alpha1.RecordingRulePromDurationWMillis("5m"),
 							To:   v0alpha1.RecordingRulePromDurationWMillis("0s"),
@@ -633,14 +641,15 @@ func TestIntegrationFolderLabelSyncAndValidation(t *testing.T) {
 				Annotations: map[string]string{},
 			},
 			Spec: v0alpha1.RecordingRuleSpec{
-				Title:  rule.Title,
-				Metric: rule.Record.Metric,
+				Title:               rule.Title,
+				Metric:              v0alpha1.RecordingRuleMetricName(rule.Record.Metric),
+				TargetDatasourceUID: v0alpha1.RecordingRuleDatasourceUID(rule.Record.TargetDatasourceUID),
 				Expressions: v0alpha1.RecordingRuleExpressionMap{
 					"A": {
-						QueryType:     util.Pointer(rule.Data[0].QueryType),
-						DatasourceUID: util.Pointer(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
+						QueryType:     new(rule.Data[0].QueryType),
+						DatasourceUID: new(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
 						Model:         rule.Data[0].Model,
-						Source:        util.Pointer(true),
+						Source:        new(true),
 						RelativeTimeRange: &v0alpha1.RecordingRuleRelativeTimeRange{
 							From: v0alpha1.RecordingRulePromDurationWMillis("5m"),
 							To:   v0alpha1.RecordingRulePromDurationWMillis("0s"),
@@ -670,14 +679,15 @@ func TestIntegrationFolderLabelSyncAndValidation(t *testing.T) {
 				},
 			},
 			Spec: v0alpha1.RecordingRuleSpec{
-				Title:  rule.Title,
-				Metric: rule.Record.Metric,
+				Title:               rule.Title,
+				Metric:              v0alpha1.RecordingRuleMetricName(rule.Record.Metric),
+				TargetDatasourceUID: v0alpha1.RecordingRuleDatasourceUID(rule.Record.TargetDatasourceUID),
 				Expressions: v0alpha1.RecordingRuleExpressionMap{
 					"A": {
-						QueryType:     util.Pointer(rule.Data[0].QueryType),
-						DatasourceUID: util.Pointer(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
+						QueryType:     new(rule.Data[0].QueryType),
+						DatasourceUID: new(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
 						Model:         rule.Data[0].Model,
-						Source:        util.Pointer(true),
+						Source:        new(true),
 						RelativeTimeRange: &v0alpha1.RecordingRuleRelativeTimeRange{
 							From: v0alpha1.RecordingRulePromDurationWMillis("5m"),
 							To:   v0alpha1.RecordingRulePromDurationWMillis("0s"),
@@ -692,4 +702,422 @@ func TestIntegrationFolderLabelSyncAndValidation(t *testing.T) {
 		require.Error(t, err)
 		require.Nil(t, created)
 	})
+}
+
+func TestIntegrationListWithLabelSelectors(t *testing.T) {
+	testutil.SkipIntegrationTestInShortMode(t)
+
+	ctx := context.Background()
+	helper := common.GetTestHelper(t)
+	client := common.NewRecordingRuleClient(t, helper.Org1.Admin)
+
+	common.CreateTestFolder(t, helper, "rr-folder-alpha")
+	common.CreateTestFolder(t, helper, "rr-folder-beta")
+
+	makeRule := func(folder string) *v0alpha1.RecordingRule {
+		rule := ngmodels.RuleGen.With(
+			ngmodels.RuleMuts.WithUniqueUID(),
+			ngmodels.RuleMuts.WithUniqueTitle(),
+			ngmodels.RuleMuts.WithNamespaceUID(folder),
+			ngmodels.RuleMuts.WithAllRecordingRules(),
+			ngmodels.RuleMuts.WithIntervalMatching(time.Duration(10)*time.Second),
+		).Generate()
+		return &v0alpha1.RecordingRule{
+			ObjectMeta: v1.ObjectMeta{
+				Namespace: "default",
+				Annotations: map[string]string{
+					"grafana.app/folder": folder,
+				},
+			},
+			Spec: v0alpha1.RecordingRuleSpec{
+				Title:               rule.Title,
+				Metric:              v0alpha1.RecordingRuleMetricName(rule.Record.Metric),
+				TargetDatasourceUID: v0alpha1.RecordingRuleDatasourceUID(rule.Record.TargetDatasourceUID),
+				Expressions: v0alpha1.RecordingRuleExpressionMap{
+					"A": {
+						QueryType:     new(rule.Data[0].QueryType),
+						DatasourceUID: new(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
+						Model:         rule.Data[0].Model,
+						Source:        new(true),
+						RelativeTimeRange: &v0alpha1.RecordingRuleRelativeTimeRange{
+							From: v0alpha1.RecordingRulePromDurationWMillis("5m"),
+							To:   v0alpha1.RecordingRulePromDurationWMillis("0s"),
+						},
+					},
+				},
+				Trigger: v0alpha1.RecordingRuleIntervalTrigger{
+					Interval: v0alpha1.RecordingRulePromDuration(fmt.Sprintf("%ds", rule.IntervalSeconds)),
+				},
+			},
+		}
+	}
+
+	// Create 2 rules in rr-folder-alpha and 2 in rr-folder-beta.
+	// Group selector tests are covered in the compat tests since the k8s API does not
+	// support assigning rules to groups directly.
+	alpha1, err := client.Create(ctx, makeRule("rr-folder-alpha"), v1.CreateOptions{})
+	require.NoError(t, err)
+	alpha2, err := client.Create(ctx, makeRule("rr-folder-alpha"), v1.CreateOptions{})
+	require.NoError(t, err)
+	beta1, err := client.Create(ctx, makeRule("rr-folder-beta"), v1.CreateOptions{})
+	require.NoError(t, err)
+	beta2, err := client.Create(ctx, makeRule("rr-folder-beta"), v1.CreateOptions{})
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		_ = client.Delete(ctx, alpha1.Name, v1.DeleteOptions{})
+		_ = client.Delete(ctx, alpha2.Name, v1.DeleteOptions{})
+		_ = client.Delete(ctx, beta1.Name, v1.DeleteOptions{})
+		_ = client.Delete(ctx, beta2.Name, v1.DeleteOptions{})
+	})
+
+	t.Run("filter by folder label include", func(t *testing.T) {
+		list, err := client.List(ctx, v1.ListOptions{LabelSelector: "grafana.app/folder=rr-folder-alpha"})
+		require.NoError(t, err)
+		require.Len(t, list.Items, 2)
+		for _, item := range list.Items {
+			require.Equal(t, "rr-folder-alpha", item.Labels[v0alpha1.FolderLabelKey])
+		}
+	})
+
+	t.Run("filter by folder label exclude", func(t *testing.T) {
+		list, err := client.List(ctx, v1.ListOptions{LabelSelector: "grafana.app/folder!=rr-folder-alpha"})
+		require.NoError(t, err)
+		require.Len(t, list.Items, 2)
+		for _, item := range list.Items {
+			require.Equal(t, "rr-folder-beta", item.Labels[v0alpha1.FolderLabelKey])
+		}
+	})
+}
+
+func TestIntegrationListWithFieldSelectors(t *testing.T) {
+	testutil.SkipIntegrationTestInShortMode(t)
+
+	ctx := context.Background()
+	helper := common.GetTestHelper(t)
+	client := common.NewRecordingRuleClient(t, helper.Org1.Admin)
+
+	common.CreateTestFolder(t, helper, "rr-fs-folder")
+
+	baseRule := func(folder string) *v0alpha1.RecordingRule {
+		rule := ngmodels.RuleGen.With(
+			ngmodels.RuleMuts.WithUniqueUID(),
+			ngmodels.RuleMuts.WithUniqueTitle(),
+			ngmodels.RuleMuts.WithNamespaceUID(folder),
+			ngmodels.RuleMuts.WithAllRecordingRules(),
+			ngmodels.RuleMuts.WithIntervalMatching(time.Duration(10)*time.Second),
+		).Generate()
+		return &v0alpha1.RecordingRule{
+			ObjectMeta: v1.ObjectMeta{
+				Namespace: "default",
+				Annotations: map[string]string{
+					"grafana.app/folder": folder,
+				},
+			},
+			Spec: v0alpha1.RecordingRuleSpec{
+				Title:               rule.Title,
+				Metric:              v0alpha1.RecordingRuleMetricName(rule.Record.Metric),
+				TargetDatasourceUID: v0alpha1.RecordingRuleDatasourceUID(rule.Record.TargetDatasourceUID),
+				Expressions: v0alpha1.RecordingRuleExpressionMap{
+					"A": {
+						QueryType:     new(rule.Data[0].QueryType),
+						DatasourceUID: new(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
+						Model:         rule.Data[0].Model,
+						Source:        new(true),
+						RelativeTimeRange: &v0alpha1.RecordingRuleRelativeTimeRange{
+							From: v0alpha1.RecordingRulePromDurationWMillis("5m"),
+							To:   v0alpha1.RecordingRulePromDurationWMillis("0s"),
+						},
+					},
+				},
+				Trigger: v0alpha1.RecordingRuleIntervalTrigger{
+					Interval: v0alpha1.RecordingRulePromDuration(fmt.Sprintf("%ds", rule.IntervalSeconds)),
+				},
+			},
+		}
+	}
+
+	t.Run("filter by spec.title", func(t *testing.T) {
+		r1 := baseRule("rr-fs-folder")
+		r1.Spec.Title = "rr-field-sel-title-unique-xyz"
+		r2 := baseRule("rr-fs-folder")
+		r2.Spec.Title = "rr-field-sel-title-unique-other"
+
+		c1, err := client.Create(ctx, r1, v1.CreateOptions{})
+		require.NoError(t, err)
+		c2, err := client.Create(ctx, r2, v1.CreateOptions{})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = client.Delete(ctx, c1.Name, v1.DeleteOptions{})
+			_ = client.Delete(ctx, c2.Name, v1.DeleteOptions{})
+		})
+
+		t.Run("equals returns only matching rules", func(t *testing.T) {
+			list, err := client.List(ctx, v1.ListOptions{FieldSelector: "spec.title=rr-field-sel-title-unique-xyz"})
+			require.NoError(t, err)
+			require.Len(t, list.Items, 1)
+			require.Equal(t, "rr-field-sel-title-unique-xyz", list.Items[0].Spec.Title)
+		})
+
+		t.Run("not-equals returns only rules whose title differs", func(t *testing.T) {
+			list, err := client.List(ctx, v1.ListOptions{
+				LabelSelector: "grafana.app/folder=rr-fs-folder",
+				FieldSelector: "spec.title!=rr-field-sel-title-unique-xyz",
+			})
+			require.NoError(t, err)
+			titles := make([]string, 0, len(list.Items))
+			for _, item := range list.Items {
+				titles = append(titles, item.Spec.Title)
+			}
+			require.Contains(t, titles, "rr-field-sel-title-unique-other")
+			require.NotContains(t, titles, "rr-field-sel-title-unique-xyz")
+		})
+	})
+
+	t.Run("filter by spec.paused", func(t *testing.T) {
+		paused1 := baseRule("rr-fs-folder")
+		paused1.Spec.Paused = new(true)
+		paused2 := baseRule("rr-fs-folder")
+		paused2.Spec.Paused = new(true)
+		active1 := baseRule("rr-fs-folder")
+		active2 := baseRule("rr-fs-folder")
+
+		cp1, err := client.Create(ctx, paused1, v1.CreateOptions{})
+		require.NoError(t, err)
+		cp2, err := client.Create(ctx, paused2, v1.CreateOptions{})
+		require.NoError(t, err)
+		ca1, err := client.Create(ctx, active1, v1.CreateOptions{})
+		require.NoError(t, err)
+		ca2, err := client.Create(ctx, active2, v1.CreateOptions{})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = client.Delete(ctx, cp1.Name, v1.DeleteOptions{})
+			_ = client.Delete(ctx, cp2.Name, v1.DeleteOptions{})
+			_ = client.Delete(ctx, ca1.Name, v1.DeleteOptions{})
+			_ = client.Delete(ctx, ca2.Name, v1.DeleteOptions{})
+		})
+
+		t.Run("true returns only paused rules", func(t *testing.T) {
+			list, err := client.List(ctx, v1.ListOptions{
+				LabelSelector: "grafana.app/folder=rr-fs-folder",
+				FieldSelector: "spec.paused=true",
+			})
+			require.NoError(t, err)
+			require.Len(t, list.Items, 2)
+			for _, item := range list.Items {
+				require.NotNil(t, item.Spec.Paused)
+				require.True(t, *item.Spec.Paused)
+			}
+		})
+
+		t.Run("false returns only non-paused rules", func(t *testing.T) {
+			list, err := client.List(ctx, v1.ListOptions{
+				LabelSelector: "grafana.app/folder=rr-fs-folder",
+				FieldSelector: "spec.paused=false",
+			})
+			require.NoError(t, err)
+			require.Len(t, list.Items, 2)
+			for _, item := range list.Items {
+				require.True(t, item.Spec.Paused == nil || !*item.Spec.Paused)
+			}
+		})
+	})
+
+	t.Run("filter by spec.metric", func(t *testing.T) {
+		matchMetric := "rr_match_metric_unique"
+		r1 := baseRule("rr-fs-folder")
+		r1.Spec.Metric = v0alpha1.RecordingRuleMetricName(matchMetric)
+		r2 := baseRule("rr-fs-folder")
+		r2.Spec.Metric = v0alpha1.RecordingRuleMetricName(matchMetric)
+		r3 := baseRule("rr-fs-folder") // a different unique metric from baseRule
+
+		c1, err := client.Create(ctx, r1, v1.CreateOptions{})
+		require.NoError(t, err)
+		c2, err := client.Create(ctx, r2, v1.CreateOptions{})
+		require.NoError(t, err)
+		c3, err := client.Create(ctx, r3, v1.CreateOptions{})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = client.Delete(ctx, c1.Name, v1.DeleteOptions{})
+			_ = client.Delete(ctx, c2.Name, v1.DeleteOptions{})
+			_ = client.Delete(ctx, c3.Name, v1.DeleteOptions{})
+		})
+
+		t.Run("equals returns only matching rules", func(t *testing.T) {
+			list, err := client.List(ctx, v1.ListOptions{FieldSelector: "spec.metric=" + matchMetric})
+			require.NoError(t, err)
+			require.Len(t, list.Items, 2)
+			for _, item := range list.Items {
+				require.Equal(t, matchMetric, string(item.Spec.Metric))
+			}
+		})
+
+		t.Run("not-equals excludes matching rules", func(t *testing.T) {
+			list, err := client.List(ctx, v1.ListOptions{
+				LabelSelector: "grafana.app/folder=rr-fs-folder",
+				FieldSelector: "spec.metric!=" + matchMetric,
+			})
+			require.NoError(t, err)
+			for _, item := range list.Items {
+				require.NotEqual(t, matchMetric, string(item.Spec.Metric))
+			}
+		})
+	})
+
+	t.Run("filter by spec.targetDatasourceUID", func(t *testing.T) {
+		matchUID := "rr-target-ds-unique-uid"
+		r1 := baseRule("rr-fs-folder")
+		r1.Spec.TargetDatasourceUID = v0alpha1.RecordingRuleDatasourceUID(matchUID)
+		r2 := baseRule("rr-fs-folder")
+		r2.Spec.TargetDatasourceUID = v0alpha1.RecordingRuleDatasourceUID(matchUID)
+		r3 := baseRule("rr-fs-folder")
+		r3.Spec.TargetDatasourceUID = v0alpha1.RecordingRuleDatasourceUID("rr-target-ds-other-uid")
+
+		c1, err := client.Create(ctx, r1, v1.CreateOptions{})
+		require.NoError(t, err)
+		c2, err := client.Create(ctx, r2, v1.CreateOptions{})
+		require.NoError(t, err)
+		c3, err := client.Create(ctx, r3, v1.CreateOptions{})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = client.Delete(ctx, c1.Name, v1.DeleteOptions{})
+			_ = client.Delete(ctx, c2.Name, v1.DeleteOptions{})
+			_ = client.Delete(ctx, c3.Name, v1.DeleteOptions{})
+		})
+
+		t.Run("equals returns only matching rules", func(t *testing.T) {
+			list, err := client.List(ctx, v1.ListOptions{FieldSelector: "spec.targetDatasourceUID=" + matchUID})
+			require.NoError(t, err)
+			require.Len(t, list.Items, 2)
+			for _, item := range list.Items {
+				require.Equal(t, matchUID, string(item.Spec.TargetDatasourceUID))
+			}
+		})
+
+		t.Run("not-equals excludes matching rules", func(t *testing.T) {
+			list, err := client.List(ctx, v1.ListOptions{
+				LabelSelector: "grafana.app/folder=rr-fs-folder",
+				FieldSelector: "spec.targetDatasourceUID!=" + matchUID,
+			})
+			require.NoError(t, err)
+			for _, item := range list.Items {
+				require.NotEqual(t, matchUID, string(item.Spec.TargetDatasourceUID))
+			}
+		})
+	})
+}
+
+// TestIntegrationRecordingRuleStatusSubresource exercises the RecordingRule /status
+// subresource through the generated client the way the rule-status syncer does: a
+// full-object write with Subresource "status".
+func TestIntegrationRecordingRuleStatusSubresource(t *testing.T) {
+	testutil.SkipIntegrationTestInShortMode(t)
+
+	ctx := context.Background()
+	helper := common.GetTestHelper(t)
+	client, err := v0alpha1.NewRecordingRuleClientFromGenerator(helper.Org1.Admin.GetClientRegistry())
+	require.NoError(t, err)
+
+	common.CreateTestFolder(t, helper, "test-folder")
+
+	rule := ngmodels.RuleGen.With(
+		ngmodels.RuleMuts.WithUniqueUID(),
+		ngmodels.RuleMuts.WithUniqueTitle(),
+		ngmodels.RuleMuts.WithNamespaceUID("test-folder"),
+		ngmodels.RuleMuts.WithGroupName("test-group"),
+		ngmodels.RuleMuts.WithAllRecordingRules(),
+		ngmodels.RuleMuts.WithIntervalMatching(time.Duration(10)*time.Second),
+	).Generate()
+
+	ruleResource := &v0alpha1.RecordingRule{
+		ObjectMeta: v1.ObjectMeta{
+			Namespace:   "default",
+			Annotations: map[string]string{"grafana.app/folder": "test-folder"},
+		},
+		Spec: v0alpha1.RecordingRuleSpec{
+			Title:               rule.Title,
+			Metric:              v0alpha1.RecordingRuleMetricName(rule.Record.Metric),
+			TargetDatasourceUID: v0alpha1.RecordingRuleDatasourceUID(rule.Record.TargetDatasourceUID),
+			Expressions: v0alpha1.RecordingRuleExpressionMap{
+				"A": {
+					QueryType:     new(rule.Data[0].QueryType),
+					DatasourceUID: new(v0alpha1.RecordingRuleDatasourceUID(rule.Data[0].DatasourceUID)),
+					Model:         rule.Data[0].Model,
+					Source:        new(true),
+					RelativeTimeRange: &v0alpha1.RecordingRuleRelativeTimeRange{
+						From: v0alpha1.RecordingRulePromDurationWMillis("5m"),
+						To:   v0alpha1.RecordingRulePromDurationWMillis("0s"),
+					},
+				},
+			},
+			Trigger: v0alpha1.RecordingRuleIntervalTrigger{
+				Interval: v0alpha1.RecordingRulePromDuration(fmt.Sprintf("%ds", rule.IntervalSeconds)),
+			},
+		},
+	}
+
+	created, err := client.Create(ctx, ruleResource, resource.CreateOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Delete(ctx, created.GetStaticMetadata().Identifier(), resource.DeleteOptions{}) })
+
+	evalTime := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	// writeStatus re-reads the current object (for its spec + resourceVersion), sets
+	// the status, and writes it back through the status subresource.
+	writeStatus := func(status v0alpha1.RecordingRuleStatus) *v0alpha1.RecordingRule {
+		obj, err := client.Get(ctx, created.GetStaticMetadata().Identifier())
+		require.NoError(t, err)
+		obj.Status = status
+		updated, err := client.Update(ctx, obj, resource.UpdateOptions{Subresource: "status"})
+		require.NoError(t, err)
+		return updated
+	}
+
+	// 1) Status round-trips, and the write leaves the spec untouched.
+	recording := v0alpha1.RecordingRuleStatus{
+		Health:             new(v0alpha1.RecordingRuleRecordingRuleHealthRecording),
+		LastEvaluationTime: &evalTime,
+		EvaluationDuration: new(0.1),
+	}
+	updated := writeStatus(recording)
+	require.Equal(t, v0alpha1.RecordingRuleRecordingRuleHealthRecording, *updated.Status.Health)
+	require.Equal(t, created.Spec.Title, updated.Spec.Title, "status write must not change the spec")
+
+	got, err := client.Get(ctx, created.GetStaticMetadata().Identifier())
+	require.NoError(t, err)
+	require.Equal(t, v0alpha1.RecordingRuleRecordingRuleHealthRecording, *got.Status.Health)
+	require.NotNil(t, got.Status.LastEvaluationTime)
+	require.True(t, got.Status.LastEvaluationTime.Equal(evalTime))
+	require.NotNil(t, got.Status.EvaluationDuration)
+	require.InDelta(t, 0.1, *got.Status.EvaluationDuration, 0.001)
+	require.Equal(t, created.Spec.Title, got.Spec.Title)
+
+	// 2) A second status write overwrites the stored status (error health + lastError).
+	errMsg := "boom"
+	errored := v0alpha1.RecordingRuleStatus{
+		Health:    new(v0alpha1.RecordingRuleRecordingRuleHealthError),
+		LastError: &errMsg,
+	}
+	writeStatus(errored)
+	got, err = client.Get(ctx, created.GetStaticMetadata().Identifier())
+	require.NoError(t, err)
+	require.Equal(t, v0alpha1.RecordingRuleRecordingRuleHealthError, *got.Status.Health)
+	require.NotNil(t, got.Status.LastError)
+	require.Equal(t, "boom", *got.Status.LastError)
+
+	// 3) A spec update persists and does not clobber the status (the store omits
+	// k8s_status on spec writes).
+	specObj, err := client.Get(ctx, created.GetStaticMetadata().Identifier())
+	require.NoError(t, err)
+	specObj.Spec.Title = created.Spec.Title + "-updated"
+	specUpdated, err := client.Update(ctx, specObj, resource.UpdateOptions{})
+	require.NoError(t, err)
+	require.Equal(t, created.Spec.Title+"-updated", specUpdated.Spec.Title)
+
+	got, err = client.Get(ctx, created.GetStaticMetadata().Identifier())
+	require.NoError(t, err)
+	require.Equal(t, created.Spec.Title+"-updated", got.Spec.Title, "spec update should persist")
+	require.Equal(t, v0alpha1.RecordingRuleRecordingRuleHealthError, *got.Status.Health, "spec update must not clobber status")
+	require.NotNil(t, got.Status.LastError)
+	require.Equal(t, "boom", *got.Status.LastError)
 }

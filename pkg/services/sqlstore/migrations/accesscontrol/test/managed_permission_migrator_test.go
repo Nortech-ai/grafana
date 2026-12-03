@@ -207,7 +207,7 @@ func TestManagedPermissionsMigrationRunTwice(t *testing.T) {
 			_, errDeleteRole := x.Exec(`DELETE FROM role`)
 			require.NoError(t, errDeleteRole)
 
-			for i := 0; i < 2; i++ {
+			for i := range 2 {
 				if i == 0 {
 					// put permissions
 					putTestPermissions(t, x, tc.putRolePerms)
@@ -283,7 +283,7 @@ func putTestPermissions(t *testing.T, x *xorm.Engine, rolePerms map[int64]map[st
 			require.Equal(t, int64(1), brCount)
 
 			if len(perms) > 0 {
-				permissions := []accesscontrol.Permission{}
+				permissions := make([]accesscontrol.Permission, 0, len(perms))
 				for _, p := range perms {
 					permissions = append(permissions, p.toPermission(role.ID, now))
 				}

@@ -1,13 +1,18 @@
 import { set, get as lodashGet } from 'lodash';
 
-import { StandardEditorContext, TransformerUIProps, PanelOptionsEditorBuilder } from '@grafana/data';
-import { NestedValueAccess, PanelOptionsSupplier } from '@grafana/data/internal';
+import {
+  type NestedValueAccess,
+  type PanelOptionsSupplier,
+  type StandardEditorContext,
+  type TransformerUIProps,
+  PanelOptionsEditorBuilder,
+} from '@grafana/data';
 import { t } from '@grafana/i18n';
 import { OptionsPaneCategoryDescriptor } from 'app/features/dashboard/components/PanelEditor/OptionsPaneCategoryDescriptor';
 import { fillOptionsPaneItems } from 'app/features/dashboard/components/PanelEditor/getVisualizationOptions';
 import { setOptionImmutably } from 'app/features/dashboard/components/PanelEditor/utils';
 
-export function getTransformerOptionPane<T = any>(
+export function getTransformerOptionPane<T extends object>(
   props: TransformerUIProps<T>,
   supplier: PanelOptionsSupplier<T>
 ): OptionsPaneCategoryDescriptor {
@@ -36,7 +41,7 @@ export function getTransformerOptionPane<T = any>(
   const access: NestedValueAccess = {
     getValue: (path) => lodashGet(props.options, path),
     onChange: (path, value) => {
-      props.onChange(setOptionImmutably<any>(props.options, path, value));
+      props.onChange(setOptionImmutably(props.options, path, value));
     },
   };
 

@@ -1,6 +1,6 @@
-import { LinkModel } from '@grafana/data';
+import { type LinkModel } from '@grafana/data';
 
-import { FieldDef } from '../logParser';
+import { type FieldDef } from '../logParser';
 
 export function getTempoTraceFromLinks(fields: FieldDef[]) {
   for (const field of fields) {
@@ -35,6 +35,25 @@ export type EmbeddedInternalLink = {
   query: string;
   queryType: string;
 };
+
+// Matches a TraceQL trace-id lookup, e.g. `{ trace:id = "abc" }`. The quote is back-referenced so both ends match.
+const TRACE_ID_QUERY_REGEX = /^\{\s*trace:id\s*=\s*(["`])([0-9A-Fa-f]+)\1\s*\}$/;
+
+export function getTraceIdFromTraceQlQuery(query: string): string | undefined {
+  return query.trim().match(TRACE_ID_QUERY_REGEX)?.[2];
+}
+
+// A bare Tempo trace id (16 or 32 hex chars) as stored by derived fields that interpolate ${__value.raw}.
+const BARE_TRACE_ID_REGEX = /^[0-9a-fA-F]{16}(?:[0-9a-fA-F]{16})?$/;
+
+export function getTraceIdFromTempoQuery(query: string): string | undefined {
+  const fromTraceQl = getTraceIdFromTraceQlQuery(query);
+  if (fromTraceQl) {
+    return fromTraceQl;
+  }
+  const trimmed = query.trim();
+  return BARE_TRACE_ID_REGEX.test(trimmed) ? trimmed : undefined;
+}
 
 type TempoQuery = {
   query: string;

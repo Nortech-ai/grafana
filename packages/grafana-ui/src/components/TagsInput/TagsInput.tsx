@@ -2,7 +2,7 @@ import { css, cx } from '@emotion/css';
 import { useCallback, useState, forwardRef } from 'react';
 import * as React from 'react';
 
-import { GrafanaTheme2 } from '@grafana/data';
+import { type GrafanaTheme2 } from '@grafana/data';
 import { t, Trans } from '@grafana/i18n';
 
 import { useStyles2, useTheme2 } from '../../themes/ThemeContext';
@@ -27,6 +27,8 @@ export interface Props {
   invalid?: boolean;
   /** Colours the tags 'randomly' based on the name. Defaults to true */
   autoColors?: boolean;
+  /** Maximum allowed length of a single tag. Defaults to 50 */
+  maxLength?: number;
 }
 
 /**
@@ -47,6 +49,7 @@ export const TagsInput = forwardRef<HTMLInputElement, Props>(
       invalid,
       id,
       autoColors = true,
+      maxLength = 50,
     },
     ref
   ) => {
@@ -95,6 +98,7 @@ export const TagsInput = forwardRef<HTMLInputElement, Props>(
           onKeyDown={onKeyboardAdd}
           onBlur={onBlur}
           invalid={invalid}
+          maxLength={maxLength}
           suffix={
             <Button
               fill="text"
@@ -123,7 +127,7 @@ TagsInput.displayName = 'TagsInput';
 
 const getStyles = (theme: GrafanaTheme2) => ({
   wrapper: css({
-    minHeight: theme.spacing(4),
+    minHeight: theme.spacing(theme.components.height.md),
     display: 'flex',
     flexDirection: 'column',
     gap: theme.spacing(1),

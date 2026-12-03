@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/grafana/grafana-app-sdk/logging"
 	provisioning "github.com/grafana/grafana/apps/provisioning/pkg/apis/provisioning/v0alpha1"
 	"github.com/grafana/grafana/apps/provisioning/pkg/repository"
+	"github.com/grafana/grafana/pkg/infra/tracing"
 	"github.com/grafana/grafana/pkg/registry/apis/provisioning/jobs"
 	"github.com/grafana/grafana/pkg/registry/apis/provisioning/resources"
 	"github.com/grafana/grafana/pkg/registry/apis/provisioning/utils"
@@ -28,27 +30,28 @@ func ProvidePullRequestWorker(
 	configProvider apiserver.RestConfigProvider,
 	registry prometheus.Registerer,
 ) *PullRequestWorker {
-	urlProvider := func(_ context.Context, _ string) string {
-		return cfg.AppURL
+	// Screenshot images are fetched server-side by the Git provider's image
+	// proxy and must be reachable from the public internet — prefer
+	// public_root_url when set. Clickable links stay on AppURL so internal
+	// reviewers reach Grafana via the canonical URL.
+	publicURL := cfg.AppURL
+	if cfg.ProvisioningPublicRootURL != "" {
+		publicURL = cfg.ProvisioningPublicRootURL
+	}
+	urls := URLProvider{
+		Internal: func(_ context.Context, _ string) string { return cfg.AppURL },
+		Public:   func(_ context.Context, _ string) string { return publicURL },
 	}
 
 	// FIXME: we should create providers for client and parsers, so that we don't have
 	// multiple connections for webhooks
 	clients := resources.NewClientFactory(configProvider)
-	parsers := resources.NewParserFactory(clients)
+	parsers := resources.NewParserFactory(clients, resources.IsFolderMetadataEnabled(cfg))
 	screenshotRenderer := NewScreenshotRenderer(renderer, blobstore)
-	evaluator := NewEvaluator(screenshotRenderer, parsers, urlProvider, registry)
-	commenter := NewCommenter(cfg.ProvisioningAllowImageRendering)
+	evaluator := NewEvaluator(screenshotRenderer, parsers, urls, registry)
+	commenter := NewCommenter(cfg.ProvisioningAllowImageRendering, urls)
 
 	return NewPullRequestWorker(evaluator, commenter, registry)
-}
-
-//go:generate mockery --name=PullRequestRepo --structname=MockPullRequestRepo --inpackage --filename=mock_pullrequest_repo.go --with-expecter
-type PullRequestRepo interface {
-	Config() *provisioning.Repository
-	Read(ctx context.Context, path, ref string) (*repository.FileInfo, error)
-	CompareFiles(ctx context.Context, base, ref string) ([]repository.VersionedFileChange, error)
-	CommentPullRequest(ctx context.Context, pr int, comment string) error
 }
 
 //go:generate mockery --name=Evaluator --structname=MockEvaluator --inpackage --filename=mock_evaluator.go --with-expecter
@@ -58,7 +61,7 @@ type Evaluator interface {
 
 //go:generate mockery --name=Commenter --structname=MockCommenter --inpackage --filename=mock_commenter.go --with-expecter
 type Commenter interface {
-	Comment(ctx context.Context, repo PullRequestRepo, pr int, changeInfo changeInfo) error
+	Comment(ctx context.Context, repo repository.PullRequestRepo, pr int, changeInfo changeInfo) error
 }
 
 type PullRequestWorker struct {
@@ -84,8 +87,7 @@ func (c *PullRequestWorker) Process(ctx context.Context,
 	repo repository.Repository,
 	job provisioning.Job,
 	progress jobs.JobProgressRecorder,
-) error {
-	cfg := repo.Config().Spec
+) (processErr error) {
 	opts := job.Spec.PullRequest
 	startTime := time.Now()
 	outcome := utils.ErrorOutcome
@@ -98,17 +100,24 @@ func (c *PullRequestWorker) Process(ctx context.Context,
 		return apierrors.NewBadRequest("missing spec.pr")
 	}
 
-	logger := logging.FromContext(ctx).With("pr", opts.PR, "repo", repo.Config().GetName(), "namespace", job.GetNamespace())
+	logger := logging.FromContext(ctx).With("options", opts)
+	ctx = logging.Context(ctx, logger)
+	ctx, span := tracing.Start(ctx, "provisioning.pullrequest.process")
+	defer func() {
+		if processErr != nil && !jobs.IsWarning(processErr) {
+			_ = tracing.Error(span, processErr)
+		}
+		span.End()
+	}()
+	span.SetAttributes(
+		attribute.Int("pr.number", opts.PR),
+		attribute.String("pr.ref", opts.Ref),
+		attribute.String("pr.hash", opts.Hash),
+	)
 
 	if opts.Ref == "" {
 		logger.Debug("missing spec.ref")
 		return apierrors.NewBadRequest("missing spec.ref")
-	}
-
-	// FIXME: this is leaky because it's supposed to be already a PullRequestRepo
-	if cfg.GitHub == nil {
-		logger.Debug("expecting github configuration")
-		return apierrors.NewBadRequest("expecting github configuration")
 	}
 
 	reader, ok := repo.(repository.Reader)
@@ -117,7 +126,7 @@ func (c *PullRequestWorker) Process(ctx context.Context,
 		return errors.New("pull request job submitted targeting repository that is not a Reader")
 	}
 
-	prRepo, ok := repo.(PullRequestRepo)
+	prRepo, ok := repo.(repository.PullRequestRepo)
 	if !ok {
 		logger.Debug("pull request job submitted targeting repository that is not a PullRequestRepo")
 		return fmt.Errorf("repository is not a pull request repository")
@@ -126,11 +135,33 @@ func (c *PullRequestWorker) Process(ctx context.Context,
 	logger.Info("process pull request")
 	defer logger.Info("pull request processed")
 
+	if opts.IsFork != nil && *opts.IsFork {
+		logger.Info("skipping fork pull request preview")
+		if err := c.commenter.Comment(ctx, prRepo, opts.PR, changeInfo{UnsupportedFork: true}); err != nil {
+			c.metrics.recordCommentPosted(utils.ErrorOutcome)
+			return fmt.Errorf("comment pull request: %w", err)
+		}
+		c.metrics.recordCommentPosted(utils.SuccessOutcome)
+		progress.SetFinalMessage(ctx, unsupportedForkMessage)
+		outcome = utils.SuccessOutcome
+		return nil
+	}
+
 	progress.SetMessage(ctx, "listing pull request files")
-	// FIXME: this is leaky because it's supposed to be already a PullRequestRepo
-	base := cfg.GitHub.Branch
+	base, err := prRepo.MergeBase(ctx, opts.Ref)
+	if err != nil {
+		base = prRepo.Config().Branch()
+		logger.Warn("failed to resolve pull request base, falling back to the configured branch", "error", err, "branch", base)
+	}
+
 	files, err := prRepo.CompareFiles(ctx, base, opts.Ref)
 	if err != nil {
+		var missingRef *repository.CompareRefNotFoundError
+		if errors.As(err, &missingRef) && missingRef.Ref == opts.Ref {
+			outcome = string(provisioning.JobStateWarning)
+			logger.Info("pull request ref no longer exists, skipping preview", "ref", opts.Ref)
+			return jobs.AsWarning(fmt.Errorf("pull request ref %q no longer exists; preview skipped", opts.Ref))
+		}
 		logger.Error("failed to list pull request files", "error", err)
 		return fmt.Errorf("failed to list pull request files: %w", err)
 	}
@@ -147,13 +178,31 @@ func (c *PullRequestWorker) Process(ctx context.Context,
 		return fmt.Errorf("calculate changes: %w", err)
 	}
 
-	if err := c.commenter.Comment(ctx, prRepo, opts.PR, changeInfo); err != nil {
+	commentCtx := ctx
+	if changeInfo.UnprocessedFiles > 0 {
+		// Context may already be cancelled but we want to make the comment
+		// to give a preview anyways
+		var cancel context.CancelFunc
+		commentCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+	}
+
+	if err := c.commenter.Comment(commentCtx, prRepo, opts.PR, changeInfo); err != nil {
 		c.metrics.recordCommentPosted(utils.ErrorOutcome)
 		return fmt.Errorf("comment pull request: %w", err)
 	}
 	outcome = utils.SuccessOutcome
 	c.metrics.recordCommentPosted(utils.SuccessOutcome)
 	logger.Info("preview comment added")
+
+	if changeInfo.UnprocessedFiles > 0 {
+		// The comment already posted (with a caveat) covering whatever was evaluated
+		// before the context expired -- that's a successful outcome for this worker.
+		// Still surface it as a job-level warning so an incomplete evaluation is
+		// visible in job history, not indistinguishable from a normal success.
+		logger.Warn("pull request evaluation did not cover the whole diff", "unprocessedFiles", changeInfo.UnprocessedFiles)
+		return jobs.AsWarning(fmt.Errorf("evaluation stopped early: %d file(s) not processed", changeInfo.UnprocessedFiles))
+	}
 
 	return nil
 }

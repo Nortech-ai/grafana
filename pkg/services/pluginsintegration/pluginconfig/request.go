@@ -2,6 +2,7 @@ package pluginconfig
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"sort"
 	"strconv"
@@ -61,9 +62,27 @@ func (s *RequestConfigProvider) PluginRequestConfig(ctx context.Context, pluginI
 		m[featuretoggles.EnabledFeatures] = strings.Join(features, ",")
 	}
 
+	if providerURL := s.cfg.openFeatureProviderURL(); s.cfg.OpenFeature.ProviderType != "" && providerURL != "" {
+		m[openFeatureProviderURLKey] = providerURL
+		m[openFeatureProviderTypeKey] = string(s.cfg.OpenFeature.ProviderType)
+		m[openFeatureCacheTTLKey] = s.cfg.openFeatureCacheTTLSeconds()
+
+		if len(s.cfg.OpenFeature.ContextAttrs) > 0 {
+			attrs, err := json.Marshal(s.cfg.OpenFeature.ContextAttrs)
+			if err != nil {
+				s.logger.Error("Failed to marshal OpenFeature context attributes", "error", err)
+			} else {
+				m[openFeatureContextKey] = string(attrs)
+			}
+		}
+	}
+
 	if slices.Contains[[]string, string](s.cfg.AWSForwardSettingsPlugins, pluginID) {
 		if !s.cfg.AWSAssumeRoleEnabled {
 			m[awsds.AssumeRoleEnabledEnvVarKeyName] = "false"
+		}
+		if s.cfg.AWSPerDatasourceHTTPProxyEnabled {
+			m[awsds.PerDatasourceHTTPProxyEnabledEnvVarKeyName] = "true"
 		}
 		if len(s.cfg.AWSAllowedAuthProviders) > 0 {
 			m[awsds.AllowedAuthProvidersEnvVarKeyName] = strings.Join(s.cfg.AWSAllowedAuthProviders, ",")
@@ -197,6 +216,8 @@ func (s *RequestConfigProvider) PluginRequestConfig(ctx context.Context, pluginI
 	if externalService != nil {
 		m[backend.AppClientSecret] = externalService.ClientSecret
 	}
+
+	m[backend.LiveClientQueueMaxSize] = strconv.Itoa(s.cfg.LiveClientQueueMaxSize)
 
 	return m
 }

@@ -11,10 +11,12 @@ import (
 	"time"
 
 	"github.com/benbjohnson/clock"
+	gocache "github.com/patrickmn/go-cache"
+
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 	"github.com/grafana/grafana-plugin-sdk-go/backend/httpclient"
+	"github.com/grafana/grafana-plugin-sdk-go/config"
 	"github.com/grafana/grafana-plugin-sdk-go/data"
-	gocache "github.com/patrickmn/go-cache"
 
 	"github.com/grafana/grafana/pkg/apimachinery/identity"
 	"github.com/grafana/grafana/pkg/infra/log"
@@ -37,7 +39,27 @@ type backendType string
 const (
 	grafanaCloudPromType backendType = "grafanacloud-prom"
 	prometheusType       backendType = "prometheus"
+	amazonPrometheusType backendType = "amazon-prometheus"
 )
+
+const (
+	// amazonPrometheusRemoteWritePath is appended to an Amazon Managed Prometheus
+	// workspace URL to form the remote write endpoint.
+	amazonPrometheusRemoteWritePath = "/api/v1/remote_write"
+
+	// amazonPrometheusSigV4Service is the AWS service namespace used to sign
+	// Amazon Managed Prometheus requests. It matches the value Grafana's core
+	// data source service derives for this type.
+	amazonPrometheusSigV4Service = "aps"
+)
+
+// supportedRemoteWriteTypes is the set of data source types that recording rules
+// can write to. In addition to core Prometheus, the purpose-built Amazon Managed
+// Prometheus data source plugin is supported.
+var supportedRemoteWriteTypes = map[string]bool{
+	datasources.DS_PROMETHEUS:        true,
+	datasources.DS_AMAZON_PROMETHEUS: true,
+}
 
 type DatasourceWriterConfig struct {
 	// Timeout is the maximum time to wait for a remote write to succeed.
@@ -51,6 +73,13 @@ type DatasourceWriterConfig struct {
 	// CustomHeaders is a map of optional custom HTTP headers
 	// to include in recording rule write requests.
 	CustomHeaders map[string]string
+
+	// MaxBatchSize splits a write larger than this many (estimated) bytes into
+	// several requests. 0 never splits.
+	MaxBatchSize int
+	// MaxWriteConcurrency bounds how many split requests run in parallel.
+	// Ignored if MaxBatchSize is 0. 0 defaults to 1 (sequential).
+	MaxWriteConcurrency int
 }
 
 type PluginContextProvider interface {
@@ -119,6 +148,14 @@ func getRemoteWriteURL(ds *datasources.DataSource) (*url.URL, error) {
 		return nil, err
 	}
 
+	// Amazon Managed Prometheus: the data source URL points at the workspace root
+	// (e.g. https://aps-workspaces.<region>.amazonaws.com/workspaces/<ws-id>), so the
+	// remote write path is appended directly. The generic Mimir/Cortex handling below
+	// would drop the /workspaces/<ws-id> prefix, so AMP must be handled explicitly.
+	if ds.Type == datasources.DS_AMAZON_PROMETHEUS {
+		return u.JoinPath(amazonPrometheusRemoteWritePath), nil
+	}
+
 	if getPrometheusType(ds) == "Prometheus" {
 		return u.JoinPath("/api/v1/write"), nil
 	}
@@ -174,8 +211,9 @@ func (w *DatasourceWriter) makeWriter(ctx context.Context, orgID int64, dsUID st
 		return nil, err
 	}
 
-	if ds.Type != datasources.DS_PROMETHEUS {
-		return nil, errors.New("can only write to data sources of type prometheus")
+	if !supportedRemoteWriteTypes[ds.Type] {
+		return nil, fmt.Errorf("can only write to data sources of type prometheus "+
+			"or amazon managed prometheus, but got %q", ds.Type)
 	}
 
 	is, err := adapters.ModelToInstanceSettings(ds, w.decrypt)
@@ -189,7 +227,7 @@ func (w *DatasourceWriter) makeWriter(ctx context.Context, orgID int64, dsUID st
 		if err != nil {
 			return nil, fmt.Errorf("failed to get plugin context: %w", err)
 		}
-		httpClientCtx = backend.WithGrafanaConfig(ctx, pluginCtx.GrafanaConfig)
+		httpClientCtx = config.WithGrafanaConfig(ctx, pluginCtx.GrafanaConfig)
 	} else {
 		// This should not happen, but if the plugin context provider is not set, log a warning.
 		w.l.Warn("Plugin context provider is not set for the data source writer, PDC-enabled data sources may not work correctly", "datasource_uid", dsUID, "datasource_type", ds.Type)
@@ -217,16 +255,32 @@ func (w *DatasourceWriter) makeWriter(ctx context.Context, orgID int64, dsUID st
 	}
 
 	for k, values := range dsHeaders {
+		// Clear out any custom writer headers before adding the data souce ones.
+		headers.Del(k)
 		for _, v := range values {
 			headers.Add(k, v)
 		}
 	}
 
 	var backend backendType
-	if dsUID == string(grafanaCloudPromType) {
+	switch {
+	case dsUID == string(grafanaCloudPromType):
 		backend = grafanaCloudPromType
-	} else {
+	case ds.Type == datasources.DS_AMAZON_PROMETHEUS:
+		backend = amazonPrometheusType
+	default:
 		backend = prometheusType
+	}
+
+	// The SDK's HTTPClientOptions never populates SigV4.Service; only Grafana's
+	// core data source service sets it (via awsServiceNamespace). The AWS signer
+	// uses the service name verbatim with no default, so leaving it empty
+	// produces a signature AWS rejects with 403. Set it explicitly for AMP.
+	sigV4 := ho.SigV4
+	if sigV4 != nil && ds.Type == datasources.DS_AMAZON_PROMETHEUS && sigV4.Service == "" {
+		sigV4Copy := *sigV4
+		sigV4Copy.Service = amazonPrometheusSigV4Service
+		sigV4 = &sigV4Copy
 	}
 
 	cfg := PrometheusWriterConfig{
@@ -237,9 +291,18 @@ func (w *DatasourceWriter) makeWriter(ctx context.Context, orgID int64, dsUID st
 			BasicAuth:    ho.BasicAuth,
 			Header:       headers,
 			ProxyOptions: ho.ProxyOptions,
+			// SigV4 is required for Amazon Managed Prometheus, which only accepts
+			// SigV4-signed remote_write requests. CustomOptions and Middlewares carry
+			// plugin-specific auth (e.g. the AMP data source plugin) that must
+			// reach the writer's HTTP client for signing to work.
+			SigV4:         sigV4,
+			CustomOptions: ho.CustomOptions,
+			Middlewares:   ho.Middlewares,
 		},
-		Timeout:     w.cfg.Timeout,
-		BackendType: backend,
+		Timeout:             w.cfg.Timeout,
+		BackendType:         backend,
+		MaxBatchSize:        w.cfg.MaxBatchSize,
+		MaxWriteConcurrency: w.cfg.MaxWriteConcurrency,
 	}
 	if err != nil {
 		return nil, err

@@ -233,7 +233,7 @@ resource "grafana_contact_point" "contact_point_2b661702215368fe" {
   }
 
   webhook {
-    url                  = "http://localhost"
+    url                  = "grafana://noop"
     http_method          = "PUT"
     max_alerts           = 2
     authorization_scheme = "basic"
@@ -284,17 +284,22 @@ resource "grafana_contact_point" "contact_point_2b661702215368fe" {
         }
       }
     }
+
+    payload {
+      template = ""
+    }
   }
 
   wecom {
-    url      = "test-url"
-    secret   = "test-secret"
-    agent_id = "test-agent_id"
-    corp_id  = "test-corp_id"
-    message  = "test-message"
-    title    = "test-title"
-    msg_type = "markdown"
-    to_user  = "test-touser"
+    endpoint_url = "http://localhost/test-endpointUrl"
+    url          = "test-url"
+    secret       = "test-secret"
+    agent_id     = "test-agent_id"
+    corp_id      = "test-corp_id"
+    message      = "test-message"
+    title        = "test-title"
+    msg_type     = "markdown"
+    to_user      = "test-touser"
   }
 
   webex {

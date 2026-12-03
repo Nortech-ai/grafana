@@ -28,7 +28,7 @@ Read on for an overview on how to get started with plugins:
 
 - Customize where app plugin pages appear in the navigation menu.
 - Configure backend communication between installed plugins.
-- Improve security by isolating plugins with the Plugin Frontend Sandbox.
+- Improve security with the Plugins Frontend Sandbox.
 
 ## Types of plugins
 
@@ -66,11 +66,11 @@ We strongly recommend running the latest plugin version. Use [Grafana Advisor](h
 
 ### Install a plugin
 
-The most common way to install a plugin is through the Grafana UI.
+The default way to install a plugin is through the Grafana UI.
 
-1. In Grafana, click **Administration > Plugins and data > Plugins** in the side navigation menu to view all plugins.
-1. Browse and find a plugin.
-1. Click the plugin's logo.
+1. In Grafana, go to **Administration > Plugins and data > Plugins** in the side navigation menu to view all plugins.
+1. Browse and find the plugin you want to install.
+1. Click on the plugin's logo.
 1. Click **Install**.
 
 {{< admonition type="note" >}}
@@ -86,7 +86,15 @@ To update a plugin:
 1. Click the plugin's logo.
 1. Click **Update**.
 
-When the update is complete, a confirmation message will indicate the installation was successful.
+When the update is complete, a confirmation message indicates the installation was successful.
+
+#### Update Grafana-managed plugins
+
+{{< admonition type="note" >}}
+Available in [Grafana Cloud](/docs/grafana-cloud).
+{{< /admonition >}}
+
+In Grafana Cloud, most plugins are automatically kept up to date. When a new version is available it’s updated on your behalf, and you don’t need to take any action. For more information and exceptions, refer to [Updates to Grafana-managed plugins](https://grafana.com/docs/grafana-cloud/introduction/find-and-use-plugins/#updates-to-grafana-managed-plugins) in the Grafana Cloud documentation.
 
 ### Uninstall a plugin
 
@@ -113,19 +121,14 @@ You can relocate app plugin pages to customize the navigation menu structure, as
 
 You can configure your Grafana instance to let the frontends of installed plugins directly communicate locally with the backends of other installed plugins. See how in [Configure backend communication between installed plugins](plugin-integrate).
 
-### Isolate plugin code with the Frontend Sandbox
+### Improve security with the Plugins Frontend Sandbox
 
-You can use the [Plugin Frontend Sandbox](plugin-frontend-sandbox) to securely isolate plugin frontend code from the main Grafana application.
-
-When enabled, plugins run in a separate JavaScript context, which provides several security benefits:
-
-- Prevents plugins from modifying parts of the Grafana interface outside their designated areas
-- Stops plugins from interfering with other plugins functionality
-- Protects core Grafana features from being altered by plugins
-- Prevents plugins from modifying global browser objects and behaviors
+You can use the [Plugins Frontend Sandbox](plugin-frontend-sandbox) as an additional layer alongside standard plugin trust and review practices.
 
 ### Learn more
 
 - [Browse available plugins](/grafana/plugins)
 - [Develop your own plugins](/developers/plugin-tools)
 - [Reach out to the plugin development Community](https://community.grafana.com/c/plugin-development/30)
+
+To administer, update, or delete your plugins, or to submit a new plugin, sign in to the [Plugins Admin page](https://grafana.com/orgs/grafana/plugins). Note that you need to be an administrator for the Grafana Cloud organization being used to publish the plugin.

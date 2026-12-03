@@ -961,6 +961,7 @@ contactPoints:
           type: webhook
           settings:
             authorization_scheme: basic
+            headers: null
             hmacConfig:
                 header: X-Grafana-Alerting-Signature
                 secret: test-hmac-secret
@@ -1013,6 +1014,9 @@ contactPoints:
             maxAlerts: "2"
             message: test-message
             password: test-pass
+            payload:
+                template: ""
+                vars: null
             title: test-title
             tlsConfig:
                 caCertificate: |-
@@ -1041,7 +1045,7 @@ contactPoints:
                     EKTcWGekdmdDPsHloRNtsiCa697B2O9IFA==
                     -----END EC PRIVATE KEY-----
                 insecureSkipVerify: false
-            url: http://localhost
+            url: grafana://noop
             username: test-user
           disableResolveMessage: false
         - uid: wecom-uid

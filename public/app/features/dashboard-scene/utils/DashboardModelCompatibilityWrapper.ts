@@ -1,15 +1,22 @@
 import { Subscription } from 'rxjs';
 
-import { AnnotationQuery, DashboardCursorSync, dateTimeFormat, DateTimeInput, EventBusSrv } from '@grafana/data';
+import {
+  type AnnotationQuery,
+  DashboardCursorSync,
+  dateTimeFormat,
+  type DateTimeInput,
+  EventBusSrv,
+} from '@grafana/data';
 import { TimeRangeUpdatedEvent } from '@grafana/runtime';
-import { behaviors, sceneGraph, SceneObject, VizPanel } from '@grafana/scenes';
+import { behaviors, sceneGraph, type SceneObject, VizPanel } from '@grafana/scenes';
 
 import { DashboardDataLayerSet } from '../scene/DashboardDataLayerSet';
-import { DashboardScene } from '../scene/DashboardScene';
+import { type DashboardScene } from '../scene/DashboardScene';
 import { dataLayersToAnnotations } from '../serialization/dataLayersToAnnotations';
 
 import { PanelModelCompatibilityWrapper } from './PanelModelCompatibilityWrapper';
-import { findVizPanelByKey, getVizPanelKeyForPanelId } from './utils';
+import { findVizPanelByKey } from './findVizPanel';
+import { getVizPanelKeyForPanelId } from './utils-panels';
 
 /**
  * Will move this to make it the main way we remain somewhat compatible with getDashboardSrv().getCurrent
@@ -31,10 +38,6 @@ export class DashboardModelCompatibilityWrapper {
         }
       })
     );
-  }
-
-  public get id(): number | null {
-    return this._scene.state.id ?? null;
   }
 
   public get uid() {
@@ -93,10 +96,10 @@ export class DashboardModelCompatibilityWrapper {
   }
 
   public get panels() {
-    const panels = findAllObjects(this._scene, (o) => {
+    const panels = findAllObjects(this._scene, (o): o is VizPanel => {
       return Boolean(o instanceof VizPanel);
     });
-    return panels.map((p) => new PanelModelCompatibilityWrapper(p as VizPanel));
+    return panels.map((p) => new PanelModelCompatibilityWrapper(p));
   }
 
   /**
@@ -115,14 +118,6 @@ export class DashboardModelCompatibilityWrapper {
   public getTimezone() {
     const time = sceneGraph.getTimeRange(this._scene);
     return time.getTimeZone();
-  }
-
-  public sharedTooltipModeEnabled() {
-    return this._getSyncMode() > 0;
-  }
-
-  public sharedCrosshairModeOnly() {
-    return this._getSyncMode() === 1;
   }
 
   private _getSyncMode() {
@@ -158,7 +153,7 @@ export class DashboardModelCompatibilityWrapper {
   }
 
   /**
-   * Mainly implemented to support Getting started panel's dissmis button.
+   * Mainly implemented to support Getting started panel's dismiss button.
    */
   public removePanel(panel: PanelModelCompatibilityWrapper) {
     const vizPanel = findVizPanelByKey(this._scene, getVizPanelKeyForPanelId(panel.id));
@@ -171,18 +166,8 @@ export class DashboardModelCompatibilityWrapper {
   }
 
   public canEditAnnotations(dashboardUID?: string) {
-    if (!this._scene.canEditDashboard()) {
-      return false;
-    }
-
-    if (dashboardUID) {
-      return Boolean(this._scene.state.meta.annotationsPermissions?.dashboard.canEdit);
-    }
-
-    return Boolean(this._scene.state.meta.annotationsPermissions?.organization.canEdit);
+    return Boolean(this._scene.state.meta.annotationsPermissions?.dashboard.canEdit);
   }
-
-  public panelInitialized() {}
 
   public destroy() {
     this.events.removeAllListeners();
@@ -194,7 +179,9 @@ export class DashboardModelCompatibilityWrapper {
   }
 }
 
-function findAllObjects(root: SceneObject, check: (o: SceneObject) => boolean) {
+function findAllObjects<T extends SceneObject>(root: SceneObject, check: (o: SceneObject) => o is T): T[];
+function findAllObjects(root: SceneObject, check: (o: SceneObject) => boolean): SceneObject[];
+function findAllObjects(root: SceneObject, check: (o: SceneObject) => boolean): SceneObject[] {
   let result: SceneObject[] = [];
   root.forEachChild((child) => {
     if (check(child)) {

@@ -1,85 +1,114 @@
 import { merge } from 'lodash';
+import * as z from 'zod';
 
 import { alpha, darken, emphasize, getContrastRatio, lighten } from './colorManipulator';
 import { palette } from './palette';
-import { DeepPartial, ThemeRichColor } from './types';
+import { resolvePaletteRefs } from './palette_new';
+import { type DeepRequired, type ThemeRichColor, ThemeRichColorInputSchema } from './types';
 
+const ThemeColorsModeSchema = z.enum(['light', 'dark']);
 /** @internal */
-export type ThemeColorsMode = 'light' | 'dark';
+type ThemeColorsMode = z.infer<typeof ThemeColorsModeSchema>;
 
+const createThemeColorsBaseSchema = <TColor>(color: TColor) =>
+  z
+    .object({
+      mode: ThemeColorsModeSchema,
+
+      primary: color,
+      secondary: color,
+      tertiary: color,
+      accent: color,
+      info: color,
+      error: color,
+      success: color,
+      warning: color,
+
+      text: z.object({
+        primary: z.string().optional(),
+        secondary: z.string().optional(),
+        disabled: z.string().optional(),
+        link: z.string().optional(),
+        /** Used for auto white or dark text on colored backgrounds */
+        maxContrast: z.string().optional(),
+      }),
+
+      background: z.object({
+        /** Body background */
+        canvas: z.string().optional(),
+        /** Page container background */
+        page: z.string().optional(),
+        /** Primary content pane background (panels etc) */
+        primary: z.string().optional(),
+        /** Cards and elements that need to stand out on the primary background */
+        secondary: z.string().optional(),
+        /**
+         * For popovers and menu backgrounds. This is the same color as primary in most light themes but in dark
+         * themes it has a brighter shade to help give it contrast against the primary background.
+         **/
+        elevated: z.string().optional(),
+      }),
+
+      border: z.object({
+        /** Use for decoration */
+        weak: z.string().optional(),
+        /** Use for widget borders */
+        medium: z.string().optional(),
+        /** Use for active/focused widget borders */
+        strong: z.string().optional(),
+      }),
+
+      gradients: z.object({
+        brandVertical: z.string().optional(),
+        brandHorizontal: z.string().optional(),
+      }),
+
+      action: z.object({
+        /** Used for selected menu item / select option */
+        selected: z.string().optional(),
+        /**
+         * @alpha (Do not use from plugins)
+         * Used for selected items when background only change is not enough (Currently only used for FilterPill)
+         **/
+        selectedBorder: z.string().optional(),
+        /** Used for hovered menu item / select option */
+        hover: z.string().optional(),
+        /** Used for button/colored background hover opacity */
+        hoverOpacity: z.number().optional(),
+        /** Used focused menu item / select option */
+        focus: z.string().optional(),
+        /** Used for disabled buttons and inputs */
+        disabledBackground: z.string().optional(),
+        /** Disabled text */
+        disabledText: z.string().optional(),
+        /** Disablerd opacity */
+        disabledOpacity: z.number().optional(),
+      }),
+
+      scrollbar: z.string().optional(),
+      hoverFactor: z.number(),
+      contrastThreshold: z.number(),
+      tonalOffset: z.number(),
+    })
+    .partial();
+
+// Need to override the zod type to include the generic properly
 /** @internal */
-export interface ThemeColorsBase<TColor> {
-  mode: ThemeColorsMode;
-
+type ThemeColorsBase<TColor> = DeepRequired<
+  Omit<
+    z.infer<ReturnType<typeof createThemeColorsBaseSchema>>,
+    'primary' | 'secondary' | 'tertiary' | 'info' | 'error' | 'success' | 'warning'
+  >
+> & {
   primary: TColor;
   secondary: TColor;
+  tertiary: TColor;
+  accent: TColor;
   info: TColor;
   error: TColor;
   success: TColor;
   warning: TColor;
-
-  text: {
-    primary: string;
-    secondary: string;
-    disabled: string;
-    link: string;
-    /** Used for auto white or dark text on colored backgrounds */
-    maxContrast: string;
-  };
-
-  background: {
-    /** Dashboard and body background */
-    canvas: string;
-    /** Primary content pane background (panels etc) */
-    primary: string;
-    /** Cards and elements that need to stand out on the primary background */
-    secondary: string;
-    /**
-     * For popovers and menu backgrounds. This is the same color as primary in most light themes but in dark
-     * themes it has a brighter shade to help give it contrast against the primary background.
-     **/
-    elevated: string;
-  };
-
-  border: {
-    weak: string;
-    medium: string;
-    strong: string;
-  };
-
-  gradients: {
-    brandVertical: string;
-    brandHorizontal: string;
-  };
-
-  action: {
-    /** Used for selected menu item / select option */
-    selected: string;
-    /**
-     * @alpha (Do not use from plugins)
-     * Used for selected items when background only change is not enough (Currently only used for FilterPill)
-     **/
-    selectedBorder: string;
-    /** Used for hovered menu item / select option */
-    hover: string;
-    /** Used for button/colored background hover opacity */
-    hoverOpacity: number;
-    /** Used focused menu item / select option */
-    focus: string;
-    /** Used for disabled buttons and inputs */
-    disabledBackground: string;
-    /** Disabled text */
-    disabledText: string;
-    /** Disablerd opacity */
-    disabledOpacity: number;
-  };
-
-  hoverFactor: number;
-  contrastThreshold: number;
-  tonalOffset: number;
-}
-
-export interface ThemeHoverStrengh {}
+};
 
 /** @beta */
 export interface ThemeColors extends ThemeColorsBase<ThemeRichColor> {
@@ -89,8 +118,10 @@ export interface ThemeColors extends ThemeColorsBase<ThemeRichColor> {
   emphasize(color: string, amount?: number): string;
 }
 
+export const ThemeColorsInputSchema = createThemeColorsBaseSchema(ThemeRichColorInputSchema);
+
 /** @internal */
-export type ThemeColorsInput = DeepPartial<ThemeColorsBase<ThemeRichColor>>;
+export type ThemeColorsInput = z.infer<typeof ThemeColorsInputSchema>;
 
 class DarkColors implements ThemeColorsBase<Partial<ThemeRichColor>> {
   mode: ThemeColorsMode = 'dark';
@@ -125,13 +156,21 @@ class DarkColors implements ThemeColorsBase<Partial<ThemeRichColor>> {
   };
 
   secondary = {
-    main: `rgba(${this.whiteBase}, 0.10)`,
-    shade: `rgba(${this.whiteBase}, 0.14)`,
+    main: palette.gray20,
+    shade: palette.gray25,
     transparent: `rgba(${this.whiteBase}, 0.08)`,
     text: this.text.primary,
     contrastText: `rgb(${this.whiteBase})`,
-    border: `rgba(${this.whiteBase}, 0.08)`,
+    border: this.border.strong,
+    subtleBorder: this.border.weak,
   };
+
+  tertiary = {
+    main: palette.purpleDarkMain,
+    text: palette.purpleDarkText,
+  };
+
+  accent = this.primary;
 
   info = this.primary;
 
@@ -154,6 +193,9 @@ class DarkColors implements ThemeColorsBase<Partial<ThemeRichColor>> {
 
   background = {
     canvas: nortechPalette.backgroundColorDark || palette.gray05,
+    page: nortechPalette.backgroundColorDark
+      ? updatedHexColor(nortechPalette.backgroundColorDark, 0.05)
+      : palette.gray10,
     primary: nortechPalette.backgroundColorDark
       ? updatedHexColor(nortechPalette.backgroundColorDark, 0.05)
       : palette.gray10,
@@ -180,6 +222,8 @@ class DarkColors implements ThemeColorsBase<Partial<ThemeRichColor>> {
     brandHorizontal: 'linear-gradient(270deg, #F55F3E 0%, #FF8833 100%)',
     brandVertical: 'linear-gradient(0.01deg, #F55F3E 0.01%, #FF8833 99.99%)',
   };
+
+  scrollbar = `rgba(${this.whiteBase}, 0.3)`;
 
   contrastThreshold = 3;
   hoverFactor = 0.03;
@@ -218,13 +262,21 @@ class LightColors implements ThemeColorsBase<Partial<ThemeRichColor>> {
   };
 
   secondary = {
-    main: `rgba(${this.blackBase}, 0.08)`,
-    shade: `rgba(${this.blackBase}, 0.15)`,
+    main: palette.gray90,
+    shade: palette.gray85,
     transparent: `rgba(${this.blackBase}, 0.08)`,
     contrastText: `rgba(${this.blackBase},  1)`,
     text: this.text.primary,
-    border: this.border.weak,
+    border: this.border.strong,
+    subtleBorder: this.border.weak,
   };
+
+  tertiary = {
+    main: palette.purpleLightMain,
+    text: palette.purpleLightText,
+  };
+
+  accent = this.primary;
 
   info = {
     main: nortechPalette.backgroundColor
@@ -252,9 +304,10 @@ class LightColors implements ThemeColorsBase<Partial<ThemeRichColor>> {
   };
 
   background = {
-    canvas: nortechPalette.backgroundColor || palette.gray90,
+    canvas: nortechPalette.backgroundColor || palette.gray100,
+    page: nortechPalette.backgroundColor ? updatedHexColor(nortechPalette.backgroundColor, 0.05) : palette.white,
     primary: nortechPalette.backgroundColor ? updatedHexColor(nortechPalette.backgroundColor, 0.05) : palette.white,
-    secondary: nortechPalette.backgroundColor ? updatedHexColor(nortechPalette.backgroundColor, 0.1) : palette.gray100,
+    secondary: nortechPalette.backgroundColor ? updatedHexColor(nortechPalette.backgroundColor, 0.1) : palette.gray95,
     elevated: nortechPalette.backgroundColor ? updatedHexColor(nortechPalette.backgroundColor, 0.05) : palette.white,
   };
 
@@ -274,18 +327,23 @@ class LightColors implements ThemeColorsBase<Partial<ThemeRichColor>> {
     brandVertical: 'linear-gradient(0.01deg, #F53E4C -31.2%, #FF8833 113.07%)',
   };
 
+  scrollbar = `rgba(${this.blackBase}, 0.3)`;
+
   contrastThreshold = 3;
   hoverFactor = 0.03;
   tonalOffset = 0.2;
 }
 
 export function createColors(colors: ThemeColorsInput): ThemeColors {
+  colors = resolvePaletteRefs(colors);
   const dark = new DarkColors();
   const light = new LightColors();
   const base = (colors.mode ?? 'dark') === 'dark' ? dark : light;
   const {
     primary = base.primary,
     secondary = base.secondary,
+    tertiary = base.tertiary,
+    accent = base.accent,
     info = base.info,
     warning = base.warning,
     success = base.success,
@@ -310,23 +368,52 @@ export function createColors(colors: ThemeColorsInput): ThemeColors {
     if (!color.main) {
       color.main = base[name].main;
     }
+    if (!color.mainEmphasis) {
+      color.mainEmphasis = emphasize(color.main, tonalOffset);
+    }
+    if (!color.contrastText) {
+      color.contrastText = getContrastText(color.main);
+    }
+
+    if (!color.background) {
+      color.background = color.main;
+    }
+    if (!color.backgroundEmphasis) {
+      color.backgroundEmphasis = emphasize(color.background, tonalOffset);
+    }
+
     if (!color.text) {
       color.text = color.main;
     }
+    if (!color.textEmphasis) {
+      color.textEmphasis = base.mode === 'light' ? darken(color.text, tonalOffset) : lighten(color.text, tonalOffset);
+    }
+
     if (!color.border) {
       color.border = color.text;
     }
+    if (!color.borderEmphasis) {
+      color.borderEmphasis = emphasize(color.border, tonalOffset);
+    }
+
+    // Falls back to matching background/border so themes that don't define these render identically
+    // to before subtleBackground/subtleBorder existed.
+    if (!color.subtleBackground) {
+      color.subtleBackground = alpha(color.background, 0.15);
+    }
+    if (!color.subtleBorder) {
+      color.subtleBorder = alpha(color.border, 0.25);
+    }
+
+    // deprecated properties, we should remove these in the future
     if (!color.shade) {
-      color.shade = base.mode === 'light' ? darken(color.main!, tonalOffset) : lighten(color.main!, tonalOffset);
+      color.shade = base.mode === 'light' ? darken(color.main, tonalOffset) : lighten(color.main, tonalOffset);
     }
     if (!color.transparent) {
-      color.transparent = alpha(color.main!, 0.15);
-    }
-    if (!color.contrastText) {
-      color.contrastText = getContrastText(color.main!);
+      color.transparent = alpha(color.main, 0.15);
     }
     if (!color.borderTransparent) {
-      color.borderTransparent = alpha(color.border!, 0.25);
+      color.borderTransparent = alpha(color.border, 0.25);
     }
     return color as ThemeRichColor;
   };
@@ -336,6 +423,8 @@ export function createColors(colors: ThemeColorsInput): ThemeColors {
       ...base,
       primary: getRichColor({ color: primary, name: 'primary' }),
       secondary: getRichColor({ color: secondary, name: 'secondary' }),
+      tertiary: getRichColor({ color: tertiary, name: 'tertiary' }),
+      accent: getRichColor({ color: accent, name: 'accent' }),
       info: getRichColor({ color: info, name: 'info' }),
       error: getRichColor({ color: error, name: 'error' }),
       success: getRichColor({ color: success, name: 'success' }),
@@ -349,8 +438,7 @@ export function createColors(colors: ThemeColorsInput): ThemeColors {
   );
 }
 
-type RichColorNames = 'primary' | 'secondary' | 'info' | 'error' | 'success' | 'warning';
-
+type RichColorNames = 'primary' | 'secondary' | 'tertiary' | 'accent' | 'info' | 'error' | 'success' | 'warning';
 interface GetRichColorProps {
   color: Partial<ThemeRichColor>;
   name: RichColorNames;
@@ -399,29 +487,16 @@ function updatedHexColor(hex: string, amount: number): string {
     .padStart(2, '0')}`;
 }
 
+const browserBranding = typeof window !== 'undefined' ? window.nortechCustomization : undefined;
 const nortechPalette = {
-  primaryColor:
-    (typeof process !== 'undefined' && process.env.PRIMARY_COLOR) ||
-    (typeof window !== 'undefined' && (window as any).nortechCustomization?.primaryColor),
+  primaryColor: (typeof process !== 'undefined' && process.env.PRIMARY_COLOR) || browserBranding?.primaryColor,
   primaryColorDark:
-    (typeof process !== 'undefined' && process.env.PRIMARY_COLOR_DARK) ||
-    (typeof window !== 'undefined' && (window as any).nortechCustomization?.primaryColorDark),
-  warnColor:
-    (typeof process !== 'undefined' && process.env.WARN_COLOR) ||
-    (typeof window !== 'undefined' && (window as any).nortechCustomization?.warnColor),
-  warnColorDark:
-    (typeof process !== 'undefined' && process.env.WARN_COLOR_DARK) ||
-    (typeof window !== 'undefined' && (window as any).nortechCustomization?.warnColorDark),
-  backgroundColor:
-    (typeof process !== 'undefined' && process.env.BACKGROUND_COLOR) ||
-    (typeof window !== 'undefined' && (window as any).nortechCustomization?.backgroundColor),
+    (typeof process !== 'undefined' && process.env.PRIMARY_COLOR_DARK) || browserBranding?.primaryColorDark,
+  warnColor: (typeof process !== 'undefined' && process.env.WARN_COLOR) || browserBranding?.warnColor,
+  warnColorDark: (typeof process !== 'undefined' && process.env.WARN_COLOR_DARK) || browserBranding?.warnColorDark,
+  backgroundColor: (typeof process !== 'undefined' && process.env.BACKGROUND_COLOR) || browserBranding?.backgroundColor,
   backgroundColorDark:
-    (typeof process !== 'undefined' && process.env.BACKGROUND_COLOR_DARK) ||
-    (typeof window !== 'undefined' && (window as any).nortechCustomization?.backgroundColorDark),
-  fontColor:
-    (typeof process !== 'undefined' && process.env.FONT_COLOR) ||
-    (typeof window !== 'undefined' && (window as any).nortechCustomization?.fontColor),
-  fontColorDark:
-    (typeof process !== 'undefined' && process.env.FONT_COLOR_DARK) ||
-    (typeof window !== 'undefined' && (window as any).nortechCustomization?.fontColorDark),
+    (typeof process !== 'undefined' && process.env.BACKGROUND_COLOR_DARK) || browserBranding?.backgroundColorDark,
+  fontColor: (typeof process !== 'undefined' && process.env.FONT_COLOR) || browserBranding?.fontColor,
+  fontColorDark: (typeof process !== 'undefined' && process.env.FONT_COLOR_DARK) || browserBranding?.fontColorDark,
 };

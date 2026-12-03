@@ -1,11 +1,10 @@
-import { css } from '@emotion/css';
 import { merge } from 'lodash';
 import { useState } from 'react';
 
-import { GrafanaTheme2 } from '@grafana/data';
 import { t } from '@grafana/i18n';
-import { TableCellOptions } from '@grafana/schema';
-import { Combobox, ComboboxOption, Field, TableCellDisplayMode, useStyles2 } from '@grafana/ui';
+import { useFlagTableRefreshNewFeatures } from '@grafana/runtime/internal';
+import { type TableCellOptions } from '@grafana/schema';
+import { Combobox, type ComboboxOption, Field, Stack, Switch, TableCellDisplayMode } from '@grafana/ui';
 
 import { BarGaugeCellOptionsEditor } from './cells/BarGaugeCellOptionsEditor';
 import { ColorBackgroundCellOptionsEditor } from './cells/ColorBackgroundCellOptionsEditor';
@@ -28,8 +27,8 @@ interface Props {
 }
 
 export const TableCellOptionEditor = ({ value, onChange, id }: Props) => {
+  const jsonSyntaxHighlightingEnabled = useFlagTableRefreshNewFeatures();
   const cellType = value.type;
-  const styles = useStyles2(getStyles);
   const cellDisplayModeOptions: Array<ComboboxOption<TableCellOptions['type']>> = [
     { value: TableCellDisplayMode.Auto, label: t('table.cell-types.auto', 'Auto') },
     { value: TableCellDisplayMode.ColorText, label: t('table.cell-types.color-text', 'Colored text') },
@@ -77,8 +76,8 @@ export const TableCellOptionEditor = ({ value, onChange, id }: Props) => {
 
   // Setup and inject editor
   return (
-    <div className={styles.fixBottomMargin}>
-      <Field>
+    <Stack direction="column" gap={2}>
+      <Field noMargin>
         <Combobox id={id} options={cellDisplayModeOptions} value={currentMode} onChange={onCellTypeChange} />
       </Field>
       {cellType === TableCellDisplayMode.Gauge && (
@@ -96,13 +95,20 @@ export const TableCellOptionEditor = ({ value, onChange, id }: Props) => {
       {cellType === TableCellDisplayMode.Markdown && (
         <MarkdownCellOptionsEditor cellOptions={value} onChange={onCellOptionsChange} />
       )}
-    </div>
+      {value.type === TableCellDisplayMode.JSONView && jsonSyntaxHighlightingEnabled && (
+        <Field noMargin label={t('table.json-cell-options.syntax-highlighting', 'Syntax highlighting')}>
+          <Switch
+            value={value.syntaxHighlighting !== false}
+            onChange={(event) =>
+              onCellOptionsChange({
+                ...value,
+                type: TableCellDisplayMode.JSONView,
+                syntaxHighlighting: event.currentTarget.checked,
+              })
+            }
+          />
+        </Field>
+      )}
+    </Stack>
   );
 };
-
-const getStyles = (theme: GrafanaTheme2) => ({
-  fixBottomMargin: css({
-    position: 'relative',
-    marginBottom: theme.spacing(-2),
-  }),
-});

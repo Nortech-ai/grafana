@@ -1,36 +1,44 @@
+import { act } from '@testing-library/react';
 import { HttpResponse, http } from 'msw';
-import { SetupServer } from 'msw/node';
+import { type SetupServer } from 'msw/node';
 
+import { type DashboardHit } from '@grafana/api-clients/rtkq/dashboard/v0alpha1';
 import { setBackendSrv } from '@grafana/runtime';
+import { type Spec as DashboardV2Spec } from '@grafana/schema/apis/dashboard.grafana.app/v2';
+import { getCustomSearchHandler } from '@grafana/test-utils/handlers';
 import server, { setupMockServer } from '@grafana/test-utils/server';
+import { setTestFlags } from '@grafana/test-utils/unstable';
 import allHandlers from 'app/features/alerting/unified/mocks/server/all-handlers';
 import {
   setupAlertmanagerConfigMapDefaultState,
   setupAlertmanagerStatusMapDefaultState,
 } from 'app/features/alerting/unified/mocks/server/entities/alertmanagers';
 import { resetRoutingTreeMap } from 'app/features/alerting/unified/mocks/server/entities/k8s/routingtrees';
-import { DashboardDTO } from 'app/types/dashboard';
-import { FolderDTO } from 'app/types/folders';
+import { resetHistorianState } from 'app/features/alerting/unified/mocks/server/handlers/historian';
+import { resetUserStorage } from 'app/features/alerting/unified/mocks/server/handlers/userStorage';
+import { resetAppPluginMetas } from 'app/features/alerting/unified/testSetup/plugins';
+import { type DashboardWithAccessInfo } from 'app/features/dashboard/api/types';
+import { type FolderDTO } from 'app/types/folders';
 import {
-  PromRulesResponse,
-  RulerGrafanaRuleDTO,
-  RulerRuleGroupDTO,
-  RulerRulesConfigDTO,
+  type PromRulesResponse,
+  type RulerGrafanaRuleDTO,
+  type RulerRuleGroupDTO,
+  type RulerRulesConfigDTO,
 } from 'app/types/unified-alerting-dto';
 
 import { backendSrv } from '../../../core/services/backend_srv';
 import {
-  AlertManagerCortexConfig,
-  AlertmanagerConfig,
-  AlertmanagerReceiver,
-  EmailConfig,
-  GrafanaManagedReceiverConfig,
-  MatcherOperator,
-  Route,
+  type AlertManagerCortexConfig,
+  type AlertmanagerConfig,
+  type AlertmanagerReceiver,
+  type EmailConfig,
+  type GrafanaManagedReceiverConfig,
+  type MatcherOperator,
+  type Route,
 } from '../../../plugins/datasource/alertmanager/types';
-import { DashboardSearchItem } from '../../search/types';
+import { type DashboardSearchItem, DashboardSearchItemType } from '../../search/types';
 
-import { RulerGroupUpdatedResponse } from './api/alertRuleModel';
+import { type RulerGroupUpdatedResponse } from './api/alertRuleModel';
 
 type Configurator<T> = (builder: T) => T;
 
@@ -233,12 +241,59 @@ export function mockFolderApi(server: SetupServer) {
 export function mockDashboardApi(server: SetupServer) {
   return {
     search: (results: DashboardSearchItem[]) => {
-      server.use(http.get(`/api/search`, () => HttpResponse.json(results)));
+      const dashboards: DashboardHit[] = results
+        .filter((item) => item.type !== DashboardSearchItemType.DashFolder)
+        .map((item) => ({
+          resource: 'dashboards',
+          name: item.uid || item.title,
+          title: item.title,
+          folder: item.folderUid,
+          field: {},
+        }));
+
+      const explicitFolders: DashboardHit[] = results
+        .filter((item) => item.type === DashboardSearchItemType.DashFolder)
+        .map((item) => ({
+          resource: 'folders',
+          name: item.uid || item.title,
+          title: item.title,
+          field: {},
+        }));
+
+      // We have to make sure we have the parent folders for the dashboards that have folderUid.
+      const derivedFolders = new Map<string, DashboardHit>();
+      for (const item of results) {
+        if (!item.folderUid || !item.folderTitle) {
+          continue;
+        }
+
+        derivedFolders.set(item.folderUid, {
+          resource: 'folders',
+          name: item.folderUid,
+          title: item.folderTitle,
+          field: {},
+        });
+      }
+
+      const folderHits = [...explicitFolders, ...derivedFolders.values()].filter(
+        (hit, index, hits) => hits.findIndex((candidate) => candidate.name === hit.name) === index
+      );
+
+      server.use(getCustomSearchHandler([...folderHits, ...dashboards]));
     },
-    dashboard: (response: DashboardDTO) => {
-      server.use(http.get(`/api/dashboards/uid/${response.dashboard.uid}`, () => HttpResponse.json(response)));
+    dashboard: (dashboard: DashboardWithAccessInfo<DashboardV2Spec>) => {
+      server.use(
+        http.get(
+          `/apis/dashboard.grafana.app/:version/namespaces/:namespace/dashboards/${dashboard.metadata.name}/dto`,
+          () => HttpResponse.json(dashboard)
+        )
+      );
     },
   };
+}
+
+export function setupBackendSrv() {
+  setBackendSrv(backendSrv);
 }
 
 /**
@@ -248,7 +303,24 @@ export function setupMswServer() {
   setupMockServer(allHandlers);
 
   beforeAll(() => {
-    setBackendSrv(backendSrv);
+    setupBackendSrv();
+  });
+
+  // Rule permissions and the rule editor's folder picker read folders through the facades in
+  // app/api/clients/folder, which default to the app platform API. Only the legacy /api/folders
+  // handlers exist here, so pin the flag off.
+  // TODO: add app platform folder fixtures (folders/:name plus its access and parents
+  // subresources) and drop this, so these tests cover the API that production actually uses.
+  beforeEach(() => {
+    setTestFlags({ foldersAppPlatformAPI: false });
+  });
+
+  afterEach(async () => {
+    // The act wrap is needed because clearing the flag fires OpenFeature events while components
+    // are still mounted.
+    await act(async () => {
+      setTestFlags({});
+    });
   });
 
   afterEach(() => {
@@ -256,6 +328,9 @@ export function setupMswServer() {
     setupAlertmanagerConfigMapDefaultState();
     setupAlertmanagerStatusMapDefaultState();
     resetRoutingTreeMap();
+    resetUserStorage();
+    resetHistorianState();
+    resetAppPluginMetas();
   });
 
   return server;

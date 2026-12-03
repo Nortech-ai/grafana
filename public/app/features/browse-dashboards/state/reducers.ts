@@ -1,13 +1,13 @@
-import { PayloadAction } from '@reduxjs/toolkit';
+import { type PayloadAction } from '@reduxjs/toolkit';
 
-import { DashboardViewItem, DashboardViewItemKind } from 'app/features/search/types';
+import { type DashboardViewItem, type DashboardViewItemKind } from 'app/features/search/types';
 
-import { GENERAL_FOLDER_UID } from '../../search/constants';
-import { isSharedWithMe } from '../components/utils';
-import { BrowseDashboardsState } from '../types';
+import { isRootFolderUID } from '../../search/constants';
+import { type BrowseDashboardsState } from '../types';
+import { isNonSelectableVirtualFolder } from '../utils/dashboards';
 
-import { fetchNextChildrenPage, refetchChildren } from './actions';
-import { findItem } from './utils';
+import { type fetchNextChildrenPage, type refetchChildren } from './actions';
+import { ancestorsOf } from './utils';
 
 type FetchNextChildrenPageFulfilledAction = ReturnType<typeof fetchNextChildrenPage.fulfilled>;
 type RefetchChildrenFulfilledAction = ReturnType<typeof refetchChildren.fulfilled>;
@@ -24,7 +24,7 @@ export function refetchChildrenFulfilled(state: BrowseDashboardsState, action: R
     isFullyLoaded: kind === 'dashboard' && lastPageOfKind,
   };
 
-  if (parentUID && parentUID !== GENERAL_FOLDER_UID) {
+  if (parentUID && !isRootFolderUID(parentUID)) {
     state.childrenByParentUID[parentUID] = newCollection;
   } else {
     state.rootItems = newCollection;
@@ -91,8 +91,8 @@ export function setItemSelectionState(
 ) {
   const { item, isSelected } = action.payload;
 
-  // UI shouldn't allow it, but also prevent sharedwithme from being selected
-  if (isSharedWithMe(item.uid)) {
+  // UI shouldn't allow it, but also prevent sharedwithme/teamfolders from being selected
+  if (isNonSelectableVirtualFolder(item.uid)) {
     return;
   }
 
@@ -113,23 +113,10 @@ export function setItemSelectionState(
 
   markChildren(item.kind, item.uid);
 
-  // If we're unselecting a child, we also need to unselect all ancestors.
+  // A folder cannot stay selected once one of its descendants is unselected
   if (!isSelected) {
-    let nextParentUID = item.parentUID;
-
-    while (nextParentUID) {
-      const parent = findItem(state.rootItems?.items ?? [], state.childrenByParentUID, nextParentUID);
-
-      // This case should not happen, but a find can theortically return undefined, and it
-      // helps limit infinite loops
-      if (!parent) {
-        break;
-      }
-
-      // A folder cannot be selected if any of it's children are unselected
-      state.selectedItems[parent.kind][parent.uid] = false;
-
-      nextParentUID = parent.parentUID;
+    for (const parent of ancestorsOf(item, state.rootItems?.items ?? [], state.childrenByParentUID)) {
+      state.selectedItems.folder[parent.uid] = false;
     }
   }
 
@@ -139,13 +126,13 @@ export function setItemSelectionState(
 
 export function setAllSelection(
   state: BrowseDashboardsState,
-  action: PayloadAction<{ isSelected: boolean; folderUID: string | undefined; excludeUIDs?: string[] }>
+  action: PayloadAction<{ isSelected: boolean; folderUID: string | undefined; excludeFolderUIDs?: string[] }>
 ) {
-  const { isSelected, folderUID: folderUIDArg, excludeUIDs } = action.payload;
+  const { isSelected, folderUID: folderUIDArg, excludeFolderUIDs } = action.payload;
 
-  // If we're in the folder view for sharedwith me (currently not supported)
+  // If we're in the folder view for sharedwithme or teamfolders (currently not supported)
   // bail and don't select anything
-  if (folderUIDArg && isSharedWithMe(folderUIDArg)) {
+  if (folderUIDArg && isNonSelectableVirtualFolder(folderUIDArg)) {
     return;
   }
 
@@ -160,8 +147,8 @@ export function setAllSelection(
   if (isSelected) {
     // Recursively select the children of the folder in view
     function selectChildrenOfFolder(folderUID: string | undefined) {
-      // Don't descend into the sharedwithme folder
-      if (folderUID && isSharedWithMe(folderUID)) {
+      // Don't descend into the sharedwithme or teamfolders folder
+      if (folderUID && isNonSelectableVirtualFolder(folderUID)) {
         return;
       }
 
@@ -173,13 +160,12 @@ export function setAllSelection(
       }
 
       for (const child of collection.items) {
-        // Don't traverse into the sharedwithme folder
-        if (isSharedWithMe(child.uid)) {
+        // Don't traverse into the sharedwithme or teamfolders folder
+        if (isNonSelectableVirtualFolder(child.uid)) {
           continue;
         }
 
-        // Skip items in the exclude list
-        if (excludeUIDs?.includes(child.uid)) {
+        if (child.kind === 'folder' && excludeFolderUIDs?.includes(child.uid)) {
           continue;
         }
 

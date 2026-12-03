@@ -10,7 +10,6 @@ import (
 
 	"github.com/grafana/alerting/notify/historian/lokiclient"
 	"github.com/grafana/grafana/pkg/services/ngalert/lokiconfig"
-	"golang.org/x/exp/constraints"
 
 	"github.com/grafana/grafana/pkg/components/simplejson"
 	"github.com/grafana/grafana/pkg/services/annotations/accesscontrol"
@@ -23,6 +22,7 @@ import (
 	"github.com/grafana/grafana/pkg/services/ngalert/state"
 	"github.com/grafana/grafana/pkg/services/ngalert/state/historian"
 	historymodel "github.com/grafana/grafana/pkg/services/ngalert/state/historian/model"
+	rulestore "github.com/grafana/grafana/pkg/services/ngalert/store/rules"
 
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -41,10 +41,6 @@ var (
 	ErrLokiStoreNotFound = errutil.NotFound("annotations.loki.notFound")
 )
 
-type RuleStore interface {
-	GetRuleByID(ctx context.Context, query ngmodels.GetAlertRuleByIDQuery) (result *ngmodels.AlertRule, err error)
-}
-
 type lokiQueryClient interface {
 	RangeQuery(ctx context.Context, query string, start, end, limit int64) (lokiclient.QueryRes, error)
 	MaxQuerySize() int
@@ -55,10 +51,10 @@ type LokiHistorianStore struct {
 	client    lokiQueryClient
 	db        db.DB
 	log       log.Logger
-	ruleStore RuleStore
+	ruleStore rulestore.RuleByIDReader
 }
 
-func NewLokiHistorianStore(cfg setting.UnifiedAlertingStateHistorySettings, db db.DB, ruleStore RuleStore, log log.Logger, tracer tracing.Tracer, reg prometheus.Registerer) *LokiHistorianStore {
+func NewLokiHistorianStore(cfg setting.UnifiedAlertingStateHistorySettings, db db.DB, ruleStore rulestore.RuleByIDReader, log log.Logger, tracer tracing.Tracer, reg prometheus.Registerer) *LokiHistorianStore {
 	if !useStore(cfg) {
 		return nil
 	}
@@ -173,11 +169,12 @@ func (r *LokiHistorianStore) annotationsFromStream(stream lokiclient.Stream, ac 
 			continue
 		}
 
-		annotationText, annotationData := historian.BuildAnnotationTextAndData(
+		annotationText, annotationData, _ := historian.BuildAnnotationTextAndData(
 			historymodel.RuleMeta{
 				Title: entry.RuleTitle,
 			},
 			transition.State,
+			0, // maxTagsLength not used for Loki store
 		)
 
 		items = append(items, &annotations.ItemDTO{
@@ -205,9 +202,6 @@ func (r *LokiHistorianStore) GetTags(ctx context.Context, query annotations.Tags
 func hasAccess(entry historian.LokiEntry, resources accesscontrol.AccessResources) bool {
 	orgFilter := resources.CanAccessOrgAnnotations && entry.DashboardUID == ""
 	dashFilter := func() bool {
-		if !resources.CanAccessDashAnnotations {
-			return false
-		}
 		_, canAccess := resources.Dashboards[entry.DashboardUID]
 		return canAccess
 	}
@@ -215,8 +209,9 @@ func hasAccess(entry historian.LokiEntry, resources accesscontrol.AccessResource
 	return orgFilter || dashFilter()
 }
 
+// add more type as needed, for now only float64 is being used
 type number interface {
-	constraints.Integer | constraints.Float
+	float64
 }
 
 // numericMap converts a simplejson map[string]any to a map[string]N, where N is numeric (int or float).

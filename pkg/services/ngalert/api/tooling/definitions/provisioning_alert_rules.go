@@ -1,6 +1,8 @@
 package definitions
 
 import (
+	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/prometheus/common/model"
@@ -10,8 +12,11 @@ import (
 //
 // Get all the alert rules.
 //
+// Deprecated: true
+//
 //     Responses:
 //       200: ProvisionedAlertRules
+//       403: ForbiddenError
 
 // swagger:route GET /v1/provisioning/alert-rules/export provisioning stable RouteGetAlertRulesExport
 //
@@ -26,14 +31,18 @@ import (
 //
 //     Responses:
 //       200: AlertingFileExport
+//       403: ForbiddenError
 //       404: description: Not found.
 
 // swagger:route GET /v1/provisioning/alert-rules/{UID} provisioning stable RouteGetAlertRule
 //
 // Get a specific alert rule by UID.
 //
+// Deprecated: true
+//
 //     Responses:
 //       200: ProvisionedAlertRule
+//       403: ForbiddenError
 //       404: description: Not found.
 
 // swagger:route GET /v1/provisioning/alert-rules/{UID}/export provisioning stable RouteGetAlertRuleExport
@@ -49,11 +58,14 @@ import (
 //
 //     Responses:
 //       200: AlertingFileExport
+//       403: ForbiddenError
 //       404: description: Not found.
 
 // swagger:route POST /v1/provisioning/alert-rules provisioning stable RoutePostAlertRule
 //
 // Create a new alert rule.
+//
+// Deprecated: true
 //
 //     Consumes:
 //     - application/json
@@ -61,10 +73,13 @@ import (
 //     Responses:
 //       201: ProvisionedAlertRule
 //       400: ValidationError
+//       403: ForbiddenError
 
 // swagger:route PUT /v1/provisioning/alert-rules/{UID} provisioning stable RoutePutAlertRule
 //
 // Update an existing alert rule.
+//
+// Deprecated: true
 //
 //     Consumes:
 //     - application/json
@@ -72,13 +87,17 @@ import (
 //     Responses:
 //       200: ProvisionedAlertRule
 //       400: ValidationError
+//       403: ForbiddenError
 
 // swagger:route DELETE /v1/provisioning/alert-rules/{UID} provisioning stable RouteDeleteAlertRule
 //
 // Delete a specific alert rule by UID.
 //
+// Deprecated: true
+//
 //     Responses:
 //       204: description: The alert rule was deleted successfully.
+//       403: ForbiddenError
 
 // swagger:parameters RouteGetAlertRulesExport RouteGetRulesForExport
 type AlertRulesExportParameters struct {
@@ -177,17 +196,47 @@ type ProvisionedAlertRule struct {
 	MissingSeriesEvalsToResolve *int64 `json:"missingSeriesEvalsToResolve,omitempty"`
 }
 
+// MarshalJSON renders For and KeepFiringFor without the year unit: the API declares
+// them as strfmt durations, which (unlike Prometheus durations) have no "y" unit.
+func (r ProvisionedAlertRule) MarshalJSON() ([]byte, error) {
+	type plain ProvisionedAlertRule
+	return json.Marshal(struct {
+		plain
+		For           string `json:"for"`
+		KeepFiringFor string `json:"keep_firing_for"`
+	}{
+		plain:         plain(r),
+		For:           StrfmtDuration(r.For),
+		KeepFiringFor: StrfmtDuration(r.KeepFiringFor),
+	})
+}
+
+// StrfmtDuration formats d like model.Duration.String, except that whole years are
+// written as days.
+func StrfmtDuration(d model.Duration) string {
+	const day = model.Duration(24 * time.Hour)
+	if d == 0 || d%(365*day) != 0 {
+		return d.String()
+	}
+	return fmt.Sprintf("%dd", int64(d/day))
+}
+
 // swagger:route GET /v1/provisioning/folder/{FolderUID}/rule-groups/{Group} provisioning stable RouteGetAlertRuleGroup
 //
 // Get a rule group.
 //
+// Deprecated: true
+//
 //     Responses:
 //       200: AlertRuleGroup
+//       403: ForbiddenError
 //       404: description: Not found.
 
 // swagger:route DELETE /v1/provisioning/folder/{FolderUID}/rule-groups/{Group} provisioning stable RouteDeleteAlertRuleGroup
 //
 // Delete rule group
+//
+// Deprecated: true
 //
 //     Responses:
 //       204: description: The alert rule group was deleted successfully.
@@ -207,11 +256,14 @@ type ProvisionedAlertRule struct {
 //
 //     Responses:
 //       200: AlertingFileExport
+//       403: ForbiddenError
 //       404: description: Not found.
 
 // swagger:route PUT /v1/provisioning/folder/{FolderUID}/rule-groups/{Group} provisioning stable RoutePutAlertRuleGroup
 //
 // Create or update alert rule group.
+//
+// Deprecated: true
 //
 //     Consumes:
 //     - application/json
@@ -219,6 +271,7 @@ type ProvisionedAlertRule struct {
 //     Responses:
 //       200: AlertRuleGroup
 //       400: ValidationError
+//       403: ForbiddenError
 
 // swagger:parameters RouteGetAlertRuleGroup RoutePutAlertRuleGroup RouteGetAlertRuleGroupExport RouteDeleteAlertRuleGroup
 type FolderUIDPathParam struct {

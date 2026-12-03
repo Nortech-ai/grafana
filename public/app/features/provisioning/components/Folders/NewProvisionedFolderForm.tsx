@@ -1,39 +1,55 @@
+import { useState } from 'react';
 import { FormProvider, useForm } from 'react-hook-form';
 import { useNavigate } from 'react-router-dom-v5-compat';
 
-import { AppEvents } from '@grafana/data';
 import { Trans, t } from '@grafana/i18n';
-import { getAppEvents, reportInteraction } from '@grafana/runtime';
-import { Alert, Button, Field, Input, Stack } from '@grafana/ui';
-import { Folder } from 'app/api/clients/folder/v1beta1';
-import { RepositoryView, useCreateRepositoryFilesWithPathMutation } from 'app/api/clients/provisioning/v0alpha1';
-import { AnnoKeySourcePath, Resource } from 'app/features/apiserver/types';
-import { PROVISIONING_URL } from 'app/features/provisioning/constants';
+import { reportInteraction } from '@grafana/runtime';
+import { Alert, Button, Field, Input, Stack, Text } from '@grafana/ui';
+import { type Folder } from 'app/api/clients/folder/v1beta1';
+import { type RepositoryView, useCreateRepositoryFilesWithPathMutation } from 'app/api/clients/provisioning/v0alpha1';
+import { useUrlParams } from 'app/core/navigation/hooks';
+import { type Resource } from 'app/features/apiserver/types';
 import { usePullRequestParam } from 'app/features/provisioning/hooks/usePullRequestParam';
-import { FolderDTO } from 'app/types/folders';
+import { GENERAL_FOLDER_UID } from 'app/features/search/constants';
+import { type FolderDTO } from 'app/types/folders';
 
+import { ProvisioningAlert } from '../../Shared/ProvisioningAlert';
+import { useCommitMessageTemplate } from '../../hooks/useCommitMessageTemplate';
+import { useCommitTarget } from '../../hooks/useCommitTarget';
+import { RepoViewStatus, type RepositoryViewData } from '../../hooks/useGetResourceRepositoryView';
 import { useProvisionedFolderFormData } from '../../hooks/useProvisionedFolderFormData';
-import { ProvisionedOperationInfo, useProvisionedRequestHandler } from '../../hooks/useProvisionedRequestHandler';
-import { BaseProvisionedFormData } from '../../types/form';
+import { type ProvisionedOperationInfo, useProvisionedRequestHandler } from '../../hooks/useProvisionedRequestHandler';
+import { type BaseProvisionedFormData } from '../../types/form';
+import { type CommitTemplateVars } from '../../utils/commitMessage';
+import { getCurrentCommitUser } from '../../utils/currentUser';
 import { buildResourceBranchRedirectUrl } from '../../utils/redirect';
-import { RepoInvalidStateBanner } from '../Shared/RepoInvalidStateBanner';
+import { getRequestRef } from '../../utils/workflow';
+import { ProvisionedFormGate } from '../ProvisionedFormGate';
 import { ResourceEditFormSharedFields } from '../Shared/ResourceEditFormSharedFields';
+import { getProvisionedRequestError } from '../utils/errors';
+import { validateProvisionedFolderName } from '../utils/folderName';
+import { joinPath } from '../utils/path';
 
-interface FormProps extends Props {
+interface FormProps {
   initialValues: BaseProvisionedFormData;
   repository?: RepositoryView;
-  workflowOptions: Array<{ label: string; value: string }>;
+  canPushToConfiguredBranch: boolean;
   folder?: Folder;
-}
-interface Props {
-  parentFolder?: FolderDTO;
   onDismiss?: () => void;
 }
 
-function FormContent({ initialValues, repository, workflowOptions, folder, onDismiss }: FormProps) {
+interface Props {
+  onDismiss?: () => void;
+  /** Resolved once by the caller, so this form and the caller always agree on the repository */
+  view: RepositoryViewData;
+}
+
+function FormContent({ initialValues, repository, canPushToConfiguredBranch, folder, onDismiss }: FormProps) {
   const { prURL } = usePullRequestParam();
   const navigate = useNavigate();
+  const [, updateUrlParams] = useUrlParams();
   const [create, request] = useCreateRepositoryFilesWithPathMutation();
+  const [error, setError] = useState<string | undefined>(undefined);
 
   const methods = useForm<BaseProvisionedFormData>({
     defaultValues: initialValues,
@@ -41,17 +57,64 @@ function FormContent({ initialValues, repository, workflowOptions, folder, onDis
   });
   const { handleSubmit, watch, register, formState } = methods;
 
-  const [workflow] = watch(['workflow']);
+  const ref = watch('ref') ?? '';
+
+  const title = watch('title');
+  const templateVars: CommitTemplateVars = {
+    action: 'create',
+    resourceKind: 'folder',
+    resourceID: '',
+    title: title ?? '',
+    ...getCurrentCommitUser(),
+  };
+  const { locked, message } = useCommitMessageTemplate({
+    repository,
+    vars: templateVars,
+    comment: watch('comment') ?? '',
+    isCommentDirty: Boolean(formState.dirtyFields.comment),
+    setComment: (value) => methods.setValue('comment', value, { shouldDirty: false }),
+  });
+
+  const { workflow, isNewBranch, isResolving, lockBranch, prTitle } = useCommitTarget({
+    repository,
+    vars: templateVars,
+    ref,
+    isRefDirty: Boolean(formState.dirtyFields.ref),
+    setRef: (value) => methods.setValue('ref', value, { shouldDirty: false }),
+  });
+
+  const repoLabel = repository?.title || repository?.name;
+  // Rendered as React text, which escapes it already; escaping here too would show "/" as "&#x2F;"
+  const destination = initialValues.path
+    ? t(
+        'browse-dashboards.new-provisioned-folder-form.text-destination-path',
+        'Will be created in {{repository}} under {{path}}',
+        { repository: repoLabel, path: initialValues.path, interpolation: { escapeValue: false } }
+      )
+    : t(
+        'browse-dashboards.new-provisioned-folder-form.text-destination-root',
+        'Will be created at the root of {{repository}}',
+        { repository: repoLabel, interpolation: { escapeValue: false } }
+      );
 
   const onBranchSuccess = ({ urls }: { urls?: Record<string, string> }, info: ProvisionedOperationInfo) => {
     const prUrl = urls?.newPullRequestURL;
-    if (prUrl) {
-      const url = buildResourceBranchRedirectUrl({
-        paramName: 'new_pull_request_url',
-        paramValue: prUrl,
-        repoType: info.repoType,
-      });
-      navigate(url);
+    // Fall back to the repository URL if no PR URL is returned, so preview banner link button stay visible
+    const paramValue = prUrl ?? repository?.url ?? '';
+    const params: Record<string, string> = {};
+
+    if (paramValue) {
+      params.new_pull_request_url = paramValue;
+    }
+    if (info.repoType) {
+      params.repo_type = info.repoType;
+    }
+    if (prTitle) {
+      params.pr_title = prTitle;
+    }
+
+    if (Object.keys(params).length > 0) {
+      updateUrlParams(params);
     }
   };
 
@@ -62,73 +125,79 @@ function FormContent({ initialValues, repository, workflowOptions, folder, onDis
       return;
     }
 
-    // Fallback to provisioning URL
-    if (repository?.name && request.data?.path) {
-      let url = `${PROVISIONING_URL}/${repository.name}/file/${request.data.path}`;
-      if (request.data.ref?.length) {
-        url += '?ref=' + request.data.ref;
-      }
-      navigate(url);
-    }
+    // When sync is disabled, the BE returns resource.upsert as null (no Grafana resource created).
+    // Redirect to dashboards with a banner linking to the repo status page.
+    const url = buildResourceBranchRedirectUrl({
+      paramName: 'resource_pushed_to',
+      paramValue: repository?.name,
+      repoType: repository?.type,
+    });
+
+    navigate(url);
   };
 
   const onError = (error: unknown) => {
-    getAppEvents().publish({
-      type: AppEvents.alertError.name,
-      payload: [
-        t('browse-dashboards.new-provisioned-folder-form.alert-error-creating-folder', 'Error creating folder'),
+    setError(
+      getProvisionedRequestError(
         error,
-      ],
-    });
+        t('browse-dashboards.new-provisioned-folder-form.error-saving', 'An error occurred while creating folder.')
+      )
+    );
   };
 
   // Use the repository-type and resource-type aware provisioned request handler
-  useProvisionedRequestHandler<FolderDTO>({
-    folderUID: folder?.metadata.name,
-    request,
-    workflow,
+  const { handleSuccess } = useProvisionedRequestHandler<FolderDTO>({
+    // No parent folder at the root, so the root list is the one to refetch
+    folderUID: folder?.metadata.name ?? GENERAL_FOLDER_UID,
+    isNewBranch,
     repository,
     resourceType: 'folder',
-    selectedBranch: methods.getValues().ref,
     handlers: {
       onDismiss,
       onBranchSuccess,
       onWriteSuccess,
-      onError,
     },
   });
 
-  const doSave = async ({ ref, title, workflow, comment }: BaseProvisionedFormData) => {
+  const doSave = async ({ ref, title, path: basePath }: BaseProvisionedFormData) => {
+    setError(undefined);
     const repoName = repository?.name;
     if (!title || !repoName) {
+      onError(
+        t(
+          'browse-dashboards.new-provisioned-folder-form.error-missing-title-or-repo',
+          'Missing folder name or repository information'
+        )
+      );
       return;
     }
-    const basePath = folder?.metadata?.annotations?.[AnnoKeySourcePath] ?? '';
-    const prefix = basePath ? `${basePath}/` : '';
-    const path = `${prefix}${title}/`;
+
+    const path = joinPath(basePath, `${title}/`);
 
     const folderModel = {
       title,
       type: 'folder',
     };
 
-    if (workflow === 'write') {
-      ref = undefined;
-    }
-
     reportInteraction('grafana_provisioning_folder_create_submitted', {
       workflow,
       repositoryName: repoName,
       repositoryType: repository?.type ?? 'unknown',
+      source: 'new-folder-form',
     });
 
-    create({
-      ref,
-      name: repoName,
-      path,
-      message: comment || `Create folder: ${title}`,
-      body: folderModel,
-    });
+    try {
+      const data = await create({
+        ref: getRequestRef(repository, ref),
+        name: repoName,
+        path,
+        message,
+        body: folderModel,
+      }).unwrap();
+      handleSuccess(data);
+    } catch (err) {
+      onError(err);
+    }
   };
 
   return (
@@ -157,6 +226,8 @@ function FormContent({ initialValues, repository, workflowOptions, folder, onDis
             <Input
               {...register('title', {
                 required: t('browse-dashboards.new-provisioned-folder-form.error-required', 'Folder name is required'),
+                // This value becomes a directory name in the repository, so it must never carry surrounding spaces
+                setValueAs: (value: string) => value.trim(),
                 validate: validateProvisionedFolderName,
               })}
               placeholder={t(
@@ -167,13 +238,21 @@ function FormContent({ initialValues, repository, workflowOptions, folder, onDis
             />
           </Field>
 
+          {repoLabel && (
+            <Text variant="bodySmall" color="secondary">
+              {destination}
+            </Text>
+          )}
+
           <ResourceEditFormSharedFields
             resourceType="folder"
             isNew
-            workflow={workflow}
-            workflowOptions={workflowOptions}
+            canPushToConfiguredBranch={canPushToConfiguredBranch}
             repository={repository}
-            hidePath
+            hiddenFields={['path']}
+            lockComment={locked}
+            commitMessage={message}
+            lockBranch={lockBranch}
           />
 
           {prURL && (
@@ -193,11 +272,13 @@ function FormContent({ initialValues, repository, workflowOptions, folder, onDis
             </Alert>
           )}
 
+          {error && <ProvisioningAlert error={error} />}
+
           <Stack gap={2}>
             <Button variant="secondary" fill="outline" onClick={onDismiss}>
               <Trans i18nKey="browse-dashboards.new-provisioned-folder-form.cancel">Cancel</Trans>
             </Button>
-            <Button type="submit" disabled={request.isLoading || !!formState?.errors.title}>
+            <Button type="submit" disabled={request.isLoading || isResolving || !!formState?.errors.title}>
               {request.isLoading
                 ? t('browse-dashboards.new-provisioned-folder-form.button-creating', 'Creating...')
                 : t('browse-dashboards.new-provisioned-folder-form.button-create', 'Create')}
@@ -209,51 +290,36 @@ function FormContent({ initialValues, repository, workflowOptions, folder, onDis
   );
 }
 
-export function NewProvisionedFolderForm({ parentFolder, onDismiss }: Props) {
-  const { workflowOptions, repository, folder, initialValues, isReadOnlyRepo } = useProvisionedFolderFormData({
-    folderUid: parentFolder?.uid,
+export function NewProvisionedFolderForm({ onDismiss, view }: Props) {
+  const { canPushToConfiguredBranch, initialValues } = useProvisionedFolderFormData({
+    view,
     title: '', // Empty title for new folders
   });
 
-  if (isReadOnlyRepo || !initialValues) {
-    return (
-      <RepoInvalidStateBanner
-        noRepository={!initialValues}
-        isReadOnlyRepo={isReadOnlyRepo}
-        readOnlyMessage={t(
-          'browse-dashboards.new-folder.read-only-message',
-          'To create this folder, please add the resource in your repository directly.'
-        )}
-      />
-    );
-  }
-
   return (
-    <FormContent
-      parentFolder={parentFolder}
-      onDismiss={onDismiss}
-      initialValues={initialValues}
-      repository={repository}
-      workflowOptions={workflowOptions}
-      folder={folder}
-    />
+    <ProvisionedFormGate
+      isLoading={view.status === RepoViewStatus.Loading}
+      // A deleted or unreachable repository is a dead end of its own, not the same as a location
+      // that was never provisioned, so each gets its own notice rather than the generic banner
+      isOrphaned={view.status === RepoViewStatus.Orphaned}
+      isError={view.status === RepoViewStatus.Error}
+      error={view.error}
+      isMissingRepo={view.isMissingRepo}
+      isReadOnly={view.isReadOnlyRepo}
+      readOnlyMessage={t(
+        'browse-dashboards.new-folder.read-only-message',
+        'To create this folder, please add the resource in your repository directly.'
+      )}
+    >
+      {initialValues && (
+        <FormContent
+          onDismiss={onDismiss}
+          initialValues={initialValues}
+          repository={view.repository}
+          canPushToConfiguredBranch={canPushToConfiguredBranch}
+          folder={view.folder}
+        />
+      )}
+    </ProvisionedFormGate>
   );
-}
-
-function validateProvisionedFolderName(folderName: string): string | true {
-  if (!folderName || typeof folderName !== 'string') {
-    return t('browse-dashboards.new-provisioned-folder-form.error-required', 'Folder name is required');
-  }
-
-  // Backend allows: a-zA-Z0-9 _- (no dots, no forward slash for folder names)
-  const invalidCharRegex = /[^a-zA-Z0-9 _-]/;
-
-  if (invalidCharRegex.test(folderName)) {
-    return t(
-      'browse-dashboards.new-provisioned-folder-form.error-invalid-characters',
-      'Folder name contains invalid characters. Only letters, numbers, spaces, underscores, and hyphens are allowed.'
-    );
-  }
-
-  return true; // Valid
 }

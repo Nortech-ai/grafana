@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
+	alertingmodels "github.com/grafana/alerting/models"
 	alertingNotify "github.com/grafana/alerting/notify"
-
 	"github.com/grafana/grafana/pkg/api/response"
 	"github.com/grafana/grafana/pkg/apimachinery/identity"
 	"github.com/grafana/grafana/pkg/infra/log"
@@ -19,29 +19,25 @@ import (
 	"github.com/grafana/grafana/pkg/services/featuremgmt"
 	apimodels "github.com/grafana/grafana/pkg/services/ngalert/api/tooling/definitions"
 	"github.com/grafana/grafana/pkg/services/ngalert/notifier"
-	"github.com/grafana/grafana/pkg/services/ngalert/notifier/legacy_storage"
 	"github.com/grafana/grafana/pkg/services/ngalert/store"
 	"github.com/grafana/grafana/pkg/services/org"
 	"github.com/grafana/grafana/pkg/util"
 )
 
-const (
-	defaultTestReceiversTimeout = 15 * time.Second
-	maxTestReceiversTimeout     = 30 * time.Second
-)
-
-type receiversAuthz interface {
-	FilterRead(ctx context.Context, user identity.Requester, receivers ...ReceiverStatus) ([]ReceiverStatus, error)
+// receiverStatusMetadataGetter retrieves the AM-reported receiver statuses for an org, filtered to
+// receivers the requesting user has permission to read.
+type receiverStatusMetadataGetter interface {
+	GetReceiverStatuses(ctx context.Context, orgID int64, user identity.Requester) ([]alertingmodels.ReceiverStatus, error)
 }
 
 type AlertmanagerSrv struct {
-	log            log.Logger
-	ac             accesscontrol.AccessControl
-	mam            *notifier.MultiOrgAlertmanager
-	crypto         notifier.Crypto
-	silenceSvc     SilenceService
-	featureManager featuremgmt.FeatureToggles
-	receiverAuthz  receiversAuthz
+	log             log.Logger
+	ac              accesscontrol.AccessControl
+	mam             *notifier.MultiOrgAlertmanager
+	crypto          notifier.Crypto
+	silenceSvc      SilenceService
+	featureManager  featuremgmt.FeatureToggles
+	receiverService receiverStatusMetadataGetter
 }
 
 type UnknownReceiverError struct {
@@ -64,33 +60,20 @@ func (srv AlertmanagerSrv) RouteGetAMStatus(c *contextmodel.ReqContext) response
 		return ErrResp(http.StatusInternalServerError, err, "failed to get status for the Alertmanager")
 	}
 
-	if !c.HasRole(org.RoleAdmin) {
-		notifier.RemoveAutogenConfigIfExists(status.Config.Route)
-	}
-
 	return response.JSON(http.StatusOK, status)
-}
-
-func (srv AlertmanagerSrv) RouteDeleteAlertingConfig(c *contextmodel.ReqContext) response.Response {
-	err := srv.mam.SaveAndApplyDefaultConfig(c.Req.Context(), c.GetOrgID())
-	if err != nil {
-		srv.log.Error("Unable to save and apply default alertmanager configuration", "error", err)
-		return response.ErrOrFallback(http.StatusInternalServerError, "failed to save and apply default Alertmanager configuration", err)
-	}
-
-	return response.JSON(http.StatusAccepted, util.DynMap{"message": "configuration deleted; the default is applied"})
 }
 
 func (srv AlertmanagerSrv) RouteGetAlertingConfig(c *contextmodel.ReqContext) response.Response {
 	canSeeAutogen := c.HasRole(org.RoleAdmin)
-	config, err := srv.mam.GetAlertmanagerConfiguration(c.Req.Context(), c.GetOrgID(), canSeeAutogen, false)
+	config, err := srv.mam.GetAlertmanagerConfiguration(c.Req.Context(), c.GetOrgID(), canSeeAutogen)
 	if err != nil {
 		if errors.Is(err, store.ErrNoAlertmanagerConfiguration) {
 			return ErrResp(http.StatusNotFound, err, "")
 		}
 		return ErrResp(http.StatusInternalServerError, err, err.Error())
 	}
-	return response.JSON(http.StatusOK, config)
+	return response.JSON(http.StatusOK, config).
+		SetHeader("Warning", `299 - "This endpoint is deprecated and will be removed in Grafana v14. Use the individual resource APIs instead."`)
 }
 
 func (srv AlertmanagerSrv) RouteGetAlertingConfigHistory(c *contextmodel.ReqContext) response.Response {
@@ -100,7 +83,8 @@ func (srv AlertmanagerSrv) RouteGetAlertingConfigHistory(c *contextmodel.ReqCont
 		return ErrResp(http.StatusInternalServerError, err, err.Error())
 	}
 
-	return response.JSON(http.StatusOK, configs)
+	return response.JSON(http.StatusOK, configs).
+		SetHeader("Warning", `299 - "This endpoint is deprecated and will be removed in Grafana v14. Use the individual resource APIs instead."`)
 }
 
 func (srv AlertmanagerSrv) RouteGetAMAlertGroups(c *contextmodel.ReqContext) response.Response {
@@ -164,12 +148,10 @@ func (srv AlertmanagerSrv) RoutePostGrafanaAlertingConfigHistoryActivate(c *cont
 
 	err = srv.mam.ActivateHistoricalConfiguration(c.Req.Context(), c.GetOrgID(), confId)
 	if err != nil {
-		var unknownReceiverError notifier.UnknownReceiverError
-		if errors.As(err, &unknownReceiverError) {
+		if unknownReceiverError, ok := errors.AsType[notifier.UnknownReceiverError](err); ok {
 			return ErrResp(http.StatusBadRequest, unknownReceiverError, "")
 		}
-		var configRejectedError notifier.AlertmanagerConfigRejectedError
-		if errors.As(err, &configRejectedError) {
+		if configRejectedError, ok := errors.AsType[notifier.AlertmanagerConfigRejectedError](err); ok {
 			return ErrResp(http.StatusBadRequest, configRejectedError, "")
 		}
 		if errors.Is(err, store.ErrNoAlertmanagerConfiguration) {
@@ -189,59 +171,21 @@ func (srv AlertmanagerSrv) RoutePostGrafanaAlertingConfigHistoryActivate(c *cont
 }
 
 func (srv AlertmanagerSrv) RouteGetReceivers(c *contextmodel.ReqContext) response.Response {
-	am, errResp := srv.AlertmanagerFor(c.GetOrgID())
-	if errResp != nil {
-		return errResp
+	statuses, err := srv.receiverService.GetReceiverStatuses(c.Req.Context(), c.GetOrgID(), c.SignedInUser)
+	if err != nil {
+		return response.ErrOrFallback(http.StatusInternalServerError, "failed to retrieve receivers", err)
 	}
 
-	rcvs, err := am.GetReceivers(c.Req.Context())
-	if err != nil {
-		return ErrResp(http.StatusInternalServerError, err, "failed to retrieve receivers")
-	}
-	statuses := make([]ReceiverStatus, 0, len(rcvs))
-	for _, rcv := range rcvs { // TODO this is temporary so we can use authz filter logic.
-		statuses = append(statuses, ReceiverStatus(rcv))
-	}
-	statuses, err = srv.receiverAuthz.FilterRead(c.Req.Context(), c.SignedInUser, statuses...)
-	if err != nil {
-		response.ErrOrFallback(http.StatusInternalServerError, "failed to apply permissions to the receivers", err)
-	}
 	return response.JSON(http.StatusOK, statuses)
 }
 
-func (srv AlertmanagerSrv) RoutePostTestReceivers(c *contextmodel.ReqContext, body apimodels.TestReceiversConfigBodyParams) response.Response {
-	if err := srv.crypto.ProcessSecureSettings(c.Req.Context(), c.GetOrgID(), body.Receivers); err != nil {
-		var unknownReceiverError UnknownReceiverError
-		if errors.As(err, &unknownReceiverError) {
-			return ErrResp(http.StatusBadRequest, err, "")
-		}
-		return ErrResp(http.StatusInternalServerError, err, "failed to post process Alertmanager configuration")
-	}
-
-	ctx, cancelFunc, err := contextWithTimeoutFromRequest(
-		c.Req.Context(),
-		c.Req,
-		defaultTestReceiversTimeout,
-		maxTestReceiversTimeout)
-	if err != nil {
-		return ErrResp(http.StatusBadRequest, err, "")
-	}
-	defer cancelFunc()
-
-	am, errResp := srv.AlertmanagerFor(c.GetOrgID())
-	if errResp != nil {
-		return errResp
-	}
-
-	result, status, err := am.TestReceivers(ctx, body)
-	if err != nil {
-		if errors.Is(err, alertingNotify.ErrNoReceivers) {
-			return response.Error(http.StatusBadRequest, "", err)
-		}
-		return response.Error(http.StatusInternalServerError, "", err)
-	}
-
-	return response.JSON(status, newTestReceiversResult(result))
+func (srv AlertmanagerSrv) RoutePostTestReceivers(_ *contextmodel.ReqContext) response.Response {
+	// Respond with a 410 Gone status code
+	return response.Error(
+		http.StatusGone,
+		"This endpoint has been removed. Please use `/apis/notifications.alerting.grafana.app/v1beta1/namespaces/{namespace}/receivers/{uid}/test` instead.",
+		nil,
+	)
 }
 
 func (srv AlertmanagerSrv) RoutePostTestTemplates(c *contextmodel.ReqContext, body apimodels.TestTemplatesConfigBodyParams) response.Response {
@@ -280,29 +224,6 @@ func contextWithTimeoutFromRequest(ctx context.Context, r *http.Request, default
 	return ctx, cancelFunc, nil
 }
 
-func newTestReceiversResult(r *alertingNotify.TestReceiversResult) apimodels.TestReceiversResult {
-	v := apimodels.TestReceiversResult{
-		Alert: apimodels.TestReceiversConfigAlertParams{
-			Annotations: r.Alert.Annotations,
-			Labels:      r.Alert.Labels,
-		},
-		Receivers:  make([]apimodels.TestReceiverResult, len(r.Receivers)),
-		NotifiedAt: r.NotifedAt,
-	}
-	for ix, next := range r.Receivers {
-		configs := make([]apimodels.TestReceiverConfigResult, len(next.Configs))
-		for jx, config := range next.Configs {
-			configs[jx].Name = config.Name
-			configs[jx].UID = config.UID
-			configs[jx].Status = config.Status
-			configs[jx].Error = config.Error
-		}
-		v.Receivers[ix].Configs = configs
-		v.Receivers[ix].Name = next.Name
-	}
-	return v
-}
-
 func newTestTemplateResult(res *notifier.TestTemplatesResults) apimodels.TestTemplatesResults {
 	apiRes := apimodels.TestTemplatesResults{}
 	for _, r := range res.Results {
@@ -337,10 +258,4 @@ func (srv AlertmanagerSrv) AlertmanagerFor(orgID int64) (notifier.Alertmanager, 
 
 	srv.log.Error("Unable to obtain the org's Alertmanager", "error", err)
 	return nil, response.Error(http.StatusInternalServerError, "unable to obtain org's Alertmanager", err)
-}
-
-type ReceiverStatus apimodels.Receiver
-
-func (rs ReceiverStatus) GetUID() string {
-	return legacy_storage.NameToUid(rs.Name)
 }

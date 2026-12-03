@@ -2,160 +2,145 @@ package query
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
 
-	"k8s.io/apimachinery/pkg/apis/meta/internalversion"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apiserver/pkg/endpoints/request"
-	"k8s.io/apiserver/pkg/registry/rest"
+	"github.com/gorilla/mux"
+	"github.com/open-feature/go-sdk/openfeature"
 
-	authlib "github.com/grafana/authlib/types"
-	"github.com/grafana/grafana/pkg/apimachinery/utils"
-	queryV0 "github.com/grafana/grafana/pkg/apis/query/v0alpha1"
-	gapiutil "github.com/grafana/grafana/pkg/services/apiserver/utils"
-	"github.com/grafana/grafana/pkg/services/datasources"
+	queryV1 "github.com/grafana/grafana/pkg/apis/datasource/v0alpha1"
+	"github.com/grafana/grafana/pkg/services/featuremgmt"
 )
 
-var (
-	_ rest.Scoper               = (*connectionAccess)(nil)
-	_ rest.SingularNameProvider = (*connectionAccess)(nil)
-	_ rest.Getter               = (*connectionAccess)(nil)
-	_ rest.Lister               = (*connectionAccess)(nil)
-	_ rest.Storage              = (*connectionAccess)(nil)
-)
+const maxConnectionsLimit = 5000
 
-// Get all datasource connections -- this will be backed by search or duplicated resource in unified storage
-type DataSourceConnectionProvider interface {
-	// Get gets a specific datasource (that the user in context can see)
-	// The name is {group}:{name}, see /pkg/apis/query/v0alpha1/connection.go#L34
-	GetConnection(ctx context.Context, namespace string, name string) (*queryV0.DataSourceConnection, error)
+func (b *QueryAPIBuilder) GetConnections(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Ds-Querier", b.instanceProvider.GetMode())
 
-	// List lists all data sources the user in context can see
-	ListConnections(ctx context.Context, namespace string) (*queryV0.DataSourceConnectionList, error)
-}
+	namespace := mux.Vars(r)["namespace"]
 
-type connectionAccess struct {
-	tableConverter rest.TableConvertor
-	connections    DataSourceConnectionProvider
-}
-
-func (s *connectionAccess) New() runtime.Object {
-	return queryV0.ConnectionResourceInfo.NewFunc()
-}
-
-func (s *connectionAccess) Destroy() {}
-
-func (s *connectionAccess) NamespaceScoped() bool {
-	return true
-}
-
-func (s *connectionAccess) GetSingularName() string {
-	return queryV0.ConnectionResourceInfo.GetSingularName()
-}
-
-func (s *connectionAccess) ShortNames() []string {
-	return queryV0.ConnectionResourceInfo.GetShortNames()
-}
-
-func (s *connectionAccess) NewList() runtime.Object {
-	return queryV0.ConnectionResourceInfo.NewListFunc()
-}
-
-func (s *connectionAccess) ConvertToTable(ctx context.Context, object runtime.Object, tableOptions runtime.Object) (*metav1.Table, error) {
-	if s.tableConverter == nil {
-		s.tableConverter = queryV0.ConnectionResourceInfo.TableConverter()
+	if namespace == "" {
+		http.Error(w, "missing namespace", http.StatusNotFound)
+		return
 	}
-	return s.tableConverter.ConvertToTable(ctx, object, tableOptions)
-}
 
-func (s *connectionAccess) Get(ctx context.Context, name string, options *metav1.GetOptions) (runtime.Object, error) {
-	return s.connections.GetConnection(ctx, request.NamespaceValue(ctx), name)
-}
+	ctx := r.Context()
 
-func (s *connectionAccess) List(ctx context.Context, options *internalversion.ListOptions) (runtime.Object, error) {
-	return s.connections.ListConnections(ctx, request.NamespaceValue(ctx))
-}
+	if !isConnectionsEnabled(ctx, namespace) {
+		http.Error(w, "connections disabled", http.StatusNotImplemented)
+		return
+	}
 
-type connectionsProvider struct {
-	dsService datasources.DataSourceService
-	registry  queryV0.DataSourceApiServerRegistry
-}
-
-var (
-	_ DataSourceConnectionProvider = (*connectionsProvider)(nil)
-)
-
-func (q *connectionsProvider) GetConnection(ctx context.Context, namespace string, name string) (*queryV0.DataSourceConnection, error) {
-	info, err := authlib.ParseNamespace(namespace)
+	query := r.URL.Query()
+	limit, err := parseConnectionsLimit(query.Get("limit"))
 	if err != nil {
-		return nil, err
+		http.Error(w, "invalid limit", http.StatusBadRequest)
+		return
 	}
-	ds, err := q.dsService.GetDataSource(ctx, &datasources.GetDataSourceQuery{
-		UID:   name,
-		OrgID: info.OrgID,
+
+	// if no limit specified, or if more than max is requested, go with max
+	if (limit == 0) || (limit > maxConnectionsLimit) {
+		limit = maxConnectionsLimit
+	}
+
+	offset, err := parseConnectionsContinue(query.Get("continue"))
+	if err != nil {
+		http.Error(w, "invalid continue token", http.StatusBadRequest)
+		return
+	}
+
+	list, err := b.connections.ListConnections(ctx, queryV1.DataSourceConnectionQuery{
+		Namespace: namespace,
+		Name:      query.Get("name"),
 	})
 	if err != nil {
-		return nil, err
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
 
-	// TODO... access control?
-	return q.asConnection(ds, namespace)
+	low, high, c := getSliceInfo(int64(len(list.Items)), offset, limit)
+	slicedItems := list.Items[low:high]
+
+	// we need to keep some metadata from the original list
+	// but we must not keep all metadata, there may be values there
+	// that are not valid anymore, like RemainingItems
+
+	slicedList := queryV1.DataSourceConnectionList{
+		TypeMeta: list.TypeMeta,
+		Items:    slicedItems,
+	}
+
+	if c {
+		slicedList.Continue = fmt.Sprintf("v1_%d", high)
+	}
+
+	encoder := json.NewEncoder(w)
+	encoder.SetIndent("", "  ") // pretty print
+	if err := encoder.Encode(slicedList); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 }
 
-func (q *connectionsProvider) ListConnections(ctx context.Context, namespace string) (*queryV0.DataSourceConnectionList, error) {
-	ns, err := authlib.ParseNamespace(namespace)
-	if err != nil {
-		return nil, err
+func parseConnectionsLimit(value string) (int64, error) {
+	if value == "" {
+		return 0, nil
 	}
 
-	dss, err := q.dsService.GetDataSources(ctx, &datasources.GetDataSourcesQuery{
-		OrgID:           ns.OrgID,
-		DataSourceLimit: 10000,
-	})
-	if err != nil {
-		return nil, err
+	limit, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || limit < 0 {
+		return 0, errors.New("invalid limit")
 	}
-	result := &queryV0.DataSourceConnectionList{
-		Items: []queryV0.DataSourceConnection{},
+	return limit, nil
+}
+
+func parseConnectionsContinue(value string) (int64, error) {
+	if value == "" {
+		return 0, nil
 	}
-	for _, ds := range dss {
-		v, err := q.asConnection(ds, namespace)
-		if err != nil {
-			return nil, err
-		}
-		result.Items = append(result.Items, *v)
+
+	// it's shape is `v1_<number>`
+	if !strings.HasPrefix(value, "v1_") {
+		return 0, errors.New("invalid continue value")
 	}
+	trimmedValue := strings.TrimPrefix(value, "v1_")
+
+	result, err := strconv.ParseInt(trimmedValue, 10, 64)
+
+	if (err != nil) || (result < 0) {
+		return 0, errors.New("invalid continue value")
+	}
+
 	return result, nil
 }
 
-func (q *connectionsProvider) asConnection(ds *datasources.DataSource, ns string) (v *queryV0.DataSourceConnection, err error) {
-	gv, err := q.registry.GetDatasourceGroupVersion(ds.Type)
-	if err != nil {
-		return nil, fmt.Errorf("datasource type %q does not map to an apiserver %w", ds.Type, err)
+func getSliceInfo(length int64, offset int64, limit int64) (int64, int64, bool) {
+	if (offset >= length) || (limit == 0) {
+		// zero length slice
+		return length, length, false
 	}
 
-	v = &queryV0.DataSourceConnection{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              queryV0.DataSourceConnectionName(gv.Group, ds.UID),
-			Namespace:         ns,
-			CreationTimestamp: metav1.NewTime(ds.Created),
-			ResourceVersion:   fmt.Sprintf("%d", ds.Updated.UnixMilli()),
-			Generation:        int64(ds.Version),
-		},
-		Title: ds.Name,
-		Datasource: queryV0.DataSourceConnectionRef{
-			Group:   gv.Group,
-			Version: gv.Version,
-			Name:    ds.UID,
-		},
+	// we default to going "to the end"
+	high := length
+	if limit < length-offset {
+		high = offset + limit
 	}
-	v.UID = gapiutil.CalculateClusterWideUID(v) // UID is unique across all groups
-	if !ds.Updated.IsZero() {
-		meta, err := utils.MetaAccessor(v)
-		if err != nil {
-			meta.SetUpdatedTimestamp(&ds.Updated)
-		}
-	}
-	return v, err
+
+	return offset, high, length > high
+}
+
+func isConnectionsEnabled(ctx context.Context, namespace string) bool {
+	namespaceAwareEvalCtx := openfeature.NewEvaluationContext(namespace, map[string]any{
+		"namespace": namespace,
+	})
+
+	ctx = openfeature.MergeTransactionContext(ctx, namespaceAwareEvalCtx)
+
+	openfeatureClient := openfeature.NewDefaultClient()
+
+	return openfeatureClient.Boolean(ctx, featuremgmt.FlagQueryServiceWithConnections, false, openfeature.TransactionContext(ctx))
 }

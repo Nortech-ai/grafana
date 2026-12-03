@@ -1,13 +1,27 @@
-import { Observable, ReplaySubject, Subject, distinctUntilChanged, firstValueFrom, map, scan, startWith } from 'rxjs';
+import {
+  type Observable,
+  ReplaySubject,
+  Subject,
+  distinctUntilChanged,
+  firstValueFrom,
+  map,
+  scan,
+  startWith,
+} from 'rxjs';
 
-import { ExtensionsLog, log } from '../logs/log';
-import { deepFreeze } from '../utils';
+import { type AppPluginConfig, type PluginMeta } from '@grafana/data';
+
+import { deepFreeze } from '../deepFreeze';
+import { type ExtensionsLog, log } from '../logs/log';
 
 export const MSG_CANNOT_REGISTER_READ_ONLY = 'Cannot register to a read-only registry';
 
 export type PluginExtensionConfigs<T> = {
   pluginId: string;
   configs: T[];
+  // The full plugin meta, when known at registration time (i.e. registered right after the
+  // plugin was imported). Lets registries render extension components without re-fetching it.
+  pluginMeta?: PluginMeta;
 };
 
 export type RegistryType<T> = Record<string | symbol, T>;
@@ -25,11 +39,14 @@ export abstract class Registry<TRegistryValue extends object | unknown[] | Recor
   // (It will buffer the last value on the stream - the registry - and emit it to new subscribers immediately.)
   protected registrySubject: ReplaySubject<RegistryType<TRegistryValue>>;
 
-  constructor(options: {
-    registrySubject?: ReplaySubject<RegistryType<TRegistryValue>>;
-    initialState?: RegistryType<TRegistryValue>;
-    log?: ExtensionsLog;
-  }) {
+  constructor(
+    protected apps: AppPluginConfig[],
+    options: {
+      registrySubject?: ReplaySubject<RegistryType<TRegistryValue>>;
+      initialState?: RegistryType<TRegistryValue>;
+      log?: ExtensionsLog;
+    }
+  ) {
     this.resultSubject = new Subject<PluginExtensionConfigs<TMapType>>();
     this.logger = options.log ?? log;
     this.isReadOnly = false;

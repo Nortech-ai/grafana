@@ -1,13 +1,16 @@
-import { FormEvent, useCallback } from 'react';
+import { type FormEvent, Fragment, useCallback } from 'react';
 
-import { DataSourceInstanceSettings, MetricFindValue, readCSV } from '@grafana/data';
+import { type DataSourceInstanceSettings, type MetricFindValue, type SelectableValue, readCSV } from '@grafana/data';
 import { selectors } from '@grafana/e2e-selectors';
 import { Trans, t } from '@grafana/i18n';
 import { EditorField } from '@grafana/plugin-ui';
-import { DataSourceRef } from '@grafana/schema';
-import { Alert, Box, CodeEditor, Field, Switch } from '@grafana/ui';
+import { type DataSourceRef } from '@grafana/schema';
+import { Alert, Stack, Field, Switch, FieldSet } from '@grafana/ui';
+import { useOptionsPaneReadOnly } from 'app/features/dashboard/components/PanelEditor/OptionsPaneReadOnlyContext';
 import { DataSourcePicker } from 'app/features/datasources/components/picker/DataSourcePicker';
 
+import { DefaultGroupByValueEditor } from './DefaultGroupByValueEditor';
+import { StaticOptionsEditor } from './StaticOptionsEditor';
 import { VariableCheckboxField } from './VariableCheckboxField';
 import { VariableLegend } from './VariableLegend';
 
@@ -19,6 +22,9 @@ export interface GroupByVariableFormProps {
   defaultOptions?: MetricFindValue[];
   allowCustomValue: boolean;
   onAllowCustomValueChange: (event: FormEvent<HTMLInputElement>) => void;
+  defaultValue?: Array<SelectableValue<string>>;
+  defaultValueOptions?: Array<SelectableValue<string>>;
+  onDefaultValueChange?: (options: Array<SelectableValue<string>>) => void;
   inline?: boolean;
   datasourceSupported: boolean;
 }
@@ -31,9 +37,13 @@ export function GroupByVariableForm({
   onDefaultOptionsChange,
   allowCustomValue,
   onAllowCustomValueChange,
+  defaultValue,
+  defaultValueOptions,
+  onDefaultValueChange,
   inline,
   datasourceSupported,
 }: GroupByVariableFormProps) {
+  const readOnly = useOptionsPaneReadOnly();
   const updateDefaultOptions = useCallback(
     (csvContent: string) => {
       const df = readCSV('key,value\n' + csvContent)[0];
@@ -46,88 +56,98 @@ export function GroupByVariableForm({
     },
     [onDefaultOptionsChange]
   );
+  const Wrapper = inline ? Fragment : FieldSet;
 
   return (
-    <>
+    <Wrapper>
       {!inline && (
         <VariableLegend>
           <Trans i18nKey="dashboard-scene.group-by-variable-form.group-by-options">Group by options</Trans>
         </VariableLegend>
       )}
-
-      <Box marginBottom={2}>
+      <Stack direction="column" gap={2}>
         <EditorField
           label={t('dashboard-scene.group-by-variable-form.label-data-source', 'Data source')}
           htmlFor="data-source-picker"
           tooltip={infoText}
         >
-          <DataSourcePicker current={datasource} onChange={onDataSourceChange} width={30} variables={true} noDefault />
+          <DataSourcePicker
+            current={datasource}
+            onChange={onDataSourceChange}
+            width={inline ? undefined : 30}
+            variables={true}
+            noDefault
+            disabled={readOnly}
+          />
         </EditorField>
-      </Box>
 
-      {!datasourceSupported ? (
-        <Alert
-          title={t(
-            'dashboard-scene.group-by-variable-form.alert-not-supported',
-            'This data source does not support group by variables'
-          )}
-          severity="warning"
-          data-testid={selectors.pages.Dashboard.Settings.Variables.Edit.GroupByVariable.infoText}
-        />
-      ) : null}
-
-      {datasourceSupported && (
-        <>
-          <Field
-            label={t(
-              'dashboard-scene.group-by-variable-form.label-use-static-group-by-dimensions',
-              'Use static group dimensions'
+        {!datasourceSupported ? (
+          <Alert
+            title={t(
+              'dashboard-scene.group-by-variable-form.alert-not-supported',
+              'This data source does not support group by variables'
             )}
+            severity="warning"
+            bottomSpacing={0}
+            data-testid={selectors.pages.Dashboard.Settings.Variables.Edit.GroupByVariable.infoText}
+          />
+        ) : null}
+
+        {datasourceSupported && onDefaultValueChange && (
+          <DefaultGroupByValueEditor
+            values={defaultValue ?? []}
+            options={defaultValueOptions}
+            onChange={onDefaultValueChange}
+          />
+        )}
+
+        {datasourceSupported && (
+          <>
+            <Field
+              label={t(
+                'dashboard-scene.group-by-variable-form.label-use-static-group-by-dimensions',
+                'Use static group dimensions'
+              )}
+              description={t(
+                'dashboard-scene.group-by-variable-form.description-provide-dimensions-as-csv-dimension-name-dimension-id',
+                'Provide dimensions as CSV: {{name}}, {{value}}',
+                { name: 'dimensionName', value: 'dimensionId' }
+              )}
+              noMargin
+              disabled={readOnly ? true : undefined}
+            >
+              <Switch
+                data-testid={selectors.pages.Dashboard.Settings.Variables.Edit.GroupByVariable.modeToggle}
+                value={defaultOptions !== undefined}
+                onChange={(e) => {
+                  if (defaultOptions === undefined) {
+                    onDefaultOptionsChange([]);
+                  } else {
+                    onDefaultOptionsChange(undefined);
+                  }
+                }}
+              />
+            </Field>
+
+            {defaultOptions !== undefined && (
+              <StaticOptionsEditor options={defaultOptions} onCommit={updateDefaultOptions} />
+            )}
+          </>
+        )}
+
+        {datasourceSupported && !inline && onAllowCustomValueChange && (
+          <VariableCheckboxField
+            value={allowCustomValue}
+            name={t('dashboard.sidebar.variable.selection-options.allow-custom-values', 'Allow custom values')}
             description={t(
-              'dashboard-scene.group-by-variable-form.description-provide-dimensions-as-csv-dimension-name-dimension-id',
-              'Provide dimensions as CSV: {{name}}, {{value}}',
-              { name: 'dimensionName', value: 'dimensionId' }
+              'dashboard.sidebar.variable.selection-options.allow-custom-values-description',
+              'Enables users to enter values'
             )}
-          >
-            <Switch
-              data-testid={selectors.pages.Dashboard.Settings.Variables.Edit.GroupByVariable.modeToggle}
-              value={defaultOptions !== undefined}
-              onChange={(e) => {
-                if (defaultOptions === undefined) {
-                  onDefaultOptionsChange([]);
-                } else {
-                  onDefaultOptionsChange(undefined);
-                }
-              }}
-            />
-          </Field>
-
-          {defaultOptions !== undefined && (
-            <CodeEditor
-              height={300}
-              language="csv"
-              value={defaultOptions.map((o) => `${o.text},${o.value}`).join('\n')}
-              onBlur={updateDefaultOptions}
-              onSave={updateDefaultOptions}
-              showMiniMap={false}
-              showLineNumbers={true}
-            />
-          )}
-        </>
-      )}
-
-      {datasourceSupported && !inline && onAllowCustomValueChange && (
-        <VariableCheckboxField
-          value={allowCustomValue}
-          name={t('dashboard-scene.group-by-variable-form.name-allow-custom-values', 'Allow custom values')}
-          description={t(
-            'dashboard-scene.group-by-variable-form.description-enables-users-custom-values',
-            'Enables users to add custom values to the list'
-          )}
-          onChange={onAllowCustomValueChange}
-          testId={selectors.pages.Dashboard.Settings.Variables.Edit.General.selectionOptionsAllowCustomValueSwitch}
-        />
-      )}
-    </>
+            onChange={onAllowCustomValueChange}
+            testId={selectors.pages.Dashboard.Settings.Variables.Edit.General.selectionOptionsAllowCustomValueSwitch}
+          />
+        )}
+      </Stack>
+    </Wrapper>
   );
 }

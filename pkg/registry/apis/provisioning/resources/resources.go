@@ -1,11 +1,9 @@
 package resources
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -14,11 +12,15 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
+	provisioning "github.com/grafana/grafana/apps/provisioning/pkg/apis/provisioning/v0alpha1"
 	"github.com/grafana/grafana/apps/provisioning/pkg/repository"
 	"github.com/grafana/grafana/apps/provisioning/pkg/safepath"
+	"github.com/grafana/grafana/pkg/apimachinery/identity"
 	"github.com/grafana/grafana/pkg/apimachinery/utils"
 	"github.com/grafana/grafana/pkg/infra/slugify"
 	"github.com/grafana/grafana/pkg/infra/tracing"
+	"github.com/grafana/grafana/pkg/services/dashboards/dashboardaccess"
+	foldermodel "github.com/grafana/grafana/pkg/services/folder"
 )
 
 var (
@@ -27,17 +29,50 @@ var (
 	ErrMissingName         = field.Required(field.NewPath("name", "metadata", "name"), "missing name in resource")
 )
 
-// NewResourceOwnershipConflictError creates a BadRequest error for when a resource
-// is owned by a different repository or manager and cannot be modified
-func NewResourceOwnershipConflictError(resourceName string, currentManager utils.ManagerProperties, requestingManager utils.ManagerProperties) error {
-	message := fmt.Sprintf("resource '%s' is managed by %s '%s' and cannot be modified by %s '%s'",
-		resourceName,
-		currentManager.Kind,
-		currentManager.Identity,
-		requestingManager.Kind,
-		requestingManager.Identity)
+// wrapAsValidationErrorIfNeeded wraps certain errors as ResourceValidationError
+// to treat them as warnings rather than hard errors. This includes:
+//   - Kubernetes field validation errors
+//   - Kubernetes API BadRequest errors (which often wrap dashboard/resource validation errors)
+//   - Kubernetes API Invalid errors (StatusReasonInvalid, HTTP 422)
+//   - Dashboard validation errors (all DashboardErr types)
+//   - Duplicate resource errors
+//   - Resource already in repository errors
+func wrapAsValidationErrorIfNeeded(err error) error {
+	if err == nil {
+		return nil
+	}
 
-	return apierrors.NewBadRequest(message)
+	// Check if it's already a validation error
+	if _, ok := errors.AsType[*ResourceValidationError](err); ok {
+		return err
+	}
+
+	// Check if it's a field validation error (e.g., missing name)
+	if _, ok := errors.AsType[*field.Error](err); ok {
+		return NewResourceValidationError(err)
+	}
+
+	// Check if it's a Kubernetes API validation-shaped error:
+	//   - BadRequest (400): generic validation failure; the dashboard API
+	//     also wraps some of its validation errors as BadRequest.
+	//   - Invalid (422, StatusReasonInvalid): field.ErrorList-based
+	//     rejections, e.g. CUE schema mismatches and immutable-field
+	//     violations.
+	if apierrors.IsBadRequest(err) || apierrors.IsInvalid(err) {
+		return NewResourceValidationError(err)
+	}
+
+	// Check if it's a dashboard validation error (wrap all dashboard errors as validation errors)
+	if _, ok := errors.AsType[dashboardaccess.DashboardErr](err); ok {
+		return NewResourceValidationError(err)
+	}
+
+	// Check if it's a duplicate name error or already in repository error
+	if errors.Is(err, ErrDuplicateName) || errors.Is(err, ErrAlreadyInRepository) {
+		return NewResourceValidationError(err)
+	}
+
+	return err
 }
 
 type WriteOptions struct {
@@ -89,54 +124,18 @@ func (r *ResourcesManager) addResource(id resourceID, path string) {
 	r.resourcesLookup[id] = path
 }
 
-// CheckResourceOwnership validates that the requesting manager can modify the existing resource
-// Returns an error if the existing resource is owned by a different manager that doesn't allow edits
-// If existingResource is nil, no ownership conflict exists (new resource)
-// This is a package-level function that can be used without a ResourcesManager instance
-func CheckResourceOwnership(existingResource *unstructured.Unstructured, resourceName string, requestingManager utils.ManagerProperties) error {
-	if existingResource == nil {
-		// Resource doesn't exist, so no ownership conflict
-		return nil
-	}
-
-	// Check if the existing resource has manager properties
-	existingMeta, err := utils.MetaAccessor(existingResource)
-	if err != nil {
-		// If we can't get metadata, allow the operation
-		return nil
-	}
-
-	currentManager, hasManager := existingMeta.GetManagerProperties()
-	if !hasManager {
-		// No manager information, so no ownership conflict
-		return nil
-	}
-
-	// Check if this is the same manager
-	if currentManager.Kind == requestingManager.Kind && currentManager.Identity == requestingManager.Identity {
-		// Same manager, no conflict
-		return nil
-	}
-
-	// Check if the current manager allows edits
-	if currentManager.AllowsEdits {
-		// Manager allows edits from others, no conflict
-		return nil
-	}
-
-	// Different manager and edits not allowed - return ownership conflict error
-	return NewResourceOwnershipConflictError(resourceName, currentManager, requestingManager)
-}
-
 // CreateResource writes an object to the repository
-func (r *ResourcesManager) WriteResourceFileFromObject(ctx context.Context, obj *unstructured.Unstructured, options WriteOptions) (string, error) {
+// WriteResourceFileFromObject serialises obj and writes it to the repository.
+// The returned size is the number of bytes written, so callers can record how
+// large the exported resource was.
+func (r *ResourcesManager) WriteResourceFileFromObject(ctx context.Context, obj *unstructured.Unstructured, options WriteOptions) (string, int, error) {
 	if err := ctx.Err(); err != nil {
-		return "", fmt.Errorf("context error: %w", err)
+		return "", 0, fmt.Errorf("context error: %w", err)
 	}
 
 	meta, err := utils.MetaAccessor(obj)
 	if err != nil {
-		return "", fmt.Errorf("extract meta accessor: %w", err)
+		return "", 0, fmt.Errorf("extract meta accessor: %w", err)
 	}
 
 	// Message from annotations
@@ -152,14 +151,16 @@ func (r *ResourcesManager) WriteResourceFileFromObject(ctx context.Context, obj 
 
 	name := meta.GetName()
 	if name == "" {
-		return "", ErrMissingName
+		return "", 0, ErrMissingName
 	}
 
 	manager, _ := meta.GetManagerProperties()
 	// TODO: how should we handle this?
-	if manager.Identity == r.repo.Config().GetName() {
+	// Only treat it as already-in-repository when a repository manager owns it;
+	// matching on identity alone would misclassify other manager kinds.
+	if isManagedByRepository(manager, r.repo.Config().GetName()) {
 		// If it's already in the repository, we don't need to write it
-		return "", ErrAlreadyInRepository
+		return "", 0, ErrAlreadyInRepository
 	}
 
 	title := meta.FindTitle("")
@@ -171,16 +172,23 @@ func (r *ResourcesManager) WriteResourceFileFromObject(ctx context.Context, obj 
 	// Get the absolute path of the folder
 	rootFolder := RootFolder(r.repo.Config())
 
-	// If no folder is specified in the file, set it to the root to ensure everything is written under it
+	// No folder (or the "general" sentinel the apistore writes for root) means
+	// the repository root: route the write there and stamp the meta folder with
+	// the repo's root id rather than the generic "general".
 	var fid Folder
-	if folder == "" {
+	if foldermodel.IsRootFolderUID(folder) {
 		fid = Folder{ID: rootFolder}
 		meta.SetFolder(rootFolder) // Set the folder in the metadata to the root folder
 	} else {
 		var ok bool
 		fid, ok = r.folders.Tree().DirPath(folder, rootFolder)
 		if !ok {
-			return "", fmt.Errorf("folder %s NOT found in tree with root: %s", folder, rootFolder)
+			// HACK: this is a hack to get the folder path without the root folder
+			// TODO: should we build the tree in a different way?
+			fid, ok = r.folders.Tree().DirPath(folder, "")
+			if !ok {
+				return "", 0, fmt.Errorf("folder %s NOT found in tree", folder)
+			}
 		}
 	}
 
@@ -193,6 +201,13 @@ func (r *ResourcesManager) WriteResourceFileFromObject(ctx context.Context, obj 
 		fileName = safepath.Join(options.Path, fileName)
 	}
 
+	// The folder path is derived from folder titles, which are not sanitized.
+	// Reject any unsafe path (traversal, absolute, too deep) before it reaches
+	// the backend, using the same validation enforced on the import side.
+	if err := IsPathSupported(fileName); err != nil {
+		return "", 0, fmt.Errorf("unsafe export path %q: %w", fileName, err)
+	}
+
 	parsed := ParsedResource{
 		Info: &repository.FileInfo{
 			Path: fileName,
@@ -202,39 +217,91 @@ func (r *ResourcesManager) WriteResourceFileFromObject(ctx context.Context, obj 
 	}
 	body, err := parsed.ToSaveBytes()
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 
 	err = r.repo.Write(ctx, fileName, options.Ref, body, commitMessage)
 	if err != nil {
-		return "", fmt.Errorf("failed to write file: %s, %w", fileName, err)
+		// The body was already serialized, so report its size even on failure:
+		// this lets the bytes metric's outcome=error series surface size-related
+		// write rejections (e.g. an oversized resource exceeding a backend limit).
+		return "", len(body), fmt.Errorf("failed to write file: %s, %w", fileName, err)
 	}
 
-	return fileName, nil
+	return fileName, len(body), nil
 }
 
-func (r *ResourcesManager) WriteResourceFromFile(ctx context.Context, path string, ref string) (string, schema.GroupVersionKind, error) {
+func shouldSkipStrictValidation(oldHash, newHash string) bool {
+	return oldHash != "" && oldHash == newHash
+}
+
+// BeforeCreate is called right before RenameResourceFile creates a resource that
+// does not exist yet. It can refuse the create by returning an error, and returns
+// a function that undoes what it reserved, which RenameResourceFile calls when the
+// write does not end up creating the resource.
+type BeforeCreate func(ctx context.Context, path string) (undo func(), err error)
+
+// WriteResourceOption configures optional behavior for resource write operations.
+type WriteResourceOption func(*writeResourceConfig)
+
+type writeResourceConfig struct {
+	existingHash string
+}
+
+// WithExistingHash provides the content hash of the resource as it currently
+// exists. When the new file's hash matches, strict schema validation is
+// skipped — the spec is unchanged and may predate stricter rules.
+func WithExistingHash(hash string) WriteResourceOption {
+	return func(cfg *writeResourceConfig) {
+		cfg.existingHash = hash
+	}
+}
+
+// WriteResourceFromFile reads, parses and writes the resource at path/ref. The
+// returned size is the number of raw bytes read from the repository file, so
+// callers can record how large the written resource was.
+func (r *ResourcesManager) WriteResourceFromFile(ctx context.Context, path string, ref string, opts ...WriteResourceOption) (string, schema.GroupVersionKind, int, error) {
+	var cfg writeResourceConfig
+	for _, o := range opts {
+		o(&cfg)
+	}
+
 	// Read the referenced file
 	readCtx, readSpan := tracing.Start(ctx, "provisioning.resources.write_resource_from_file.read_file")
 	fileInfo, err := r.repo.Read(readCtx, path, ref)
 	if err != nil {
 		readSpan.RecordError(err)
 		readSpan.End()
-		return "", schema.GroupVersionKind{}, fmt.Errorf("failed to read file: %w", err)
+		return "", schema.GroupVersionKind{}, 0, fmt.Errorf("failed to read file: %w", err)
 	}
 	readSpan.End()
+
+	size := len(fileInfo.Data)
 
 	parseCtx, parseSpan := tracing.Start(ctx, "provisioning.resources.write_resource_from_file.parse_file")
 	parsed, err := r.parser.Parse(parseCtx, fileInfo)
 	if err != nil {
 		parseSpan.RecordError(err)
 		parseSpan.End()
-		return "", schema.GroupVersionKind{}, fmt.Errorf("failed to parse file: %w", err)
+		return "", schema.GroupVersionKind{}, size, fmt.Errorf("failed to parse file: %w", err)
 	}
 	parseSpan.End()
 
+	// When the caller provides an existing content hash and it matches the new
+	// file, the spec is unchanged — only metadata (path, folder) differs. Skip
+	// strict validation so the unchanged spec is not rejected by rules introduced
+	// after the resource was first persisted (e.g. legacy dashboards).
+	if shouldSkipStrictValidation(cfg.existingHash, fileInfo.Hash) {
+		parsed.SkipStrictValidation = true
+	}
+
+	name, gvk, err := r.writeResourceFromParsed(ctx, path, ref, parsed)
+	return name, gvk, size, err
+}
+
+func (r *ResourcesManager) writeResourceFromParsed(ctx context.Context, path, ref string, parsed *ParsedResource, folderOpts ...EnsurePathOption) (string, schema.GroupVersionKind, error) {
 	if parsed.Obj.GetName() == "" {
-		return "", schema.GroupVersionKind{}, ErrMissingName
+		return "", schema.GroupVersionKind{}, NewResourceValidationError(ErrMissingName)
 	}
 
 	// Check if the resource already exists
@@ -245,15 +312,22 @@ func (r *ResourcesManager) WriteResourceFromFile(ctx context.Context, path strin
 	}
 
 	if existing, found := r.findResource(id); found {
-		return "", parsed.GVK, fmt.Errorf("duplicate resource name: %s, %s and %s: %w", parsed.Obj.GetName(), path, existing, ErrDuplicateName)
+		return "", parsed.GVK, NewResourceValidationError(
+			fmt.Errorf("duplicate resource name: %s, %s and %s: %w", parsed.Obj.GetName(), path, existing, ErrDuplicateName),
+		)
 	}
 	r.addResource(id, path)
 
 	// For resources that exist in folders, set the header annotation
-	if slices.Contains(SupportsFolderAnnotation, parsed.GVR.GroupResource()) {
-		// Make sure the parent folders exist
+	if supportsFolderAnnotation(r.clients.SupportedResources(), parsed.GVK) {
+		// Make sure the parent folders exist.
+		// For _folder.json the resource IS the folder, so its parent is one level above.
+		folderPath := path
+		if IsFolderMetadataFile(path) {
+			folderPath = safepath.Dir(safepath.Dir(path))
+		}
 		folderCtx, folderSpan := tracing.Start(ctx, "provisioning.resources.write_resource_from_file.ensure_folder")
-		folder, err := r.folders.EnsureFolderPathExist(folderCtx, path)
+		folder, err := r.folders.EnsureFolderPathExist(folderCtx, folderPath, ref, folderOpts...)
 		if err != nil {
 			folderSpan.RecordError(err)
 			folderSpan.End()
@@ -268,72 +342,261 @@ func (r *ResourcesManager) WriteResourceFromFile(ctx context.Context, path strin
 	parsed.Meta.SetResourceVersion("")
 
 	runCtx, runSpan := tracing.Start(ctx, "provisioning.resources.write_resource_from_file.run_resource")
-	err = parsed.Run(runCtx)
+	err := parsed.Run(runCtx)
 	if err != nil {
 		runSpan.RecordError(err)
+		// Wrap resource validation errors (like dashboard refresh interval) as warnings
+		err = wrapAsValidationErrorIfNeeded(err)
 	}
 	runSpan.End()
 
 	return parsed.Obj.GetName(), parsed.GVK, err
 }
 
-func (r *ResourcesManager) RenameResourceFile(ctx context.Context, previousPath, previousRef, newPath, newRef string) (string, string, schema.GroupVersionKind, error) {
-	name, oldFolderName, gvk, err := r.RemoveResourceFromFile(ctx, previousPath, previousRef)
-	if err != nil {
-		return name, oldFolderName, gvk, fmt.Errorf("failed to remove resource: %w", err)
+// ReplaceResourceFromFile writes a resource from file and, if the resource name
+// changed compared to oldName, deletes the old resource to prevent orphans.
+// Used by full sync where the old identity is known from Changes().Existing.
+func (r *ResourcesManager) ReplaceResourceFromFile(ctx context.Context, path, ref string, oldName string, oldGVR schema.GroupVersionResource, opts ...WriteResourceOption) (string, schema.GroupVersionKind, int, error) {
+	newName, gvk, size, err := r.WriteResourceFromFile(ctx, path, ref, opts...)
+	if err != nil || oldName == "" || oldName == newName {
+		return newName, gvk, size, err
 	}
 
-	newName, gvk, err := r.WriteResourceFromFile(ctx, newPath, newRef)
-	if err != nil {
-		return name, oldFolderName, gvk, fmt.Errorf("failed to write resource: %w", err)
-	}
-
-	return newName, oldFolderName, gvk, nil
+	return newName, gvk, size, r.deleteOldResource(ctx, path, oldName, oldGVR, newName)
 }
 
-func (r *ResourcesManager) RemoveResourceFromFile(ctx context.Context, path string, ref string) (string, string, schema.GroupVersionKind, error) {
+// ReplaceResourceFromFileByRef writes a resource from the file at path/ref and,
+// if the resource identity changed compared to the previous version at
+// path/previousRef, deletes the old resource to prevent orphans.
+// Used by incremental sync where the previous git ref is available.
+func (r *ResourcesManager) ReplaceResourceFromFileByRef(ctx context.Context, path, ref, previousRef string, opts ...WriteResourceOption) (string, schema.GroupVersionKind, int, error) {
+	oldInfo, err := r.repo.Read(ctx, path, previousRef)
+	if err != nil {
+		return "", schema.GroupVersionKind{}, 0, fmt.Errorf("reading previous file: %w", err)
+	}
+
+	oldParsed, err := r.parser.Parse(ctx, oldInfo)
+	if err != nil {
+		return "", schema.GroupVersionKind{}, 0, fmt.Errorf("parsing previous file: %w", err)
+	}
+
+	// Inject the previous file's hash so WriteResourceFromFile can skip strict
+	// validation when the content is unchanged (identity change only).
+	if oldInfo.Hash != "" {
+		opts = append(opts, WithExistingHash(oldInfo.Hash))
+	}
+	newName, gvk, size, writeErr := r.WriteResourceFromFile(ctx, path, ref, opts...)
+	if writeErr != nil {
+		return newName, gvk, size, writeErr
+	}
+
+	oldName := oldParsed.Obj.GetName()
+	if oldName == "" || oldName == newName {
+		return newName, gvk, size, nil
+	}
+
+	return newName, gvk, size, r.deleteOldResource(ctx, path, oldName, oldParsed.GVR, newName)
+}
+
+// deleteOldResource deletes the previous resource when a name change is
+// detected. It sets the provisioning identity, checks ownership, and
+// calls the client directly.
+//
+// The sourcePath parameter is the file path that triggered the replacement.
+// Before deleting, we verify that the existing resource's sourcePath annotation
+// still points to this file. If another file in the same sync has already
+// written a resource with the same UID (e.g. a multi-file UID swap), the
+// annotation will reference the other file and we skip the delete.
+func (r *ResourcesManager) deleteOldResource(ctx context.Context, sourcePath, oldName string, oldGVR schema.GroupVersionResource, newName string) error {
+	client, _, err := r.clients.ForResource(ctx, oldGVR)
+	if err != nil {
+		return fmt.Errorf("wrote new resource %s but failed to delete old resource %s: %w", newName, oldName, err)
+	}
+
+	cfg := r.repo.Config()
+
+	ctx, _, err = identity.WithProvisioningIdentity(ctx, cfg.GetNamespace())
+	if err != nil {
+		return fmt.Errorf("unable to use provisioning identity: %w", err)
+	}
+
+	existing, err := client.Get(ctx, oldName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("wrote new resource %s but failed to delete old resource %s: %w", newName, oldName, err)
+	}
+
+	if currentPath := existing.GetAnnotations()[utils.AnnoKeySourcePath]; currentPath != "" && currentPath != sourcePath {
+		return NewResourceManagedByOtherFileError(oldName, currentPath, sourcePath)
+	}
+
+	requestingManager := utils.ManagerProperties{
+		Kind:     utils.ManagerKindRepo,
+		Identity: cfg.GetName(),
+	}
+	if err := CheckResourceOwnership(ctx, existing, oldName, requestingManager); err != nil {
+		return fmt.Errorf("wrote new resource %s but failed to delete old resource %s: %w", newName, oldName, err)
+	}
+
+	if err := client.Delete(ctx, oldName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("wrote new resource %s but failed to delete old resource %s: %w", newName, oldName, err)
+	}
+	return nil
+}
+
+// RenameResourceFile moves the resource at previousPath to newPath. beforeCreate
+// (may be nil) is called only at the point a net-new resource is about to be
+// created -- an in-place update never calls it -- and its undo function is called
+// if the write ends up not needing it after all (failure, or an update found on
+// retry).
+func (r *ResourcesManager) RenameResourceFile(ctx context.Context, previousPath, previousRef, newPath, newRef string, beforeCreate BeforeCreate, folderOpts ...EnsurePathOption) (string, string, schema.GroupVersionKind, int, error) {
+	oldInfo, err := r.repo.Read(ctx, previousPath, previousRef)
+	if err != nil {
+		return "", "", schema.GroupVersionKind{}, 0, fmt.Errorf("failed to read previous file: %w", err)
+	}
+	oldParsed, oldParseErr := r.parser.Parse(ctx, oldInfo)
+
+	newInfo, err := r.repo.Read(ctx, newPath, newRef)
+	if err != nil {
+		return "", "", schema.GroupVersionKind{}, 0, fmt.Errorf("failed to read new file: %w", err)
+	}
+	size := len(newInfo.Data)
+	newParsed, err := r.parser.Parse(ctx, newInfo)
+	if err != nil {
+		return "", "", schema.GroupVersionKind{}, size, fmt.Errorf("failed to parse new file: %w", err)
+	}
+
+	if oldParseErr != nil {
+		if pathErr := IsPathSupported(previousPath); pathErr != nil {
+			// Bad path, not a content problem: proceed with the new write;
+			// other parse failures fall through to the fatal return below.
+			// One Get (regardless of hash) decides whether this is a create, so
+			// beforeCreate runs at most once; a hash match additionally lets an
+			// existing object skip strict validation, since the content it
+			// already accepted is unchanged.
+			unchangedContent := shouldSkipStrictValidation(oldInfo.Hash, newInfo.Hash)
+			// Same identity Run() writes with -- a mismatch can read as
+			// NotFound and wrongly choose ForceCreate.
+			identityCtx, _, err := identity.WithProvisioningIdentity(ctx, newParsed.Obj.GetNamespace())
+			if err != nil {
+				return "", "", schema.GroupVersionKind{}, size, fmt.Errorf("set provisioning identity: %w", err)
+			}
+			existing, getErr := newParsed.Client.Get(identityCtx, newParsed.Obj.GetName(), metav1.GetOptions{})
+			var undoCreate func()
+			switch {
+			case getErr == nil:
+				newParsed.Existing = existing
+				if unchangedContent {
+					newParsed.SkipStrictValidation = true
+				}
+			case apierrors.IsNotFound(getErr):
+				if beforeCreate != nil {
+					undo, err := beforeCreate(ctx, newPath)
+					if err != nil {
+						return "", "", schema.GroupVersionKind{}, size, err
+					}
+					undoCreate = undo
+				}
+				newParsed.ForceCreate = true
+			default:
+				// Neither found nor not-found -- stays fatal rather than
+				// falling through with neither branch's decision made.
+				return "", "", schema.GroupVersionKind{}, size, fmt.Errorf("check existing resource before rename recovery: %w", getErr)
+			}
+			newName, gvk, err := r.writeResourceFromParsed(ctx, newPath, newRef, newParsed, folderOpts...)
+			if err != nil {
+				if undoCreate != nil {
+					undoCreate()
+				}
+				return "", "", gvk, size, fmt.Errorf("failed to write resource: %w", err)
+			}
+			// A create with no matching delete is the one outcome that adds a
+			// resource; a fallback to update (e.g. Create raced into
+			// AlreadyExists) needs what beforeCreate reserved given back.
+			if undoCreate != nil && newParsed.Action != provisioning.ResourceActionCreate {
+				undoCreate()
+			}
+			// The old path is unsupported, so the parser rejected it and no resource
+			// was ever created from that file: there is nothing to clean up, and the
+			// write above succeeded whether or not the content changed.
+			return newName, "", gvk, size, nil
+		}
+		return "", "", schema.GroupVersionKind{}, size, fmt.Errorf("failed to parse previous file: %w", oldParseErr)
+	}
+
+	// Delete the old resource when the identity changed (name or resource kind).
+	// When both match, writeResourceFromParsed will update in place.
+	if !oldParsed.SameIdentity(newParsed) {
+		oldParsed.Action = provisioning.ResourceActionDelete
+		if err := oldParsed.Run(ctx); err != nil {
+			return oldParsed.Obj.GetName(), oldParsed.ExistingFolder(), oldParsed.GVK, size, fmt.Errorf("failed to delete old resource: %w", err)
+		}
+	} else {
+		// Delete dry-run fetches the existing object (with ownership validation)
+		// without mutating it, populating oldParsed.Existing for identity comparison.
+		oldParsed.Action = provisioning.ResourceActionDelete
+		if err := oldParsed.DryRun(ctx); err != nil {
+			return "", "", schema.GroupVersionKind{}, size, err
+		}
+		// Pure path-only rename (git blob hash unchanged): the file content is
+		// byte-identical, so the UPDATE we are about to send carries the same
+		// spec the cluster already accepted. Skip strict schema validation so
+		// a path/folder change is not blocked by stricter rules introduced
+		// after the resource was first persisted (e.g. legacy dashboards
+		// saved before the CUE validator was enforced).
+		// Rename-with-edits (different hashes) keeps strict validation: the
+		// new content is a real change and any validation failure must be
+		// surfaced rather than silently admitted.
+		if shouldSkipStrictValidation(oldInfo.Hash, newInfo.Hash) {
+			newParsed.SkipStrictValidation = true
+		}
+	}
+
+	oldFolderName := oldParsed.ExistingFolder()
+
+	newName, gvk, err := r.writeResourceFromParsed(ctx, newPath, newRef, newParsed, folderOpts...)
+	if err != nil {
+		return oldParsed.Obj.GetName(), oldFolderName, gvk, size, fmt.Errorf("failed to write resource: %w", err)
+	}
+
+	// When the resource's parent folder didn't change (e.g. the entire
+	// directory was renamed and the folder was updated in place with the
+	// same UID), the old folder was not emptied — suppress the signal so
+	// the caller doesn't mark it for orphan deletion.
+	if newParsed.Meta.GetFolder() == oldFolderName {
+		oldFolderName = ""
+	}
+
+	return newName, oldFolderName, gvk, size, nil
+}
+
+// RemoveResourceFromFile deletes the resource described by the file at path/ref.
+// The returned size is the number of bytes of the removed file's content.
+func (r *ResourcesManager) RemoveResourceFromFile(ctx context.Context, path string, ref string) (string, string, schema.GroupVersionKind, int, error) {
 	info, err := r.repo.Read(ctx, path, ref)
 	if err != nil {
-		return "", "", schema.GroupVersionKind{}, fmt.Errorf("failed to read file: %w", err)
+		return "", "", schema.GroupVersionKind{}, 0, fmt.Errorf("failed to read file: %w", err)
 	}
 
-	obj, gvk, _ := DecodeYAMLObject(bytes.NewBuffer(info.Data))
-	if obj == nil {
-		return "", "", schema.GroupVersionKind{}, fmt.Errorf("no object found")
-	}
+	size := len(info.Data)
 
-	objName := obj.GetName()
-	if objName == "" {
-		return "", "", schema.GroupVersionKind{}, ErrMissingName
-	}
-
-	client, _, err := r.clients.ForKind(ctx, *gvk)
+	parsed, err := r.parser.Parse(ctx, info)
 	if err != nil {
-		return "", "", schema.GroupVersionKind{}, fmt.Errorf("unable to get client for deleted object: %w", err)
+		return "", "", schema.GroupVersionKind{}, size, err
 	}
 
-	// the folder annotation is not stored in the git file, so we need to get it from grafana
-	grafanaObj, err := client.Get(ctx, objName, metav1.GetOptions{})
+	parsed.Action = provisioning.ResourceActionDelete
+
+	err = parsed.Run(ctx)
+
+	objName := parsed.Obj.GetName()
+	folderName := parsed.ExistingFolder()
+
 	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return objName, "", schema.GroupVersionKind{}, nil // Already deleted or simply non-existing, nothing to do
-		}
-		return "", "", schema.GroupVersionKind{}, fmt.Errorf("unable to get grafana object: %w", err)
-	}
-	meta, err := utils.MetaAccessor(grafanaObj)
-	if err != nil {
-		return "", "", schema.GroupVersionKind{}, fmt.Errorf("unable to get meta accessor: %w", err)
-	}
-	folderName := meta.GetFolder()
-
-	err = client.Delete(ctx, objName, metav1.DeleteOptions{})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return objName, folderName, schema.GroupVersionKind{}, nil // Already deleted or simply non-existing, nothing to do
-		}
-
-		return "", "", schema.GroupVersionKind{}, fmt.Errorf("failed to delete: %w", err)
+		return objName, folderName, parsed.GVK, size, fmt.Errorf("failed to delete: %w", err)
 	}
 
-	return objName, folderName, schema.GroupVersionKind{}, nil
+	return objName, folderName, parsed.GVK, size, nil
 }

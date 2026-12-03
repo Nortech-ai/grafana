@@ -1,15 +1,15 @@
-import type { DrilldownsApplicability } from '@grafana/data';
-import { DataSourceSrv, getDataSourceSrv } from '@grafana/runtime';
+import type { DataSourceApi, DrilldownsApplicability } from '@grafana/data';
+import { getDataSourceInstance } from '@grafana/runtime';
 import {
   AdHocFiltersVariable,
-  GroupByVariable,
+  GROUP_BY_OPERATOR,
   SceneQueryRunner,
   SceneDataTransformer,
   SceneVariableSet,
   VizPanel,
-  VizPanelState,
+  type VizPanelState,
 } from '@grafana/scenes';
-import { DataSourceRef } from '@grafana/schema';
+import { type DataSourceRef } from '@grafana/schema';
 
 import { DashboardScene } from '../scene/DashboardScene';
 import { VizPanelSubHeader } from '../scene/VizPanelSubHeader';
@@ -17,25 +17,16 @@ import { DefaultGridLayoutManager } from '../scene/layout-default/DefaultGridLay
 
 import { getDrilldownApplicability, verifyDrilldownApplicability } from './drilldownUtils';
 
-jest.mock('@grafana/runtime', () => {
-  const actual = jest.requireActual('@grafana/runtime');
-  return {
-    ...actual,
-    getDataSourceSrv: jest.fn(),
-  };
-});
+jest.mock('@grafana/runtime', () => ({
+  ...jest.requireActual('@grafana/runtime'),
+  getDataSourceInstance: jest.fn(),
+}));
 
-const getDataSourceSrvMock = getDataSourceSrv as jest.MockedFunction<typeof getDataSourceSrv>;
+const getDataSourceInstanceMock = getDataSourceInstance as jest.MockedFunction<typeof getDataSourceInstance>;
 
-// Helper to create partial DataSourceSrv mock
-const createMockDataSourceSrv = (overrides: Partial<DataSourceSrv> = {}): DataSourceSrv => ({
-  get: jest.fn(),
-  getList: jest.fn(),
-  getInstanceSettings: jest.fn(),
-  reload: jest.fn(),
-  registerRuntimeDataSource: jest.fn(),
-  ...overrides,
-});
+function mockDataSourceInstance(ds: Partial<DataSourceApi> = {}) {
+  getDataSourceInstanceMock.mockResolvedValue(ds as unknown as DataSourceApi);
+}
 
 describe('verifyDrilldownApplicability', () => {
   afterEach(() => {
@@ -81,12 +72,7 @@ describe('verifyDrilldownApplicability', () => {
 describe('getDrilldownApplicability', () => {
   beforeEach(() => {
     const applicabilityFn = jest.fn().mockResolvedValue([]);
-    getDataSourceSrvMock.mockReturnValue(
-      createMockDataSourceSrv({
-        get: jest.fn().mockResolvedValue({ getDrilldownsApplicability: applicabilityFn }),
-        getInstanceSettings: jest.fn(),
-      })
-    );
+    mockDataSourceInstance({ getDrilldownsApplicability: applicabilityFn });
   });
 
   afterEach(() => {
@@ -102,69 +88,52 @@ describe('getDrilldownApplicability', () => {
     const result = await getDrilldownApplicability(queryRunner);
 
     expect(result).toBeUndefined();
-    expect(getDataSourceSrvMock).not.toHaveBeenCalled();
+    expect(getDataSourceInstanceMock).not.toHaveBeenCalled();
   });
 
   it('returns undefined when datasource lacks getDrilldownsApplicability', async () => {
-    getDataSourceSrvMock.mockReturnValue(
-      createMockDataSourceSrv({
-        get: jest.fn().mockResolvedValue({}),
-        getInstanceSettings: jest.fn(),
-      })
-    );
+    mockDataSourceInstance();
 
-    const { queryRunner, groupByVariable } = buildScene();
+    const { queryRunner, adhocFiltersVariable } = buildScene();
 
-    const result = await getDrilldownApplicability(queryRunner, undefined, groupByVariable);
+    const result = await getDrilldownApplicability(queryRunner, adhocFiltersVariable);
 
     expect(result).toBeUndefined();
   });
 
   it('returns undefined when drilldown variables use a different datasource', async () => {
     const applicabilityFn = jest.fn().mockResolvedValue([]);
-    getDataSourceSrvMock.mockReturnValue(
-      createMockDataSourceSrv({
-        get: jest.fn().mockResolvedValue({ getDrilldownsApplicability: applicabilityFn }),
-        getInstanceSettings: jest.fn(),
-      })
-    );
+    mockDataSourceInstance({ getDrilldownsApplicability: applicabilityFn });
 
-    const { queryRunner, adhocFiltersVariable, groupByVariable } = buildScene({
+    const { queryRunner, adhocFiltersVariable } = buildScene({
       datasourceUid: 'ds-query',
       filtersDatasourceUid: 'ds-other',
-      groupByDatasourceUid: 'ds-other',
     });
 
-    const result = await getDrilldownApplicability(queryRunner, adhocFiltersVariable, groupByVariable);
+    const result = await getDrilldownApplicability(queryRunner, adhocFiltersVariable);
 
     expect(result).toBeUndefined();
     expect(applicabilityFn).not.toHaveBeenCalled();
   });
 
-  it('returns applicability data when datasource and variables align', async () => {
+  it('returns applicability data with both filters and groupBy keys from AdHocFiltersVariable', async () => {
     const applicability: DrilldownsApplicability[] = [{ key: 'region', applicable: true }];
     const getApplicability = jest.fn().mockResolvedValue(applicability);
-    getDataSourceSrvMock.mockReturnValue(
-      createMockDataSourceSrv({
-        get: jest.fn().mockResolvedValue({ getDrilldownsApplicability: getApplicability }),
-        getInstanceSettings: jest.fn(),
-      })
-    );
+    mockDataSourceInstance({ getDrilldownsApplicability: getApplicability });
 
-    const { queryRunner, adhocFiltersVariable, groupByVariable } = buildScene({
+    const { queryRunner, adhocFiltersVariable } = buildScene({
       datasourceUid: 'ds-apply',
       filtersDatasourceUid: 'ds-apply',
-      groupByDatasourceUid: 'ds-apply',
-      groupValues: ['region', 'instance'],
+      groupByKeys: ['region', 'instance'],
     });
 
-    const result = await getDrilldownApplicability(queryRunner, adhocFiltersVariable, groupByVariable);
+    const result = await getDrilldownApplicability(queryRunner, adhocFiltersVariable);
 
     expect(getApplicability).toHaveBeenCalledTimes(1);
     const payload = getApplicability.mock.calls[0][0];
     expect(payload.groupByKeys).toEqual(['region', 'instance']);
     expect(payload.filters).toEqual([]);
-    expect(payload.queries).toBe(queryRunner.state.data?.request?.targets);
+    expect(payload.queries).toBe(queryRunner.state.queries);
     expect(payload.timeRange).toBeDefined();
     expect(result).toBe(applicability);
   });
@@ -172,16 +141,14 @@ describe('getDrilldownApplicability', () => {
 
 interface BuildSceneOptions {
   datasourceUid?: string;
-  groupByDatasourceUid?: string;
   filtersDatasourceUid?: string;
-  groupValues?: Array<string | number>;
+  groupByKeys?: string[];
 }
 
 function buildScene({
   datasourceUid = 'ds-1',
-  groupByDatasourceUid = datasourceUid,
   filtersDatasourceUid = datasourceUid,
-  groupValues = ['groupBy'],
+  groupByKeys = ['groupBy'],
 }: BuildSceneOptions = {}) {
   const subHeader = new VizPanelSubHeader({});
 
@@ -190,22 +157,20 @@ function buildScene({
     queries: [{ refId: 'A', datasource: { uid: datasourceUid } }],
   });
 
+  const groupByFilters = groupByKeys.map((key) => ({
+    key,
+    operator: GROUP_BY_OPERATOR,
+    value: '',
+    condition: '',
+  }));
+
   const adhocFiltersVariable = new AdHocFiltersVariable({
     name: 'adhoc',
     label: 'adhoc',
-    filters: [],
+    filters: groupByFilters,
     datasource: { uid: filtersDatasourceUid },
     applicabilityEnabled: true,
-  });
-
-  const groupByVariable = new GroupByVariable({
-    name: 'group',
-    label: 'group',
-    value: groupValues,
-    text: groupValues.map((val) => String(val)),
-    options: [],
-    applicabilityEnabled: true,
-    datasource: { uid: groupByDatasourceUid },
+    enableGroupBy: true,
   });
 
   const dataProvider = new SceneDataTransformer({
@@ -227,10 +192,10 @@ function buildScene({
 
   new DashboardScene({
     $variables: new SceneVariableSet({
-      variables: [groupByVariable, adhocFiltersVariable],
+      variables: [adhocFiltersVariable],
     }),
     body: DefaultGridLayoutManager.fromVizPanels([panel]),
   });
 
-  return { queryRunner, adhocFiltersVariable, groupByVariable };
+  return { queryRunner, adhocFiltersVariable };
 }

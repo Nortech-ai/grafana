@@ -1,33 +1,41 @@
 import { css } from '@emotion/css';
-import { DragDropContext, DropResult, Droppable } from '@hello-pangea/dnd';
+import { DragDropContext, type DropResult, Droppable } from '@hello-pangea/dnd';
+import { throttle } from 'lodash';
 import { useCallback, useMemo, useState } from 'react';
 
-import { DataTransformerConfig, GrafanaTheme2, PanelData } from '@grafana/data';
+import { type DataTransformerConfig, type GrafanaTheme2, type PanelData } from '@grafana/data';
 import { selectors } from '@grafana/e2e-selectors';
 import { Trans, t } from '@grafana/i18n';
+import { reportInteraction } from '@grafana/runtime';
 import {
-  SceneObjectBase,
-  SceneComponentProps,
+  type SceneComponentProps,
   SceneDataTransformer,
-  SceneQueryRunner,
-  SceneObjectRef,
-  VizPanel,
-  SceneObjectState,
+  SceneObjectBase,
+  type SceneObjectRef,
+  type SceneObjectState,
+  type SceneQueryRunner,
+  type VizPanel,
 } from '@grafana/scenes';
 import { Button, ButtonGroup, ConfirmModal, Tab, useStyles2 } from '@grafana/ui';
 import { TransformationOperationRows } from 'app/features/dashboard/components/TransformationsEditor/TransformationOperationRows';
 import { ExpressionQueryType } from 'app/features/expressions/types';
 
-import { getQueryRunnerFor } from '../../utils/utils';
+import { getQueryRunnerFor } from '../../utils/getQueryRunnerFor';
+import { TRANSFORMATION_EDIT_INTERACTION_THROTTLE_TIME } from '../PanelEditNext/constants';
 
 import { EmptyTransformationsMessage } from './EmptyTransformationsMessage';
 import { PanelDataPane } from './PanelDataPane';
 import { PanelDataQueriesTab } from './PanelDataQueriesTab';
 import { TransformationsDrawer } from './TransformationsDrawer';
-import { PanelDataPaneTab, TabId, PanelDataTabHeaderProps } from './types';
-import { findSqlExpression, scrollToQueryRow } from './utils';
+import { type PanelDataPaneTab, type PanelDataTabHeaderProps, TabId } from './types';
 
-const SET_TIMEOUT = 750;
+const reportTransformationEditInteraction = throttle((context: string, type: string) => {
+  reportInteraction('grafana_panel_transformations_clicked', {
+    context,
+    type,
+    action: 'edit',
+  });
+}, TRANSFORMATION_EDIT_INTERACTION_THROTTLE_TIME);
 
 interface PanelDataTransformationsTabState extends SceneObjectState {
   panelRef: SceneObjectRef<VizPanel>;
@@ -100,25 +108,13 @@ export function PanelDataTransformationsTabRendered({ model }: SceneComponentPro
       return;
     }
 
-    const queries = queriesTab.getQueries();
-    const existingSqlQuery = findSqlExpression(queries);
+    // Always create a new SQL expression (it will be added to the end of the queries array)
+    const refId = queriesTab.onAddExpressionOfType(ExpressionQueryType.sql);
 
-    if (!existingSqlQuery) {
-      // Create new SQL expression
-      queriesTab.onAddExpressionOfType(ExpressionQueryType.sql);
-    }
-
-    // Navigate to the Queries tab
+    // Navigate to the Queries tab. The tab renders asynchronously (datasource loading),
+    // so the new query row scrolls itself into view once it appears, driven by this state.
     parent.onChangeTab(queriesTab);
-
-    // Scroll to SQL query after tab renders
-    setTimeout(() => {
-      // If SQL already existed, use it; otherwise find the newly created one
-      const targetRefId = existingSqlQuery?.refId || findSqlExpression(queriesTab.getQueries())?.refId;
-      if (targetRefId) {
-        scrollToQueryRow(targetRefId);
-      }
-    }, SET_TIMEOUT);
+    queriesTab.setState({ scrollToRefId: refId });
   }, [model]);
 
   const onAddTransformation = useCallback(
@@ -154,6 +150,9 @@ export function PanelDataTransformationsTabRendered({ model }: SceneComponentPro
           onShowPicker={openDrawer}
           onGoToQueries={onGoToQueries}
           onAddTransformation={onAddTransformation}
+          data={sourceData.data.series}
+          datasourceUid={sourceData.datasource?.uid}
+          queries={sourceData.queries}
         />
         {transformationsDrawer}
       </>
@@ -198,6 +197,10 @@ export function PanelDataTransformationsTabRendered({ model }: SceneComponentPro
         )}
         confirmText={t('dashboard-scene.panel-data-transformations-tab-rendered.confirmText-delete-all', 'Delete all')}
         onConfirm={() => {
+          reportInteraction('grafana_panel_transformations_clicked', {
+            context: 'transformations_list',
+            action: 'delete_all',
+          });
           model.onChangeTransformations([]);
           setConfirmModalOpen(false);
         }}
@@ -241,11 +244,23 @@ function TransformationsEditor({ transformations, model, data }: TransformationE
             <div ref={provided.innerRef} {...provided.droppableProps}>
               <TransformationOperationRows
                 onChange={(index, transformation) => {
+                  if (transformation?.id) {
+                    reportTransformationEditInteraction('transformations_list', transformation.id);
+                  }
                   const newTransformations = transformations.slice();
                   newTransformations[index] = transformation;
                   model.onChangeTransformations(newTransformations);
                 }}
                 onRemove={(index) => {
+                  const removed = transformations[index];
+                  if (removed?.id) {
+                    reportInteraction('grafana_panel_transformations_clicked', {
+                      context: 'transformations_list',
+                      type: removed.id,
+                      action: 'delete',
+                      total_transformations: transformations.length - 1,
+                    });
+                  }
                   const newTransformations = transformations.slice();
                   newTransformations.splice(index, 1);
                   model.onChangeTransformations(newTransformations);

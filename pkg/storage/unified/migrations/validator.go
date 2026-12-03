@@ -3,12 +3,15 @@ package migrations
 import (
 	"context"
 	"fmt"
+	"slices"
+
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/grafana/grafana/pkg/infra/log"
 	"github.com/grafana/grafana/pkg/services/sqlstore/migrator"
+	"github.com/grafana/grafana/pkg/storage/unified/resource"
 	"github.com/grafana/grafana/pkg/storage/unified/resourcepb"
 	"github.com/grafana/grafana/pkg/util/xorm"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 func filterResponse(response *resourcepb.BulkResponse, resources []schema.GroupResource) *resourcepb.BulkResponse {
@@ -53,28 +56,25 @@ func filterResponse(response *resourcepb.BulkResponse, resources []schema.GroupR
 }
 
 type CountValidator struct {
-	name        string
-	client      resourcepb.ResourceIndexClient
-	resource    schema.GroupResource
-	table       string
-	whereClause string
-	driverName  string
+	name       string
+	client     resourcepb.ResourceIndexClient
+	resource   schema.GroupResource
+	opts       CountValidationOptions
+	driverName string
 }
 
-func NewCountValidator(
+func newCountValidator(
 	client resourcepb.ResourceIndexClient,
 	resource schema.GroupResource,
-	table string,
-	whereClause string,
+	opts CountValidationOptions,
 	driverName string,
 ) Validator {
 	return &CountValidator{
-		name:        "CountValidator",
-		client:      client,
-		resource:    resource,
-		table:       table,
-		whereClause: whereClause,
-		driverName:  driverName,
+		name:       "CountValidator",
+		client:     client,
+		resource:   resource,
+		opts:       opts,
+		driverName: driverName,
 	}
 }
 
@@ -119,9 +119,16 @@ func (v *CountValidator) Validate(ctx context.Context, sess *xorm.Session, respo
 		return fmt.Errorf("invalid namespace %s: %w", summary.Namespace, err)
 	}
 
-	legacyCount, err := sess.Table(v.table).Where(v.whereClause, orgID).Count()
+	counter := sess.Table(v.opts.Table).Where(v.opts.Where, orgID)
+	if v.opts.Join != nil {
+		counter = counter.Join("INNER", v.opts.Join.Table, v.opts.Join.On)
+	}
+	if v.opts.Distinct != "" {
+		counter = counter.Distinct(v.opts.Distinct)
+	}
+	legacyCount, err := counter.Count()
 	if err != nil {
-		return fmt.Errorf("failed to count %s: %w", v.table, err)
+		return fmt.Errorf("failed to count %s: %w", v.opts.Table, err)
 	}
 
 	var unifiedCount int64
@@ -140,7 +147,7 @@ func (v *CountValidator) Validate(ctx context.Context, sess *xorm.Session, respo
 			Namespace: summary.Namespace,
 			Kinds:     []string{fmt.Sprintf("%s/%s", summary.Group, summary.Resource)},
 		})
-		if err != nil {
+		if err := resource.ErrorFromResponse(statsResp.GetError(), err); err != nil {
 			return fmt.Errorf("failed to get stats for %s/%s in namespace %s: %w",
 				summary.Group, summary.Resource, summary.Namespace, err)
 		}
@@ -182,7 +189,7 @@ type FolderTreeValidator struct {
 	driverName string
 }
 
-func NewFolderTreeValidator(
+func newFolderTreeValidator(
 	client resourcepb.ResourceIndexClient,
 	resource schema.GroupResource,
 	driverName string,
@@ -326,48 +333,63 @@ func (v *FolderTreeValidator) buildLegacyFolderParentMap(sess *xorm.Session, org
 	return parentMap, nil
 }
 
+// A variable so tests can page over a handful of folders.
+var folderSearchPageSize int64 = 10000
+
 func (v *FolderTreeValidator) buildUnifiedFolderParentMap(ctx context.Context, namespace string, log log.Logger) (map[string]string, error) {
-	// Search for all folders in this namespace
-	searchResp, err := v.client.Search(ctx, &resourcepb.ResourceSearchRequest{
-		Options: &resourcepb.ListOptions{
-			Key: &resourcepb.ResourceKey{
-				Namespace: namespace,
-				Group:     v.resource.Group,
-				Resource:  v.resource.Resource,
-			},
-		},
-		Limit: 100000, // Large limit to get all folders
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to search folders in unified storage: %w", err)
-	}
-
-	if searchResp.Results == nil {
-		return make(map[string]string), nil
-	}
-
 	parentMap := make(map[string]string)
-	for _, row := range searchResp.Results.Rows {
-		if row.Key == nil {
-			continue
+
+	// Paging with the cursor of the last row read, rather than with an offset,
+	// because a folder created or deleted while we page shifts every offset after
+	// it and would hide or duplicate folders.
+	var cursor []string
+	for page := 1; ; page++ {
+		searchResp, err := v.client.Search(ctx, &resourcepb.ResourceSearchRequest{
+			Options: &resourcepb.ListOptions{
+				Key: &resourcepb.ResourceKey{
+					Namespace: namespace,
+					Group:     v.resource.Group,
+					Resource:  v.resource.Resource,
+				},
+			},
+			Limit:        folderSearchPageSize,
+			SearchAfter:  cursor,
+			Fields:       []string{resource.SEARCH_FIELD_FOLDER},
+			ResultFormat: resourcepb.ResourceSearchRequest_FIELD_VALUES,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to search folders in unified storage (page %d): %w", page, err)
+		}
+		if searchResp == nil {
+			return nil, fmt.Errorf("failed to search folders in unified storage (page %d): empty response", page)
+		}
+		if searchResp.GetError() != nil {
+			return nil, fmt.Errorf("failed to search folders in unified storage (page %d): %w", page, resource.StatusError(searchResp.GetError()))
 		}
 
-		folderUID := row.Key.Name
-		parentUID := ""
-
-		folderColIdx := -1
-		for i, col := range searchResp.Results.Columns {
-			if col.Name == "folder" {
-				folderColIdx = i
-				break
-			}
+		rows, err := decodeFolderRows(searchResp)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode folders from unified storage (page %d): %w", page, err)
+		}
+		for _, row := range rows {
+			parentMap[row.name] = row.parent
 		}
 
-		if folderColIdx >= 0 && folderColIdx < len(row.Cells) {
-			parentUID = string(row.Cells[folderColIdx])
+		// Only a full page can be followed by another one.
+		if int64(len(rows)) < folderSearchPageSize {
+			break
 		}
 
-		parentMap[folderUID] = parentUID
+		next := rows[len(rows)-1].cursor
+		// Without a usable cursor the next request would repeat this page forever,
+		// and the map built so far may be missing folders.
+		if len(next) == 0 {
+			return nil, fmt.Errorf("failed to page folders in unified storage: page %d of %d folders carries no pagination cursor", page, len(rows))
+		}
+		if slices.Equal(next, cursor) {
+			return nil, fmt.Errorf("failed to page folders in unified storage: page %d did not move past cursor %v", page, cursor)
+		}
+		cursor = next
 	}
 
 	log.Debug("Built unified folder parent map",
@@ -375,6 +397,79 @@ func (v *FolderTreeValidator) buildUnifiedFolderParentMap(ctx context.Context, n
 		"namespace", namespace)
 
 	return parentMap, nil
+}
+
+type unifiedFolderRow struct {
+	name   string
+	parent string
+	// Sort values of this row, passed back as SearchAfter to continue paging.
+	cursor []string
+}
+
+func decodeFolderRows(response *resourcepb.ResourceSearchResponse) ([]unifiedFolderRow, error) {
+	if response == nil {
+		return nil, nil
+	}
+
+	switch response.GetResultFormat() {
+	case resourcepb.ResourceSearchRequest_UNSPECIFIED, resourcepb.ResourceSearchRequest_RESOURCE_TABLE:
+		table := response.GetResults()
+		if table == nil {
+			return nil, nil
+		}
+		folderColumn := -1
+		for i, column := range table.GetColumns() {
+			if column.GetName() == resource.SEARCH_FIELD_FOLDER {
+				folderColumn = i
+				break
+			}
+		}
+		rows := make([]unifiedFolderRow, 0, len(table.GetRows()))
+		for i, row := range table.GetRows() {
+			if row == nil || row.GetKey() == nil {
+				return nil, fmt.Errorf("row %d has no key", i)
+			}
+			parentUID := ""
+			if folderColumn >= 0 && folderColumn < len(row.GetCells()) {
+				parentUID = string(row.GetCells()[folderColumn])
+			}
+			rows = append(rows, unifiedFolderRow{
+				name:   row.GetKey().GetName(),
+				parent: parentUID,
+				cursor: row.GetSortFields(),
+			})
+		}
+		return rows, nil
+
+	case resourcepb.ResourceSearchRequest_FIELD_VALUES:
+		rows := make([]unifiedFolderRow, 0, len(response.GetRows()))
+		for i, row := range response.GetRows() {
+			if row == nil || row.GetKey() == nil {
+				return nil, fmt.Errorf("row %d has no key", i)
+			}
+			values, err := resource.DecodeSearchValues(response.GetFields(), row)
+			if err != nil {
+				return nil, fmt.Errorf("row %d: %w", i, err)
+			}
+			parentUID := ""
+			if value, ok := values[resource.SEARCH_FIELD_FOLDER]; ok {
+				var valid bool
+				parentUID, valid = value.(string)
+				if !valid {
+					return nil, fmt.Errorf("row %d field %q is not a string", i, resource.SEARCH_FIELD_FOLDER)
+				}
+			}
+			rows = append(rows, unifiedFolderRow{
+				name:   row.GetKey().GetName(),
+				parent: parentUID,
+				cursor: row.GetSortFields(),
+			})
+		}
+		return rows, nil
+
+	default:
+		return nil, fmt.Errorf("unsupported search result format %d", response.GetResultFormat())
+	}
 }
 
 func (v *FolderTreeValidator) buildUnifiedFolderParentMapSQLite(sess *xorm.Session, namespace string, log log.Logger) (map[string]string, error) {
@@ -402,4 +497,37 @@ func (v *FolderTreeValidator) buildUnifiedFolderParentMapSQLite(sess *xorm.Sessi
 		"namespace", namespace)
 
 	return parentMap, nil
+}
+
+// CountValidationJoin configures an optional INNER JOIN for the legacy count query.
+// Use []string{"tablename", "alias"} as Table to get dialect-correct quoting from xorm.
+type CountValidationJoin struct {
+	Table any    // passed directly to xorm Join(); use []string{"table", "alias"} for quoting
+	On    string // JOIN condition, may use the alias
+}
+
+type CountValidationOptions struct {
+	Table string
+	// includes org_id
+	Where    string
+	Distinct string
+	// Join optionally adds an INNER JOIN so the legacy count matches exactly what the
+	// migrator processes (e.g. excluding orphaned rows whose foreign key was deleted).
+	Join *CountValidationJoin
+}
+
+// CountValidation creates a ValidatorFactory for count-based validation.
+// It compares the count of resources in the legacy table with unified storage.
+func CountValidation(resource schema.GroupResource, opts CountValidationOptions) ValidatorFactory {
+	return func(client resourcepb.ResourceIndexClient, driverName string) Validator {
+		return newCountValidator(client, resource, opts, driverName)
+	}
+}
+
+// FolderTreeValidation creates a ValidatorFactory for folder tree structure validation.
+// It validates that folder parent relationships are preserved after migration.
+func FolderTreeValidation(resource schema.GroupResource) ValidatorFactory {
+	return func(client resourcepb.ResourceIndexClient, driverName string) Validator {
+		return newFolderTreeValidator(client, resource, driverName)
+	}
 }

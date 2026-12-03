@@ -1,6 +1,8 @@
 package frontend
 
 import (
+	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -8,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/ini.v1"
 
 	"github.com/grafana/grafana/pkg/setting"
 	"github.com/grafana/grafana/pkg/web"
@@ -20,60 +23,75 @@ func setupTestWebAssets(tb testing.TB) string {
 	publicDir := tb.TempDir()
 	tb.Cleanup(func() { _ = os.RemoveAll(publicDir) })
 
+	writeTestWebAssets(tb, publicDir, "build")
+
+	return publicDir
+}
+
+// writeTestWebAssets writes a manifest and boot script under the given build directory.
+// The asset URLs show which manifest was read.
+func writeTestWebAssets(tb testing.TB, publicDir string, dir string) {
+	tb.Helper()
+
 	// Create build directory
-	buildDir := filepath.Join(publicDir, "build")
+	buildDir := filepath.Join(publicDir, dir)
 	err := os.MkdirAll(buildDir, 0750)
 	require.NoError(tb, err)
 
 	// Create test assets manifest
-	manifest := `{
+	urlPrefix := "public/" + dir
+
+	manifest := fmt.Sprintf(`{
 		"entrypoints": {
+			"esModule": true,
 			"app": {
 				"assets": {
 					"js": [
-						"public/build/runtime.js",
-						"public/build/app.js"
+						"%[1]s/runtime.js",
+						"%[1]s/app.js"
 					],
-					"css": ["public/build/grafana.app.css"]
+					"css": ["%[1]s/grafana.app.css"]
 				}
 			},
 			"swagger": {
 				"assets": {
-					"js": ["public/build/runtime.js", "public/build/swagger.js"],
-					"css": ["public/build/grafana.swagger.css"]
+					"js": ["%[1]s/runtime.js", "%[1]s/swagger.js"],
+					"css": ["%[1]s/grafana.swagger.css"]
 				}
 			},
 			"dark": {
 				"assets": {
-					"css": ["public/build/grafana.dark.css"]
+					"css": ["%[1]s/grafana.dark.css"]
 				}
 			},
 			"light": {
 				"assets": {
-					"css": ["public/build/grafana.light.css"]
+					"css": ["%[1]s/grafana.light.css"]
 				}
 			}
 		},
 		"runtime.js": {
-			"src": "public/build/runtime.js",
+			"src": "%[1]s/runtime.js",
 			"integrity": "sha256-test123"
 		},
 		"app.js": {
-			"src": "public/build/app.js",
+			"src": "%[1]s/app.js",
 			"integrity": "sha256-test456"
 		}
-	}`
+	}`, urlPrefix)
 
 	err = os.WriteFile(filepath.Join(buildDir, "assets-manifest.json"), []byte(manifest), 0644)
 	require.NoError(tb, err)
 
-	return publicDir
+	err = os.WriteFile(filepath.Join(buildDir, "boot.js"), []byte("// test boot stub for "+dir), 0644)
+	require.NoError(tb, err)
 }
 
 func TestFrontendService_WebAssets(t *testing.T) {
 	t.Run("should serve index with proper assets", func(t *testing.T) {
 		publicDir := setupTestWebAssets(t)
 		cfg := &setting.Cfg{
+			Raw:            ini.Empty(),
 			HTTPPort:       "3000",
 			StaticRootPath: publicDir,
 			Env:            setting.Dev, // needs to be dev to bypass the cache
@@ -96,7 +114,126 @@ func TestFrontendService_WebAssets(t *testing.T) {
 
 		// The response should contain references to the assets
 		body := recorder.Body.String()
-		assert.Contains(t, body, "src=\"public/build/runtime.js\" type=\"text/javascript\"")
-		assert.Contains(t, body, "src=\"public/build/app.js\" type=\"text/javascript\"")
+		assert.Contains(t, body, "src=\"public/build/runtime.js\"")
+		assert.Contains(t, body, "src=\"public/build/app.js\"")
+		assert.Contains(t, body, "type=\"module\"")
+		assert.Contains(t, body, "// test boot stub for build")
+		// Static images are copied into the build directory, so they move with it.
+		assert.Contains(t, body, "href=\"public/build/img/fav32.png\"")
+	})
+
+	t.Run("should render Nortech branding before the app boots", func(t *testing.T) {
+		t.Setenv("NORTECH_NAME", "Nortech Test")
+		t.Setenv("NORTECH_ICON_URL", "/customer/icon.png")
+		t.Setenv("NORTECH_FONT_URL", "/customer/font.woff2")
+		cfg := &setting.Cfg{Raw: ini.Empty(), StaticRootPath: setupTestWebAssets(t), Env: setting.Dev}
+		service := createTestService(t, cfg)
+		mux := web.New()
+		service.addMiddlewares(mux)
+		service.registerRoutes(mux)
+
+		recorder := httptest.NewRecorder()
+		mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/", nil))
+		require.Equal(t, http.StatusOK, recorder.Code)
+		body := recorder.Body.String()
+		assert.Contains(t, body, "<title>Nortech Test</title>")
+		assert.Contains(t, body, `href="/customer/icon.png"`)
+		assert.Contains(t, body, `url('/customer/font.woff2')`)
+		assert.Contains(t, body, `"iconUrl":"/customer/icon.png"`)
+	})
+
+	t.Run("should serve the preview build when the preview cookie is set", func(t *testing.T) {
+		const folder = "pr_grafana_123456"
+		bucket := newPreviewBucketServer(t, folder)
+		mux := setupPreviewTestMux(t, bucket.URL+"/")
+		previewURL := bucket.URL + "/" + folder + "/"
+
+		req := newPreviewRequest("/")
+		req.AddCookie(&http.Cookie{Name: previewAssetsCookieName, Value: folder})
+		recorder := httptest.NewRecorder()
+		mux.ServeHTTP(recorder, req)
+		require.Equal(t, http.StatusOK, recorder.Code)
+
+		body := recorder.Body.String()
+		assert.Contains(t, body, "window.__grafanaPreviewAssets = '"+folder+"'")
+		assert.Contains(t, body, previewURL+"public/build/runtime.preview.js")
+		assert.Contains(t, body, previewURL+"public/build/app.preview.js")
+		assert.Contains(t, body, previewURL+"public/build/grafana.app.preview.css")
+		assert.Contains(t, body, `integrity="sha256-preview-runtime"`)
+		assert.Contains(t, body, `integrity="sha256-preview-app"`)
+		assert.Contains(t, body, `type="module"`)
+		assert.Contains(t, body, "// test boot stub for build")
+	})
+
+	t.Run("should fall back to default assets when the preview build cannot be loaded", func(t *testing.T) {
+		bucket := httptest.NewServer(http.NotFoundHandler())
+		t.Cleanup(bucket.Close)
+		mux := setupPreviewTestMux(t, bucket.URL+"/")
+
+		req := newPreviewRequest("/")
+		req.AddCookie(&http.Cookie{Name: previewAssetsCookieName, Value: "pr_grafana_does_not_exist"})
+		recorder := httptest.NewRecorder()
+		mux.ServeHTTP(recorder, req)
+
+		assert.Equal(t, 200, recorder.Code)
+		body := recorder.Body.String()
+		assert.Contains(t, body, "src=\"public/build/runtime.js\"")
+		assert.Contains(t, body, "href=\"public/build/img/fav32.png\"")
+		assert.NotContains(t, body, "window.__grafanaPreviewAssets")
+	})
+
+	t.Run("should ignore the preview cookie for a namespace that has not opted in", func(t *testing.T) {
+		const folder = "pr_grafana_123456"
+		bucket := newPreviewBucketServer(t, folder)
+		mux := setupPreviewTestMux(t, bucket.URL+"/")
+
+		req := httptest.NewRequest("GET", "/", nil)
+		req.Header.Set("baggage", "namespace=stacks-other")
+		req.AddCookie(&http.Cookie{Name: previewAssetsCookieName, Value: folder})
+		recorder := httptest.NewRecorder()
+		mux.ServeHTTP(recorder, req)
+
+		assert.Equal(t, 200, recorder.Code)
+		body := recorder.Body.String()
+		assert.Contains(t, body, "src=\"public/build/runtime.js\"")
+		assert.NotContains(t, body, "window.__grafanaPreviewAssets")
+	})
+
+	t.Run("should ignore the preview cookie when the feature is disabled", func(t *testing.T) {
+		publicDir := setupTestWebAssets(t)
+		cfg := &setting.Cfg{
+			Raw:            ini.Empty(),
+			HTTPPort:       "3000",
+			StaticRootPath: publicDir,
+			Env:            setting.Dev,
+		}
+		service := createTestService(t, cfg)
+
+		mux := web.New()
+		service.addMiddlewares(mux)
+		service.registerRoutes(mux)
+
+		req := httptest.NewRequest("GET", "/", nil)
+		req.AddCookie(&http.Cookie{Name: previewAssetsCookieName, Value: "pr_grafana_123456"})
+		recorder := httptest.NewRecorder()
+		mux.ServeHTTP(recorder, req)
+
+		assert.Equal(t, 200, recorder.Code)
+		body := recorder.Body.String()
+		assert.Contains(t, body, "src=\"public/build/runtime.js\"")
+		assert.NotContains(t, body, "window.__grafanaPreviewAssets")
+	})
+
+	t.Run("should fail to start without a boot script", func(t *testing.T) {
+		publicDir := t.TempDir()
+		cfg := &setting.Cfg{
+			Raw:            ini.Empty(),
+			HTTPPort:       "3000",
+			StaticRootPath: publicDir,
+			Env:            setting.Dev,
+		}
+
+		_, err := newTestService(cfg)
+		require.ErrorContains(t, err, "no boot script found")
 	})
 }

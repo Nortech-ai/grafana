@@ -2,11 +2,12 @@ import { useEffect, useState } from 'react';
 
 import { rangeUtil } from '@grafana/data';
 
-import { AzureMonitorResource } from '../../dataquery.gen';
-import Datasource from '../../datasource';
+import { multiResourceCompatibleTypes } from '../../azureMetadata/resourceTypes';
+import { type AzureMonitorResource } from '../../dataquery.gen';
+import type Datasource from '../../datasource';
 import TimegrainConverter from '../../time_grain_converter';
-import { AzureMonitorQuery } from '../../types/query';
-import { AzureMonitorErrorish, AzureMonitorOption } from '../../types/types';
+import { type AzureMonitorQuery } from '../../types/query';
+import { type AzureMonitorErrorish, type AzureMonitorOption } from '../../types/types';
 import { toOption } from '../../utils/common';
 import { useAsyncState } from '../../utils/useAsyncState';
 
@@ -50,10 +51,18 @@ const getResourceGroupAndName = (resources?: AzureMonitorResource[]) => {
   };
 };
 
+// usesSubscriptionScope reports whether metadata for the selection comes from the subscription-level
+// metricdefinitions endpoint. Azure rejects that endpoint for types that aren't multi-resource compatible,
+// which a selection saved with the batch API enabled can include, so those are looked up via the first
+// resource instead, as the batch API does.
+const usesSubscriptionScope = (resources?: AzureMonitorResource[], metricNamespace?: string) =>
+  (resources?.length ?? 0) > 1 && (multiResourceCompatibleTypes[metricNamespace?.toLocaleLowerCase() ?? ''] ?? false);
+
 export const useMetricNamespaces: DataHook = (query, datasource, onChange, setError) => {
   const { subscription } = query;
   const { metricNamespace, resources } = query.azureMonitor ?? {};
   const { resourceGroup, resourceName } = getResourceGroupAndName(resources);
+  const batchAPIEnabled = datasource.azureMonitorDatasource.batchAPIEnabled;
 
   const metricNamespaces = useAsyncState(
     async () => {
@@ -68,7 +77,13 @@ export const useMetricNamespaces: DataHook = (query, datasource, onChange, setEr
           resourceGroup,
           resourceName,
         },
-        false
+        false,
+        undefined,
+        false,
+        // The batch API can't query custom metric namespaces, so exclude them from the
+        // options when it's enabled. Guest OS / WAD namespaces are filtered separately by
+        // the editor (they're detectable by name prefix).
+        batchAPIEnabled
       );
       const options = formatOptions(results, metricNamespace);
 
@@ -80,7 +95,7 @@ export const useMetricNamespaces: DataHook = (query, datasource, onChange, setEr
       return options;
     },
     setError,
-    [subscription, metricNamespace, resourceGroup, resourceName]
+    [subscription, metricNamespace, resourceGroup, resourceName, batchAPIEnabled]
   );
 
   return metricNamespaces;
@@ -90,12 +105,16 @@ export const useMetricNames: DataHook = (query, datasource, onChange, setError) 
   const { subscription } = query;
   const { metricNamespace, metricName, resources, customNamespace } = query.azureMonitor ?? {};
   const { resourceGroup, resourceName } = getResourceGroupAndName(resources);
-  const multipleResources = (resources && resources.length > 1) ?? false;
+  const multipleResources = usesSubscriptionScope(resources, metricNamespace);
   const region = query.azureMonitor?.region ?? '';
+  const batchAPIEnabled = datasource.azureMonitorDatasource.batchAPIEnabled;
 
   return useAsyncState(
     async () => {
       if (!subscription || !metricNamespace || !resourceGroup || !resourceName) {
+        return;
+      }
+      if (!batchAPIEnabled && multipleResources && !region) {
         return;
       }
       const results = await datasource.azureMonitorDatasource.getMetricNames(
@@ -114,7 +133,16 @@ export const useMetricNames: DataHook = (query, datasource, onChange, setError) 
       return options;
     },
     setError,
-    [subscription, resourceGroup, resourceName, metricNamespace, customNamespace, multipleResources]
+    [
+      subscription,
+      resourceGroup,
+      resourceName,
+      metricNamespace,
+      customNamespace,
+      multipleResources,
+      region,
+      batchAPIEnabled,
+    ]
   );
 };
 
@@ -133,11 +161,18 @@ export const useMetricMetadata = (query: AzureMonitorQuery, datasource: Datasour
   const { resources, metricNamespace, metricName, aggregation, timeGrain, customNamespace, region } =
     query.azureMonitor ?? {};
   const { resourceGroup, resourceName } = getResourceGroupAndName(resources);
-  const multipleResources = (resources && resources.length > 1) ?? false;
+  const multipleResources = usesSubscriptionScope(resources, metricNamespace);
+  const batchAPIEnabled = datasource.azureMonitorDatasource.batchAPIEnabled;
 
   // Fetch new metric metadata when the fields change
   useEffect(() => {
     if (!subscription || !resourceGroup || !resourceName || !metricNamespace || !metricName) {
+      setMetricMetadata(defaultMetricMetadata);
+      return;
+    }
+    // Mirror useMetricNames: with the batch API off, a multi-resource selection needs a region.
+    // Skip fetching metadata too, otherwise aggregations/dimensions show while the metric list is empty.
+    if (!batchAPIEnabled && multipleResources && !region) {
       setMetricMetadata(defaultMetricMetadata);
       return;
     }
@@ -173,25 +208,34 @@ export const useMetricMetadata = (query: AzureMonitorQuery, datasource: Datasour
     metricName,
     customNamespace,
     multipleResources,
+    batchAPIEnabled,
   ]);
 
   // Update the query state in response to the meta data changing
   useEffect(() => {
     const newAggregation = aggregation || metricMetadata.primaryAggType;
     const newTimeGrain = timeGrain || 'auto';
+    const newAllowedTimeGrainsMs = metricMetadata.timeGrains
+      .filter((timeGrain) => timeGrain.value !== 'auto')
+      .map((timeGrain) => rangeUtil.intervalToMs(TimegrainConverter.createKbnUnitFromISO8601Duration(timeGrain.value)));
 
-    if (newAggregation !== aggregation || newTimeGrain !== timeGrain) {
+    const currentAllowedTimeGrainsMs = query.azureMonitor?.allowedTimeGrainsMs ?? [];
+    // Only consider the time grains changed when we have actual metadata with non-empty time grains.
+    // An empty list means either metadata hasn't loaded yet or the metric has no grains reported —
+    // in either case we should not overwrite existing allowedTimeGrainsMs.
+    const allowedTimeGrainsChanged =
+      newAllowedTimeGrainsMs.length > 0 &&
+      (newAllowedTimeGrainsMs.length !== currentAllowedTimeGrainsMs.length ||
+        newAllowedTimeGrainsMs.some((v, i) => v !== currentAllowedTimeGrainsMs[i]));
+
+    if (newAggregation !== aggregation || newTimeGrain !== timeGrain || allowedTimeGrainsChanged) {
       onChange({
         ...query,
         azureMonitor: {
           ...query.azureMonitor,
           aggregation: newAggregation,
           timeGrain: newTimeGrain,
-          allowedTimeGrainsMs: metricMetadata.timeGrains
-            .filter((timeGrain) => timeGrain.value !== 'auto')
-            .map((timeGrain) =>
-              rangeUtil.intervalToMs(TimegrainConverter.createKbnUnitFromISO8601Duration(timeGrain.value))
-            ),
+          allowedTimeGrainsMs: newAllowedTimeGrainsMs,
         },
       });
     }

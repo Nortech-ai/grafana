@@ -1,18 +1,23 @@
-import { MemoryHistoryBuildOptions } from 'history';
-import { ComponentProps, ReactNode } from 'react';
+import { type MemoryHistoryBuildOptions } from 'history';
+import { HttpResponse, http } from 'msw';
+import { type ComponentProps, type ReactNode } from 'react';
 import { render, screen, userEvent, waitFor, waitForElementToBeRemoved, within } from 'test/test-utils';
 
 import { selectors } from '@grafana/e2e-selectors';
 import { MIMIR_DATASOURCE_UID } from 'app/features/alerting/unified/mocks/server/constants';
 import { flushMicrotasks } from 'app/features/alerting/unified/test/test-utils';
 import { K8sAnnotations } from 'app/features/alerting/unified/utils/k8s/constants';
-import { AlertManagerDataSourceJsonData, AlertManagerImplementation } from 'app/plugins/datasource/alertmanager/types';
+import {
+  type AlertManagerDataSourceJsonData,
+  AlertManagerImplementation,
+} from 'app/plugins/datasource/alertmanager/types';
 import { AccessControlAction } from 'app/types/accessControl';
 
 import { setupMswServer } from '../../mockApi';
 import { grantUserPermissions, mockDataSource } from '../../mocks';
 import { AlertmanagerProvider } from '../../state/AlertmanagerContext';
 import { setupDataSources } from '../../testSetup/datasources';
+import { KnownProvenance } from '../../types/knownProvenance';
 import { DataSourceType, GRAFANA_RULES_SOURCE_NAME } from '../../utils/datasource';
 
 import { ContactPoint } from './ContactPoint';
@@ -22,7 +27,7 @@ import setupMimirFlavoredServer from './mocks/mimirFlavoredServer';
 import setupVanillaAlertmanagerFlavoredServer, {
   VANILLA_ALERTMANAGER_DATASOURCE_UID,
 } from './mocks/vanillaAlertmanagerServer';
-import { ContactPointWithMetadata, ReceiverConfigWithMetadata, RouteReference } from './utils';
+import { type ContactPointWithMetadata, type ReceiverConfigWithMetadata, type RouteReference } from './utils';
 
 /**
  * There are lots of ways in which we test our pages and components. Here's my opinionated approach to testing them.
@@ -134,39 +139,39 @@ describe('contact points', () => {
       test('loads contact points tab', async () => {
         renderWithProvider(<ContactPointsPageContents />, { initialEntries: ['/?tab=contact_points'] });
 
-        expect(await screen.findByText(/create contact point/i)).toBeInTheDocument();
+        expect(await screen.findByText(/new contact point/i)).toBeInTheDocument();
       });
 
       test('loads templates tab', async () => {
         renderWithProvider(<ContactPointsPageContents />, { initialEntries: ['/?tab=templates'] });
 
-        expect(await screen.findByText(/add notification template/i)).toBeInTheDocument();
+        expect(await screen.findByText(/new notification template/i)).toBeInTheDocument();
       });
 
       test('defaults to contact points tab with invalid query param', async () => {
         renderWithProvider(<ContactPointsPageContents />, { initialEntries: ['/?tab=foo_bar'] });
 
-        expect(await screen.findByText(/create contact point/i)).toBeInTheDocument();
+        expect(await screen.findByText(/new contact point/i)).toBeInTheDocument();
       });
 
       test('defaults to contact points tab with no query param', async () => {
         renderWithProvider(<ContactPointsPageContents />);
 
-        expect(await screen.findByText(/create contact point/i)).toBeInTheDocument();
+        expect(await screen.findByText(/new contact point/i)).toBeInTheDocument();
       });
 
       test('defaults to contact points tab if user has only read permission', async () => {
         grantUserPermissions([AccessControlAction.AlertingReceiversRead]);
         renderWithProvider(<ContactPointsPageContents />);
 
-        expect(await screen.findByText(/create contact point/i)).toBeInTheDocument();
+        expect(await screen.findByText(/new contact point/i)).toBeInTheDocument();
       });
 
       test('defaults to contact points tab if user has only create permission', async () => {
         grantUserPermissions([AccessControlAction.AlertingReceiversCreate]);
         renderWithProvider(<ContactPointsPageContents />);
 
-        expect(await screen.findByText(/create contact point/i)).toBeInTheDocument();
+        expect(await screen.findByText(/new contact point/i)).toBeInTheDocument();
       });
     });
 
@@ -180,6 +185,18 @@ describe('contact points', () => {
         await screen.findByText(/create notification templates/i);
         expect(screen.queryByText(/^misconfigured$/i)).not.toBeInTheDocument();
       });
+    });
+
+    it('warns that legacy integrations are excluded when exporting all contact points', async () => {
+      server.use(http.get('/api/v1/provisioning/contact-points/export/', () => HttpResponse.text('')));
+      const user = userEvent.setup();
+
+      renderWithProvider(<ContactPointsPageContents />);
+      await waitForElementToBeRemoved(screen.queryByText('Loading...'));
+      await user.click(screen.getByRole('button', { name: 'export all' }));
+
+      expect(await screen.findByText('Legacy integrations are not included')).toBeInTheDocument();
+      expect(screen.getByText(/Contact points that contain only legacy integrations are omitted/)).toBeInTheDocument();
     });
 
     it('should show / hide loading states, have all actions enabled', async () => {
@@ -262,10 +279,7 @@ describe('contact points', () => {
       // check buttons in Notification Templates
       const notificationTemplatesTab = screen.getByRole('tab', { name: 'Notification Templates' });
       await user.click(notificationTemplatesTab);
-      expect(screen.getByRole('link', { name: 'Add notification template group' })).toHaveAttribute(
-        'aria-disabled',
-        'true'
-      );
+      expect(screen.getByRole('link', { name: 'New notification template' })).toHaveAttribute('aria-disabled', 'true');
     });
 
     it('allows deleting when not disabled', async () => {
@@ -305,7 +319,9 @@ describe('contact points', () => {
     });
 
     it('should disable buttons when provisioned', async () => {
-      const { user } = renderWithProvider(<ContactPoint contactPoint={{ ...basicContactPoint, provisioned: true }} />);
+      const { user } = renderWithProvider(
+        <ContactPoint contactPoint={{ ...basicContactPoint, provenance: KnownProvenance.File }} />
+      );
 
       expect(screen.getByText(/provisioned/i)).toBeInTheDocument();
 
@@ -335,7 +351,7 @@ describe('contact points', () => {
 
       const { user } = renderWithProvider(<ContactPoint contactPoint={{ ...basicContactPointInUse, policies }} />);
 
-      expect(screen.getByRole('link', { name: /1 notification policy/ })).toBeInTheDocument();
+      expect(screen.getByRole('link', { name: /1 notification policies/ })).toBeInTheDocument();
 
       const moreActions = screen.getByRole('button', { name: /More/ });
       await user.click(moreActions);
@@ -377,7 +393,7 @@ describe('contact points', () => {
     it('should be able to search', async () => {
       const { user } = renderWithProvider(<ContactPointsPageContents />);
 
-      const searchInput = await screen.findByRole('textbox', { name: 'search contact points' });
+      const searchInput = await screen.findByRole('textbox', { name: 'Search by name or type' });
       await user.type(searchInput, 'slack');
       expect(searchInput).toHaveValue('slack');
 
@@ -387,7 +403,7 @@ describe('contact points', () => {
       });
 
       // ⚠️ for some reason, the query params are preserved for all tests so don't forget to clear the input
-      const clearButton = screen.getByRole('button', { name: 'clear' });
+      const clearButton = screen.getByRole('button', { name: /clear/i });
       await user.click(clearButton);
       expect(searchInput).toHaveValue('');
     });
@@ -474,7 +490,7 @@ describe('contact points', () => {
       // check buttons in Notification Templates
       const notificationTemplatesTab = screen.getByRole('tab', { name: 'Notification Templates' });
       await user.click(notificationTemplatesTab);
-      expect(screen.queryByRole('link', { name: 'Add notification template group' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('link', { name: 'New notification template' })).not.toBeInTheDocument();
     });
   });
 
@@ -516,8 +532,8 @@ describe('contact points', () => {
     it('renders number of alert rules and policies and does not permit deletion', async () => {
       const { user } = renderWithProvider(<ContactPoint contactPoint={contactPointWithEverything} />);
 
-      expect(screen.getByText(/used by 3 alert rule/i)).toBeInTheDocument();
-      expect(screen.getByText(/used by 1 notification policy/i)).toBeInTheDocument();
+      expect(screen.getByText(/used by 3 alert rules/i)).toBeInTheDocument();
+      expect(screen.getByText(/used by 1 notification policies/i)).toBeInTheDocument();
 
       await clickMoreActionsButton(contactPointWithEverything.name);
       const deleteButton = screen.getByRole('menuitem', { name: /delete/i });
@@ -536,6 +552,8 @@ describe('contact points', () => {
         metadata: {
           annotations: {
             [K8sAnnotations.InUseRules]: '1',
+            // User has delete permission, but the contact point is still blocked by an in-use rule reference.
+            [K8sAnnotations.AccessDelete]: 'true',
           },
         },
       };
@@ -608,7 +626,7 @@ describe('contact points', () => {
 
       await user.click(await screen.findByRole('menuitem', { name: /manage permissions/i }));
 
-      const permissionsDialog = await screen.findByRole('dialog', { name: /drawer title manage permissions/i });
+      const permissionsDialog = await screen.findByRole('dialog', { name: /manage permissions/i });
 
       expect(permissionsDialog).toBeInTheDocument();
       expect(await screen.findByRole('table')).toBeInTheDocument();

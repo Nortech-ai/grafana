@@ -23,19 +23,19 @@ type Store interface {
 	SetAuthInfo(ctx context.Context, cmd *SetAuthInfoCommand) error
 	UpdateAuthInfo(ctx context.Context, cmd *UpdateAuthInfoCommand) error
 	DeleteUserAuthInfo(ctx context.Context, userID int64) error
+	DeleteAuthInfo(ctx context.Context, cmd *DeleteAuthInfoCommand) error
 }
 
 const (
 	// modules
-	PasswordAuthModule     = "password"
-	PasswordlessAuthModule = "passwordless"
-	APIKeyAuthModule       = "apikey"
-	SAMLAuthModule         = "auth.saml"
-	LDAPAuthModule         = "ldap"
-	AuthProxyAuthModule    = "authproxy"
-	JWTModule              = "jwt"
-	ExtendedJWTModule      = "extendedjwt"
-	RenderModule           = "render"
+	PasswordAuthModule  = "password"
+	APIKeyAuthModule    = "apikey"
+	SAMLAuthModule      = "auth.saml"
+	LDAPAuthModule      = "ldap"
+	AuthProxyAuthModule = "authproxy"
+	JWTModule           = "jwt"
+	ExtendedJWTModule   = "extendedjwt"
+	RenderModule        = "render"
 	// OAuth provider modules
 	AzureADAuthModule    = "oauth_azuread"
 	GoogleAuthModule     = "oauth_google"

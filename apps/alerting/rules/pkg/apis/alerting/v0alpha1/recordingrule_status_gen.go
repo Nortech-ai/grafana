@@ -2,6 +2,26 @@
 
 package v0alpha1
 
+import (
+	time "time"
+)
+
+// +k8s:openapi-gen=true
+type RecordingRuleRecordingRuleHealth string
+
+const (
+	RecordingRuleRecordingRuleHealthUnknown   RecordingRuleRecordingRuleHealth = "Unknown"
+	RecordingRuleRecordingRuleHealthRecording RecordingRuleRecordingRuleHealth = "Recording"
+	RecordingRuleRecordingRuleHealthPaused    RecordingRuleRecordingRuleHealth = "Paused"
+	RecordingRuleRecordingRuleHealthError     RecordingRuleRecordingRuleHealth = "Error"
+	RecordingRuleRecordingRuleHealthNoData    RecordingRuleRecordingRuleHealth = "NoData"
+)
+
+// OpenAPIModelName returns the OpenAPI model name for RecordingRuleRecordingRuleHealth.
+func (RecordingRuleRecordingRuleHealth) OpenAPIModelName() string {
+	return "com.github.grafana.grafana.apps.alerting.rules.pkg.apis.alerting.v0alpha1.RecordingRuleRecordingRuleHealth"
+}
+
 // +k8s:openapi-gen=true
 type RecordingRulestatusOperatorState struct {
 	// lastEvaluation is the ResourceVersion last evaluated
@@ -20,11 +40,21 @@ func NewRecordingRulestatusOperatorState() *RecordingRulestatusOperatorState {
 	return &RecordingRulestatusOperatorState{}
 }
 
+// OpenAPIModelName returns the OpenAPI model name for RecordingRulestatusOperatorState.
+func (RecordingRulestatusOperatorState) OpenAPIModelName() string {
+	return "com.github.grafana.grafana.apps.alerting.rules.pkg.apis.alerting.v0alpha1.RecordingRulestatusOperatorState"
+}
+
 // +k8s:openapi-gen=true
 type RecordingRuleStatus struct {
+	Health             *RecordingRuleRecordingRuleHealth `json:"health,omitempty"`
+	LastEvaluationTime *time.Time                        `json:"lastEvaluationTime,omitempty"`
+	// duration of the last evaluation in seconds
+	EvaluationDuration *float64 `json:"evaluationDuration,omitempty"`
 	// operatorStates is a map of operator ID to operator state evaluations.
 	// Any operator which consumes this kind SHOULD add its state evaluation information to this field.
 	OperatorStates map[string]RecordingRulestatusOperatorState `json:"operatorStates,omitempty"`
+	LastError      *string                                     `json:"lastError,omitempty"`
 	// additionalFields is reserved for future use
 	AdditionalFields map[string]interface{} `json:"additionalFields,omitempty"`
 }
@@ -32,6 +62,11 @@ type RecordingRuleStatus struct {
 // NewRecordingRuleStatus creates a new RecordingRuleStatus object.
 func NewRecordingRuleStatus() *RecordingRuleStatus {
 	return &RecordingRuleStatus{}
+}
+
+// OpenAPIModelName returns the OpenAPI model name for RecordingRuleStatus.
+func (RecordingRuleStatus) OpenAPIModelName() string {
+	return "com.github.grafana.grafana.apps.alerting.rules.pkg.apis.alerting.v0alpha1.RecordingRuleStatus"
 }
 
 // +k8s:openapi-gen=true
@@ -42,3 +77,8 @@ const (
 	RecordingRuleStatusOperatorStateStateInProgress RecordingRuleStatusOperatorStateState = "in_progress"
 	RecordingRuleStatusOperatorStateStateFailed     RecordingRuleStatusOperatorStateState = "failed"
 )
+
+// OpenAPIModelName returns the OpenAPI model name for RecordingRuleStatusOperatorStateState.
+func (RecordingRuleStatusOperatorStateState) OpenAPIModelName() string {
+	return "com.github.grafana.grafana.apps.alerting.rules.pkg.apis.alerting.v0alpha1.RecordingRuleStatusOperatorStateState"
+}

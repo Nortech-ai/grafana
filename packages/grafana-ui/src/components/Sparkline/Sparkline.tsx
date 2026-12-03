@@ -1,203 +1,96 @@
-import { isEqual } from 'lodash';
-import { PureComponent } from 'react';
-import { AlignedData, Range } from 'uplot';
+import React, { memo, useLayoutEffect, useMemo, useState } from 'react';
 
-import {
-  compareDataFrameStructures,
-  DataFrame,
-  Field,
-  FieldConfig,
-  FieldSparkline,
-  FieldType,
-  getFieldColorModeForField,
-  nullToValue,
-} from '@grafana/data';
-import {
-  AxisPlacement,
-  GraphDrawStyle,
-  GraphFieldConfig,
-  VisibilityMode,
-  ScaleDirection,
-  ScaleOrientation,
-} from '@grafana/schema';
+import { type FieldConfig, type FieldSparkline } from '@grafana/data';
+import { type GraphFieldConfig } from '@grafana/schema';
 
-import { Themeable2 } from '../../types/theme';
+import { type Themeable2 } from '../../types/theme';
+import { useStableCallback } from '../../utils/useStableCallback';
+import { Portal } from '../Portal/Portal';
+import { VizTooltipContainer } from '../VizTooltip/VizTooltipContainer';
 import { UPlotChart } from '../uPlot/Plot';
-import { UPlotConfigBuilder } from '../uPlot/config/UPlotConfigBuilder';
 import { preparePlotData2, getStackingGroups } from '../uPlot/utils';
 
-import { getYRange, preparePlotFrame } from './utils';
+import { prepareSeries, prepareConfig, type SparklineHoverInfo } from './utils';
+
+/** Hovered point emitted by `Sparkline`'s `onHover`; `null` on leave and unmount. */
+export interface SparklineHoverEvent {
+  index: number;
+  value: number;
+  /** `value` formatted via the y-field display processor. */
+  display: string;
+}
 
 export interface SparklineProps extends Themeable2 {
   width: number;
   height: number;
   config?: FieldConfig<GraphFieldConfig>;
   sparkline: FieldSparkline;
+  showHighlights?: boolean;
+  /** Render a built-in tooltip on hover. Enabling this (or `onHover`) enables the cursor. */
+  showTooltip?: boolean;
+  /** Emits the latest point at most once per animation frame; `null` immediately on leave/unmount. Enables the cursor. */
+  onHover?: (hover: SparklineHoverEvent | null) => void;
 }
 
-interface State {
-  data: AlignedData;
-  alignedDataFrame: DataFrame;
-  configBuilder: UPlotConfigBuilder;
-}
+export const Sparkline: React.FC<SparklineProps> = memo((props) => {
+  const { showTooltip, onHover, ...chartProps } = props;
+  return showTooltip || onHover ? <InteractiveSparkline {...props} /> : <SparklineChart {...chartProps} />;
+});
 
-const defaultConfig: GraphFieldConfig = {
-  drawStyle: GraphDrawStyle.Line,
-  showPoints: VisibilityMode.Auto,
-  axisPlacement: AxisPlacement.Hidden,
-  pointSize: 2,
+const InteractiveSparkline = (props: SparklineProps) => {
+  const { showTooltip, onHover, ...chartProps } = props;
+  const [tooltip, setTooltip] = useState<SparklineHoverInfo | null>(null);
+  const emitHover = useStableCallback((hover: SparklineHoverInfo | null) => {
+    onHover?.(hover ? { index: hover.index, value: hover.value, display: hover.display } : null);
+    if (showTooltip || hover == null) {
+      setTooltip(hover);
+    }
+  });
+
+  useLayoutEffect(() => {
+    if (!showTooltip) {
+      setTooltip(null);
+    }
+  }, [showTooltip]);
+
+  return (
+    <>
+      <SparklineChart {...chartProps} emitHover={emitHover} />
+      {showTooltip && tooltip && (
+        <Portal>
+          <VizTooltipContainer position={{ x: tooltip.left, y: tooltip.top }} offset={{ x: 10, y: 10 }}>
+            {tooltip.display}
+          </VizTooltipContainer>
+        </Portal>
+      )}
+    </>
+  );
 };
 
-/** @internal */
-export class Sparkline extends PureComponent<SparklineProps, State> {
-  constructor(props: SparklineProps) {
-    super(props);
-
-    const alignedDataFrame = preparePlotFrame(props.sparkline, props.config);
-
-    this.state = {
-      data: preparePlotData2(alignedDataFrame, getStackingGroups(alignedDataFrame)),
-      alignedDataFrame,
-      configBuilder: this.prepareConfig(alignedDataFrame),
-    };
-  }
-
-  static getDerivedStateFromProps(props: SparklineProps, state: State) {
-    const _frame = preparePlotFrame(props.sparkline, props.config);
-    const frame = nullToValue(_frame);
-    if (!frame) {
-      return { ...state };
-    }
-
-    return {
-      ...state,
-      data: preparePlotData2(frame, getStackingGroups(frame)),
-      alignedDataFrame: frame,
-    };
-  }
-
-  componentDidUpdate(prevProps: SparklineProps, prevState: State) {
-    const { alignedDataFrame } = this.state;
-
-    if (!alignedDataFrame) {
-      return;
-    }
-
-    let rebuildConfig = false;
-
-    if (prevProps.sparkline !== this.props.sparkline) {
-      const isStructureChanged = !compareDataFrameStructures(this.state.alignedDataFrame, prevState.alignedDataFrame);
-      const isRangeChanged = !isEqual(
-        alignedDataFrame.fields[1].state?.range,
-        prevState.alignedDataFrame.fields[1].state?.range
-      );
-      rebuildConfig = isStructureChanged || isRangeChanged;
-    } else {
-      rebuildConfig = !isEqual(prevProps.config, this.props.config);
-    }
-
-    if (rebuildConfig) {
-      this.setState({ configBuilder: this.prepareConfig(alignedDataFrame) });
-    }
-  }
-
-  getYRange(field: Field): Range.MinMax {
-    return getYRange(field, this.state.alignedDataFrame);
-  }
-
-  prepareConfig(data: DataFrame) {
-    const { theme } = this.props;
-    const builder = new UPlotConfigBuilder();
-
-    builder.setCursor({
-      show: false,
-      x: false, // no crosshairs
-      y: false,
-    });
-
-    // X is the first field in the alligned frame
-    const xField = data.fields[0];
-    builder.addScale({
-      scaleKey: 'x',
-      orientation: ScaleOrientation.Horizontal,
-      direction: ScaleDirection.Right,
-      isTime: false, //xField.type === FieldType.time,
-      range: () => {
-        const { sparkline } = this.props;
-        if (sparkline.x) {
-          if (sparkline.timeRange && sparkline.x.type === FieldType.time) {
-            return [sparkline.timeRange.from.valueOf(), sparkline.timeRange.to.valueOf()];
-          }
-          const vals = sparkline.x.values;
-          return [vals[0], vals[vals.length - 1]];
-        }
-        return [0, sparkline.y.values.length - 1];
-      },
-    });
-
-    builder.addAxis({
-      scaleKey: 'x',
-      theme,
-      placement: AxisPlacement.Hidden,
-    });
-
-    for (let i = 0; i < data.fields.length; i++) {
-      const field = data.fields[i];
-      const config: FieldConfig<GraphFieldConfig> = field.config;
-      const customConfig: GraphFieldConfig = {
-        ...defaultConfig,
-        ...config.custom,
-      };
-
-      if (field === xField || field.type !== FieldType.number) {
-        continue;
-      }
-
-      const scaleKey = config.unit || '__fixed';
-      builder.addScale({
-        scaleKey,
-        orientation: ScaleOrientation.Vertical,
-        direction: ScaleDirection.Up,
-        range: () => this.getYRange(field),
-      });
-
-      builder.addAxis({
-        scaleKey,
-        theme,
-        placement: AxisPlacement.Hidden,
-      });
-
-      const colorMode = getFieldColorModeForField(field);
-      const seriesColor = colorMode.getCalculator(field, theme)(0, 0);
-      const pointsMode =
-        customConfig.drawStyle === GraphDrawStyle.Points ? VisibilityMode.Always : customConfig.showPoints;
-
-      builder.addSeries({
-        pxAlign: false,
-        scaleKey,
-        theme,
-        colorMode,
-        thresholds: config.thresholds,
-        drawStyle: customConfig.drawStyle!,
-        lineColor: customConfig.lineColor ?? seriesColor,
-        lineWidth: customConfig.lineWidth,
-        lineInterpolation: customConfig.lineInterpolation,
-        showPoints: pointsMode,
-        pointSize: customConfig.pointSize,
-        fillOpacity: customConfig.fillOpacity,
-        fillColor: customConfig.fillColor,
-        lineStyle: customConfig.lineStyle,
-        gradientMode: customConfig.gradientMode,
-        spanNulls: customConfig.spanNulls,
-      });
-    }
-
-    return builder;
-  }
-
-  render() {
-    const { data, configBuilder } = this.state;
-    const { width, height } = this.props;
-    return <UPlotChart data={data} config={configBuilder} width={width} height={height} />;
-  }
+interface SparklineChartProps extends Omit<SparklineProps, 'onHover' | 'showTooltip'> {
+  emitHover?: (hover: SparklineHoverInfo | null) => void;
 }
+
+const SparklineChart = memo((props: SparklineChartProps) => {
+  const { sparkline, config: fieldConfig, theme, width, height, showHighlights, emitHover } = props;
+
+  const { configBuilder, data, warning } = useMemo(() => {
+    const { frame, warning: seriesWarning } = prepareSeries(sparkline, theme, fieldConfig, showHighlights);
+    if (seriesWarning) {
+      return { warning: seriesWarning };
+    }
+    return {
+      data: preparePlotData2(frame, getStackingGroups(frame)),
+      configBuilder: prepareConfig(sparkline, frame, theme, showHighlights, Boolean(emitHover), emitHover),
+    };
+  }, [sparkline, fieldConfig, theme, showHighlights, emitHover]);
+
+  if (warning || !configBuilder || !data) {
+    return null;
+  }
+
+  return <UPlotChart data={data} config={configBuilder} width={width} height={height} />;
+});
+
+SparklineChart.displayName = 'SparklineChart';
+Sparkline.displayName = 'Sparkline';

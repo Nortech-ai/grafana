@@ -1,52 +1,63 @@
-import { FC, SyntheticEvent } from 'react';
-import { CellRendererProps, Column } from 'react-data-grid';
+import { type FC, type SyntheticEvent } from 'react';
 
 import {
-  DataFrame,
-  Field,
-  GrafanaTheme2,
-  KeyValue,
-  TimeRange,
-  FieldConfigSource,
-  ActionModel,
-  FieldType,
-  DataFrameWithValue,
-  SelectableValue,
-  FieldState,
+  type DataFrame,
+  type Field,
+  type GrafanaTheme2,
+  type KeyValue,
+  type TimeRange,
+  type FieldConfigSource,
+  type ActionModel,
+  type FieldType,
+  type DataFrameWithValue,
+  type SelectableValue,
+  type FieldState,
 } from '@grafana/data';
-import { TableCellHeight, TableFieldOptions } from '@grafana/schema';
+import { type CellRendererProps, type Column } from '@grafana/react-data-grid';
+import { type MatcherScope, type TableCellHeight } from '@grafana/schema';
 
-import { TableCellInspectorMode } from '../TableCellInspector';
-import { TableCellOptions } from '../types';
+import { type TableCellInspectorMode } from '../TableCellInspector';
+import { type TableCellOptions } from '../types';
 
-import { TextAlign } from './utils';
+import { type CellOption } from './cellMenuOptions';
+import { type TextAlign } from './styles';
+import { type ApplyFilterResult } from './utils';
 
 export const FILTER_FOR_OPERATOR = '=';
 export const FILTER_OUT_OPERATOR = '!=';
 
-export type AdHocFilterOperator = typeof FILTER_FOR_OPERATOR | typeof FILTER_OUT_OPERATOR;
+type AdHocFilterOperator = typeof FILTER_FOR_OPERATOR | typeof FILTER_OUT_OPERATOR;
 export type AdHocFilterItem = { key: string; value: string; operator: AdHocFilterOperator };
 export type TableFilterActionCallback = (item: AdHocFilterItem) => void;
-export type TableColumnResizeActionCallback = (fieldDisplayName: string, width: number) => void;
-export type TableSortByActionCallback = (state: TableSortByFieldState[]) => void;
-export type FooterItem = Array<KeyValue<string>> | string | undefined;
+type TableColumnResizeActionCallback = (fieldDisplayName: string, width: number, fieldScope?: MatcherScope) => void;
+type TableSortByActionCallback = (state: TableSortByFieldState[]) => void;
+type TableDisplayedRowIndicesCallback = (rowIndices: number[]) => void;
+type FooterItem = Array<KeyValue<string>> | string | undefined;
 
-export type GetActionsFunction = (frame: DataFrame, field: Field, rowIndex: number) => ActionModel[];
+type GetActionsFunction = (frame: DataFrame, field: Field, rowIndex: number) => ActionModel[];
 
 export type GetActionsFunctionLocal = (field: Field, rowIndex: number) => ActionModel[];
 
-export type TableFieldOptionsType = Omit<TableFieldOptions, 'cellOptions'> & {
-  cellOptions: TableCellOptions;
-  headerComponent?: React.ComponentType<CustomHeaderRendererProps>;
-};
+export enum FilterOperator {
+  CONTAINS = 'Contains',
+  EQUALS = '=',
+  NOT_EQUALS = '!=',
+  GREATER = '>',
+  GREATER_OR_EQUAL = '>=',
+  LESS = '<',
+  LESS_OR_EQUAL = '<=',
+  EXPRESSION = 'Expression',
+}
 
 export type FilterType = Record<
   string,
   {
     filteredSet: Set<string>;
+    displayName: string;
     filtered?: Array<SelectableValue<unknown>>;
     searchFilter?: string;
-    operator?: SelectableValue<string>;
+    operator?: SelectableValue<FilterOperator>;
+    parentIndex?: number;
   }
 >;
 
@@ -62,7 +73,7 @@ export interface TableColumn extends Column<TableRow, TableSummaryRow> {
 }
 
 // Possible values for table cells based on field types
-export type TableCellValue =
+type TableCellValue =
   | string // FieldType.string, FieldType.enum
   | number // FieldType.number
   | boolean // FieldType.boolean
@@ -79,25 +90,11 @@ export interface TableRow {
 
   // Nested table properties
   data?: DataFrame;
-  __nestedFrames?: DataFrame[];
   __expanded?: boolean; // For row expansion state
+  __parentIndex?: number; // For nested table parent tracking
 
   // Generic typing for column values
   [columnName: string]: TableCellValue;
-}
-
-export interface CustomCellRendererProps {
-  field: Field;
-  rowIndex: number;
-  frame: DataFrame;
-  // Would be great to have generic type for this but that would need having a generic DataFrame type where the field
-  // types could be propagated here.
-  value: unknown;
-}
-
-export interface CustomHeaderRendererProps {
-  field: Field;
-  defaultContent: React.ReactNode;
 }
 
 export interface TableSortByFieldState {
@@ -105,7 +102,14 @@ export interface TableSortByFieldState {
   desc?: boolean;
 }
 
-export interface BaseTableProps {
+/**
+ * Controls how the `sortBy` prop is applied.
+ * `initial` will only read from the options on initial render,
+ * while `managed` will update the sort order whenever the sortBy array is changed.
+ */
+export type SortByBehavior = 'initial' | 'managed';
+
+interface BaseTableProps {
   ariaLabel?: string;
   data: DataFrame;
   width: number;
@@ -116,28 +120,79 @@ export interface BaseTableProps {
   noHeader?: boolean;
   showTypeIcons?: boolean;
   resizable?: boolean;
-  initialSortBy?: TableSortByFieldState[];
+  /** Whether all columns can be reordered from the header or sidebar. */
+  reorderable?: boolean;
+  sortBy?: TableSortByFieldState[];
+  sortByBehavior?: SortByBehavior;
   onColumnResize?: TableColumnResizeActionCallback;
   onSortByChange?: TableSortByActionCallback;
+  /**
+   * Called when the filtered + sorted row order changes. Values are original
+   * frame indexes (`TableRow.__index`), not the current page slice.
+   */
+  onDisplayedRowIndicesChange?: TableDisplayedRowIndicesCallback;
+  onFieldAddToAssistant?: (frame: DataFrame, field: Field) => void;
   onCellFilterAdded?: TableFilterActionCallback;
+  onCellAddToAssistant?: (frame: DataFrame, field: Field, rowIndex: number) => void;
   footerValues?: FooterItem[];
   frozenColumns?: number;
   enablePagination?: boolean;
+  /** When pagination is enabled, fixes the number of rows per page instead of deriving it from the panel height. */
+  pageSize?: number;
   cellHeight?: TableCellHeight;
   maxRowHeight?: number;
   structureRev?: number;
   transparent?: boolean;
-  /** @alpha Used by SparklineCell when provided */
+  /**
+   * Set by callers whose surrounding panel renders without padding, so the table can indent the
+   * first column's content back into line with the panel title.
+   */
+  noPanelPadding?: boolean;
+  /* message to show when no rows are present */
+  noValue?: string;
+  /** used by SparklineCell when provided */
   timeRange?: TimeRange;
   enableSharedCrosshair?: boolean;
   // The index of the field value that the table will initialize scrolled to
   initialRowIndex?: number;
   fieldConfig?: FieldConfigSource;
   getActions?: GetActionsFunction;
-  // Used solely for testing as RTL can't correctly render the table otherwise
+  /**
+   * Renders every row into the DOM instead of only the visible window. Needed when the
+   * table is captured as a static image (PDF reporting) rather than scrolled by a user.
+   */
   enableVirtualization?: boolean;
   // for MarkdownCell, this flag disables sanitization of HTML content. Configured via config.ini.
   disableSanitizeHtml?: boolean;
+  // if true, disables all keyboard events in the table. this is used when previewing a table (i.e. suggestions)
+  disableKeyboardEvents?: boolean;
+  // controls whether cells overflow when hovered. Selected cells always overflow.
+  hoverOverflow?: boolean;
+  // temporary feature toggle to manage rollout of content-aware auto column widths (table.autoColumnWidths)
+  contentAwareWidthsEnabled?: boolean;
+  /**
+   * Set by callers that would rather see a column's content truncated than have the table scroll
+   * sideways — a table embedded in a fixed layout, where a horizontal scrollbar hides columns the
+   * surrounding UI has already reserved room for. Auto columns are then levelled down to fit the
+   * available width, widest first, instead of keeping their content width. Only affects
+   * content-aware widths (`contentAwareWidthsEnabled`).
+   */
+  preventHorizontalOverflow?: boolean;
+  // temporary feature toggle to manage rollout of the refreshed table experience (table.refresh)
+  tableRefreshEnabled?: boolean;
+  jsonSyntaxHighlightingEnabled?: boolean;
+  // alternates the background color of every other row (table.refreshNewFeatures)
+  zebraStriping?: boolean;
+  /** Initial sidebar state. Later prop changes also update the sidebar. */
+  showColumnsSidebar?: boolean;
+  /** Controlled column order, by display name. */
+  columnOrder?: string[];
+  onColumnOrderChange?: (columnOrder: string[]) => void;
+  /** Controlled hidden columns, by display name. */
+  hiddenColumns?: ReadonlySet<string>;
+  onHiddenColumnsChange?: (hiddenColumns: ReadonlySet<string>) => void;
+  /** All columns the controlling owner can show, including those removed from `data`. */
+  columnCatalog?: string[];
 }
 
 /* ---------------------------- Table cell props ---------------------------- */
@@ -146,6 +201,8 @@ export interface TableNGProps extends BaseTableProps {}
 export type TableCellRenderer = FC<TableCellRendererProps>;
 
 export interface TableCellRendererProps {
+  tableRefreshEnabled?: boolean;
+  jsonSyntaxHighlightingEnabled?: boolean;
   rowIdx: number;
   frame: DataFrame;
   timeRange?: TimeRange;
@@ -170,20 +227,26 @@ export type InspectCellProps = {
   preformatted?: boolean;
 };
 
-export interface TableCellActionsProps {
+interface TableCellActionsBaseProps {
+  onAddToAssistant?: () => void;
   field: Field;
   value: TableCellValue;
   displayName: string;
-  cellInspect: boolean;
-  showFilters: boolean;
   setInspectCell: React.Dispatch<React.SetStateAction<InspectCellProps | null>>;
   className?: string;
   onCellFilterAdded?: TableFilterActionCallback;
 }
 
+export type TableCellActionsProps = TableCellActionsBaseProps &
+  (
+    | { tableRefreshEnabled: true; groups: CellOption[][]; cellInspect?: never; showFilters?: never }
+    | { tableRefreshEnabled?: false; groups?: never; cellInspect: boolean; showFilters: boolean }
+  );
+
 /* ------------------------- Specialized Cell Props ------------------------- */
 export interface RowExpanderNGProps {
   onCellExpand: (e: SyntheticEvent) => void;
+  rowId: string;
   isExpanded?: boolean;
 }
 
@@ -223,6 +286,7 @@ export interface GeoCellProps {
 }
 
 export interface AutoCellProps {
+  tableRefreshEnabled?: boolean;
   field: Field;
   value: TableCellValue;
   rowIdx: number;
@@ -247,10 +311,17 @@ export interface PillCellProps {
   getTextColorForBackground: (color: string) => string;
 }
 
+export interface TableWarning {
+  id: string;
+  message: string;
+}
+
 export interface TableCellStyleOptions {
+  tableRefreshEnabled?: boolean;
   textWrap: boolean;
   textAlign: TextAlign;
   shouldOverflow: boolean;
+  hoverOverflow: boolean;
   maxHeight?: number;
 }
 
@@ -260,23 +331,40 @@ export type TableCellStyles = (theme: GrafanaTheme2, options: TableCellStyleOpti
 export type Comparator = (a: TableCellValue, b: TableCellValue) => number;
 
 // Type for converting a DataFrame into an array of TableRows
-export type FrameToRowsConverter = (frame: DataFrame) => TableRow[];
+export type FrameToRowsConverter = (frame: DataFrame, nestedRowIndex?: number) => TableRow[];
+
+export interface NestedRowEntry {
+  raw: TableRow[];
+  final: TableRow[];
+  filterResult: ApplyFilterResult;
+}
 
 // Type for mapping column names to their field types
 export type ColumnTypes = Record<string, FieldType>;
-
-export interface ScrollPosition {
-  x: number;
-  y: number;
-}
 
 export interface TypographyCtx {
   ctx: CanvasRenderingContext2D;
   fontFamily: string;
   letterSpacing: number;
   avgCharWidth: number;
+  /**
+   * Width of a single digit under `font-variant-numeric: tabular-nums` (which react-data-grid applies
+   * to every cell): all digits render at this uniform, wider advance. Used to size digit-heavy
+   * numeric/date columns, which `avgCharWidth` (a prose average) under-measures.
+   * Only applied when `dataviz.tabularNums` is enabled, otherwise set to `normal`.
+   */
+  numericCharWidth: number;
+  /** Width of a single character in the monospace font used by JSON/Geo cells (all chars are equal). */
+  monoCharWidth: number;
   estimateHeight: MeasureCellHeight;
   measureHeight: MeasureCellHeight;
+  /**
+   * The narrowest width at which the line counter keeps a string on one line — see
+   * `createTypographyContext`. Anything that sizes a column so its text fits has to measure with
+   * this rather than with `ctx.measureText`, or the counter and the sizing disagree about the same
+   * string and the row reserves a line the browser doesn't draw.
+   */
+  measureWidth: (text: string) => number;
 }
 
 export type MeasureCellHeight = (
@@ -286,6 +374,12 @@ export type MeasureCellHeight = (
   rowIdx: number,
   lineHeight: number
 ) => number;
+
+export interface TextWrapFallback {
+  disabledFields: ReadonlySet<string>;
+  shouldDisable: (field: Field, value: unknown) => boolean;
+}
+
 export interface MeasureCellHeightEntry {
   /**
    * given a values and the available width, returns the line count for that value

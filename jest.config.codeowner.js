@@ -3,6 +3,7 @@ const open = require('open').default;
 const path = require('path');
 
 const baseConfig = require('./jest.config.js');
+const { buildCodeownerDirectoryPath } = require('./scripts/codeowners-manifest/utils.js');
 
 const CODEOWNERS_MANIFEST_FILENAMES_BY_TEAM_PATH = 'codeowners-manifest/filenames-by-team.json';
 
@@ -12,7 +13,8 @@ if (!codeownerName) {
   process.exit(1);
 }
 
-const outputDir = `./coverage/by-team/${createOwnerDirectory(codeownerName)}`;
+const outputDir = path.join('./coverage/by-team', buildCodeownerDirectoryPath(codeownerName));
+const COVERAGE_SUMMARY_OUTPUT_PATH = './coverage-summary.json';
 
 const codeownersFilePath = path.join(__dirname, CODEOWNERS_MANIFEST_FILENAMES_BY_TEAM_PATH);
 
@@ -48,7 +50,12 @@ const sourceFiles = teamFiles.filter((file) => {
     !file.includes('.d.ts') &&
     !file.endsWith('/types.ts') &&
     // and anything in graveyard
-    !path.matchesGlob(file, '**/graveyard/**/*')
+    !path.matchesGlob(file, '**/graveyard/**/*') &&
+    // and scripts directory
+    !file.startsWith('scripts/') &&
+    // and jest config files
+    !path.matchesGlob(file, '**/jest.config*.js') &&
+    !file.endsWith('/module.tsx')
   );
 });
 
@@ -74,7 +81,7 @@ module.exports = {
   coverageReporters: ['none'],
   coverageDirectory: '/tmp/jest-coverage-ignore',
 
-  coverageProvider: 'v8',
+  coverageProvider: 'babel',
   reporters: [
     'default',
     [
@@ -82,7 +89,7 @@ module.exports = {
       {
         name: `Coverage Report - ${codeownerName} owned files`,
         outputDir: outputDir,
-        reports: ['console-summary', 'v8', 'json', 'lcov'],
+        reports: ['console-summary', 'json', 'lcov', ['html-spa', { subdir: 'html' }]],
         sourceFilter: (coveredFile) => sourceFiles.includes(coveredFile),
         all: {
           dir: ['./packages', './public'],
@@ -93,12 +100,14 @@ module.exports = {
         },
         cleanCache: true,
         onEnd: (coverageResults) => {
-          const reportURL = `file://${path.resolve(outputDir)}/index.html`;
+          const reportURL = `file://${path.resolve(outputDir)}/html/index.html`;
           console.log(`📄 Coverage report saved to ${reportURL}`);
 
           if (process.env.SHOULD_OPEN_COVERAGE_REPORT === 'true') {
             openCoverageReport(reportURL);
           }
+
+          writeCoverageSummaryArtifact(coverageResults);
 
           // TODO: Emit coverage metrics https://github.com/grafana/grafana/issues/111208
         },
@@ -112,28 +121,69 @@ module.exports = {
 };
 
 /**
- * Create a filesystem-safe directory structure for different owner types
- * @param {string} owner - CODEOWNERS owner (username, team, or email)
- * @returns {string} Directory path relative to coverage/by-team/
+ * @typedef {Object} CoverageMetric
+ * @property {number} pct - Percentage value
  */
-function createOwnerDirectory(owner) {
-  if (owner.includes('@') && owner.includes('/')) {
-    // Example: @grafana/dataviz-squad
-    const [org, team] = owner.substring(1).split('/');
-    return `teams/${org}/${team}`;
-  } else if (owner.startsWith('@')) {
-    // Example: @jesdavpet
-    return `users/${owner.substring(1)}`;
-  } else {
-    // Example: user@domain.tld
-    const [user, domain] = owner.split('@');
-    return `emails/${user}-at-${domain}`;
+
+/**
+ * @typedef {Object} CoverageSummary
+ * @property {CoverageMetric} lines
+ * @property {CoverageMetric} statements
+ * @property {CoverageMetric} functions
+ * @property {CoverageMetric} branches
+ */
+
+/**
+ * @typedef {Object} CoverageResults
+ * @property {CoverageSummary} summary
+ */
+
+/**
+ * Writes coverage summary artifact for CI/CD consumption
+ * @param {CoverageResults} coverageResults - Coverage results from jest-monocart-coverage
+ */
+function writeCoverageSummaryArtifact(coverageResults) {
+  if (!coverageResults || !coverageResults.summary) {
+    return;
+  }
+
+  const files = {};
+  if (coverageResults.files) {
+    for (const file of coverageResults.files) {
+      const relativePath = file.sourcePath.replace(process.cwd() + '/', '');
+      files[relativePath] = {
+        lines: { pct: file.summary.lines.pct },
+        statements: { pct: file.summary.statements.pct },
+        functions: { pct: file.summary.functions.pct },
+        branches: { pct: file.summary.branches.pct },
+      };
+    }
+  }
+
+  const summary = {
+    team: codeownerName,
+    commit: process.env.GITHUB_SHA || 'unknown',
+    timestamp: new Date().toISOString(),
+    summary: {
+      lines: { pct: coverageResults.summary.lines.pct },
+      statements: { pct: coverageResults.summary.statements.pct },
+      functions: { pct: coverageResults.summary.functions.pct },
+      branches: { pct: coverageResults.summary.branches.pct },
+    },
+    files,
+  };
+
+  try {
+    fs.writeFileSync(COVERAGE_SUMMARY_OUTPUT_PATH, JSON.stringify(summary, null, 2));
+    console.log(`📊 Coverage summary written to ${COVERAGE_SUMMARY_OUTPUT_PATH}`);
+  } catch (err) {
+    console.error(`Failed to write coverage summary: ${err}`);
   }
 }
 
 /**
- * Open the given file URL in the default browser safely, without shell injection risk.
- * @param {string} reportURL
+ * Opens the coverage report in the default browser
+ * @param {string} reportURL - File URL to the coverage report HTML
  */
 async function openCoverageReport(reportURL) {
   try {

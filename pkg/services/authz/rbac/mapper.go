@@ -3,8 +3,11 @@ package rbac
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/grafana/grafana/pkg/apimachinery/utils"
+	"github.com/grafana/grafana/pkg/registry/apis/iam/datasourcek8s"
+	"github.com/grafana/grafana/pkg/services/accesscontrol"
 	"github.com/grafana/grafana/pkg/services/accesscontrol/ossaccesscontrol"
 )
 
@@ -14,7 +17,10 @@ type Mapping interface {
 	// If no action is found, it returns false.
 	Action(verb string) (string, bool)
 	// ActionSets returns the action sets for the given verb.
-	// If no action sets are found, it returns an empty slice. This is expected for resources that do not have action sets (anything apart from dashboards and folders).
+	// Empty is expected for resources that are not granted via managed folder/dashboard
+	// (or other) action sets. Folder-scoped kinds such as dashboards, folders, alert
+	// rules, and variables must include folders:view/edit/admin so onlyStoreActionSets
+	// grants still authorize.
 	ActionSets(verb string) []string
 	// scope returns the scope for the given resource name.
 	Scope(name string) string
@@ -26,6 +32,9 @@ type Mapping interface {
 	HasFolderSupport() bool
 	// SkipScope returns true if the translation does not require a scope for the given verb.
 	SkipScope(verb string) bool
+	// Resource returns the K8s resource name for this mapping.
+	Resource() string
+	SkipWildcard() bool
 }
 
 type translation struct {
@@ -38,6 +47,7 @@ type translation struct {
 	skipScopeOnVerb map[string]bool
 	// use this option if you need to limit access to users that can access all resources
 	useWildcardScope bool
+	skipWildcard     bool
 }
 
 func (t translation) Action(verb string) (string, bool) {
@@ -85,13 +95,32 @@ func (t translation) SkipScope(verb string) bool {
 	return false
 }
 
+func (t translation) Resource() string {
+	return t.resource
+}
+
+func (t translation) SkipWildcard() bool {
+	return t.skipWildcard
+}
+
 // MapperRegistry is a registry of mappers that maps a group and resource to a translation.
 type MapperRegistry interface {
 	// Get returns the permission mapper for the given group and resource.
 	// If no translation is found, it returns false.
-	Get(group, resource string) (Mapping, bool)
+	Get(group, resource, subresource string) (Mapping, bool)
 	// GetAll returns all the translations for the given group
 	GetAll(group string) []Mapping
+	// ResourceMappings returns registered translations with their API resource names.
+	// Request aliases are resolved by Get, not included in this enumeration.
+	ResourceMappings(group string) []ResourceMapping
+	// GetGroups returns all registered group names
+	GetGroups() []string
+}
+
+// ResourceMapping pairs a registered API resource name with its translation.
+type ResourceMapping struct {
+	APIResource string
+	Mapping     Mapping
 }
 
 type mapper map[string]map[string]translation
@@ -154,6 +183,69 @@ func newDashboardTranslation() translation {
 	return dashTranslation
 }
 
+// Snapshot permissions are unscoped in Grafana RBAC; storage checks must use
+// those actions rather than falling back to K8s-native resource permissions.
+func newSnapshotTranslation() translation {
+	return translation{
+		resource: "snapshots",
+		verbMapping: map[string]string{
+			utils.VerbGet:    "snapshots:read",
+			utils.VerbList:   "snapshots:read",
+			utils.VerbWatch:  "snapshots:read",
+			utils.VerbCreate: "snapshots:create",
+			utils.VerbDelete: "snapshots:delete",
+		},
+		skipScopeOnVerb: map[string]bool{
+			utils.VerbGet:    true,
+			utils.VerbList:   true,
+			utils.VerbWatch:  true,
+			utils.VerbCreate: true,
+			utils.VerbDelete: true,
+		},
+	}
+}
+
+// newNotebookTranslation creates a translation for notebooks. Notebooks have their own
+// notebooks:* actions and a notebooks:uid: scope, but are folder-scoped like dashboards, so
+// their verbs map onto the folder action sets (folders:view/edit/admin) and folder grants
+// cover them. The notebooks:view/edit/admin object action sets (for per-notebook sharing) are
+// added later together with the notebook resource-permission service.
+func newNotebookTranslation() translation {
+	nbTranslation := newResourceTranslation("notebooks", "uid", true, nil)
+
+	actionSetMapping := make(map[string][]string)
+	for verb, rbacAction := range nbTranslation.verbMapping {
+		var actionSets []string
+
+		// Notebook creation is only part of the folder action sets, so handle it separately.
+		if rbacAction == "notebooks:create" {
+			actionSets = append(actionSets, "folders:edit")
+			actionSets = append(actionSets, "folders:admin")
+		}
+		// The permission verbs come from the default translation. set_permissions is never a granted
+		// notebook action (no per-notebook permissions management) — it's mapped to folders:admin only
+		// so the trash folder-admin check (TrashAuthorizer.FolderAdmin) resolves. get_permissions
+		// falls through with no action set (nothing reads a notebook's permission list), so it's denied.
+		if rbacAction == "notebooks.permissions:write" {
+			actionSets = append(actionSets, "folders:admin")
+		}
+
+		if slices.Contains(ossaccesscontrol.NotebookViewActions, rbacAction) {
+			actionSets = append(actionSets, "folders:view")
+		}
+		if slices.Contains(ossaccesscontrol.NotebookEditActions, rbacAction) {
+			actionSets = append(actionSets, "folders:edit")
+		}
+		if slices.Contains(ossaccesscontrol.NotebookAdminActions, rbacAction) {
+			actionSets = append(actionSets, "folders:admin")
+		}
+		actionSetMapping[verb] = actionSets
+	}
+
+	nbTranslation.actionSetMapping = actionSetMapping
+	return nbTranslation
+}
+
 // newFolderTranslation creates a translation for folders and also maps the actions to action sets
 func newFolderTranslation() translation {
 	folderTranslation := newResourceTranslation("folders", "uid", true, nil)
@@ -182,20 +274,301 @@ func newFolderTranslation() translation {
 	return folderTranslation
 }
 
-func newExternalGroupMappingTranslation() translation {
+func newDatasourceQueryTranslation() translation {
+	dsTranslation := newResourceTranslation("datasources", "uid", false, map[string]bool{utils.VerbCreate: true})
+
+	dsTranslation.actionSetMapping = map[string][]string{
+		// utils.VerbWatch: {"datasources:query"},
+		utils.VerbGet:              {"datasources:query", "datasources:admin", "datasources:edit"},
+		utils.VerbList:             {"datasources:query", "datasources:admin", "datasources:edit"},
+		utils.VerbUpdate:           {"datasources:edit", "datasources:admin"},
+		utils.VerbPatch:            {"datasources:edit", "datasources:admin"},
+		utils.VerbDelete:           {"datasources:edit", "datasources:admin"},
+		utils.VerbDeleteCollection: {"datasources:edit", "datasources:admin"},
+		utils.VerbGetPermissions:   {"datasources:admin"},
+		utils.VerbSetPermissions:   {"datasources:admin"},
+	}
+	return dsTranslation
+}
+
+// newAppSettingsTranslation matches the legacy plugin settings permissions, scoped by plugin ID
+func newAppSettingsTranslation() translation {
 	return translation{
-		resource:  "teams.permissions",
+		resource:  "plugins",
+		attribute: "id",
+		verbMapping: map[string]string{
+			utils.VerbGet:              "plugins.app:access",
+			utils.VerbList:             "plugins.app:access",
+			utils.VerbWatch:            "plugins.app:access",
+			utils.VerbCreate:           "plugins:write",
+			utils.VerbUpdate:           "plugins:write",
+			utils.VerbPatch:            "plugins:write",
+			utils.VerbDelete:           "plugins:write",
+			utils.VerbDeleteCollection: "plugins:write",
+		},
+	}
+}
+
+// newServiceAccountTranslation creates a translation for service accounts and maps actions to action sets.
+// Service accounts only have Edit and Admin permission levels — there is no View level.
+func newServiceAccountTranslation() translation {
+	saTranslation := newResourceTranslation("serviceaccounts", "uid", false, map[string]bool{utils.VerbCreate: true})
+
+	actionSetMapping := make(map[string][]string)
+	for verb, rbacAction := range saTranslation.verbMapping {
+		var (
+			actionSets    []string
+			containsEdit  = slices.Contains(ossaccesscontrol.ServiceAccountEditActions, rbacAction)
+			containsAdmin = slices.Contains(ossaccesscontrol.ServiceAccountAdminActions, rbacAction)
+		)
+		if containsEdit {
+			actionSets = append(actionSets, "serviceaccounts:edit")
+			actionSets = append(actionSets, "serviceaccounts:admin")
+		} else if containsAdmin {
+			actionSets = append(actionSets, "serviceaccounts:admin")
+		}
+		actionSetMapping[verb] = actionSets
+	}
+
+	saTranslation.actionSetMapping = actionSetMapping
+	return saTranslation
+}
+
+// newRoutingTreeTranslation maps the notifications.alerting.grafana.app
+// routingtrees resource to the granular, per-resource managed route actions
+// (notifications.alerting.grafana.app/routingtrees:get, ...:uid:<name>) and to
+// the view/edit/admin action sets registered by RoutePermissionsService.
+func newRoutingTreeTranslation() translation {
+	verbMapping := map[string]string{
+		utils.VerbGet:              accesscontrol.ActionAlertingManagedRoutesRead,
+		utils.VerbList:             accesscontrol.ActionAlertingManagedRoutesRead,
+		utils.VerbWatch:            accesscontrol.ActionAlertingManagedRoutesRead,
+		utils.VerbCreate:           accesscontrol.ActionAlertingManagedRoutesCreate,
+		utils.VerbUpdate:           accesscontrol.ActionAlertingManagedRoutesWrite,
+		utils.VerbPatch:            accesscontrol.ActionAlertingManagedRoutesWrite,
+		utils.VerbDelete:           accesscontrol.ActionAlertingManagedRoutesDelete,
+		utils.VerbDeleteCollection: accesscontrol.ActionAlertingManagedRoutesDelete,
+		utils.VerbGetPermissions:   accesscontrol.ActionAlertingRoutesPermissionsWrite,
+		utils.VerbSetPermissions:   accesscontrol.ActionAlertingRoutesPermissionsRead,
+	}
+
+	const (
+		viewSet  = "notifications.alerting.grafana.app/routingtrees:view"
+		editSet  = "notifications.alerting.grafana.app/routingtrees:edit"
+		adminSet = "notifications.alerting.grafana.app/routingtrees:admin"
+	)
+
+	actionSetMapping := make(map[string][]string)
+	for verb, action := range verbMapping {
+		switch {
+		case slices.Contains(ossaccesscontrol.RoutesViewActions, action):
+			actionSetMapping[verb] = []string{viewSet, editSet, adminSet}
+		case slices.Contains(ossaccesscontrol.RoutesEditActions, action):
+			actionSetMapping[verb] = []string{editSet, adminSet}
+		case slices.Contains(ossaccesscontrol.RoutesAdminActions, action):
+			actionSetMapping[verb] = []string{adminSet}
+		}
+	}
+
+	return translation{
+		resource:         accesscontrol.AlertingRoutesKind,
+		attribute:        "uid",
+		verbMapping:      verbMapping,
+		actionSetMapping: actionSetMapping,
+		folderSupport:    false,
+		skipScopeOnVerb:  map[string]bool{utils.VerbCreate: true},
+	}
+}
+
+// newAlertmanagerImportsTranslation maps the notifications.alerting.grafana.app
+// alertmanagerimports resource to its granular, per-resource actions. There is
+// no resource permissions service for this resource, so it has no action sets.
+func newAlertmanagerImportsTranslation() translation {
+	return translation{
+		resource:  accesscontrol.AlertingAlertmanagerImportsKind,
 		attribute: "uid",
 		verbMapping: map[string]string{
-			utils.VerbGet:            "teams.permissions:read",
-			utils.VerbList:           "teams.permissions:read",
-			utils.VerbWatch:          "teams.permissions:read",
-			utils.VerbCreate:         "teams.permissions:write",
-			utils.VerbUpdate:         "teams.permissions:write",
-			utils.VerbPatch:          "teams.permissions:write",
-			utils.VerbDelete:         "teams.permissions:write",
-			utils.VerbGetPermissions: "teams.permissions:write",
-			utils.VerbSetPermissions: "teams.permissions:write",
+			utils.VerbGet:              accesscontrol.ActionAlertingAlertmanagerImportsRead,
+			utils.VerbList:             accesscontrol.ActionAlertingAlertmanagerImportsRead,
+			utils.VerbWatch:            accesscontrol.ActionAlertingAlertmanagerImportsRead,
+			utils.VerbCreate:           accesscontrol.ActionAlertingAlertmanagerImportsCreate,
+			utils.VerbUpdate:           accesscontrol.ActionAlertingAlertmanagerImportsWrite,
+			utils.VerbPatch:            accesscontrol.ActionAlertingAlertmanagerImportsWrite,
+			utils.VerbDelete:           accesscontrol.ActionAlertingAlertmanagerImportsDelete,
+			utils.VerbDeleteCollection: accesscontrol.ActionAlertingAlertmanagerImportsDelete,
+		},
+		folderSupport:   false,
+		skipScopeOnVerb: map[string]bool{utils.VerbCreate: true},
+	}
+}
+
+// newAlertingConfigTranslation maps an alerting app's per-org Config singleton
+// (and its /status subresource) to its read/update actions, mirroring the
+// app's own authorizer. Delete is deliberately unmapped because the singleton
+// can never be deleted; the app authorizer additionally restricts create to
+// the service identity, which a verb mapping cannot express.
+func newAlertingConfigTranslation(scopeRoot, readAction, updateAction string) translation {
+	return translation{
+		resource:  scopeRoot,
+		attribute: "uid",
+		verbMapping: map[string]string{
+			utils.VerbGet:    readAction,
+			utils.VerbList:   readAction,
+			utils.VerbWatch:  readAction,
+			utils.VerbCreate: updateAction,
+			utils.VerbUpdate: updateAction,
+			utils.VerbPatch:  updateAction,
+		},
+		folderSupport: false,
+	}
+}
+
+// newAlertRuleTranslation maps the rule resources in rules.alerting.grafana.app
+// (alertrules, recordingrules, rulesequences) to the alert.rules:* actions.
+//
+// Alert-rule permissions are always folder-scoped: they are granted on the folder
+// scope (folders:uid:<uid>), never on a per-rule scope. Authorization therefore
+// flows entirely through folder inheritance (folderSupport: true), which the check
+// path evaluates against the object's parent folder using a hardcoded folders:uid:
+// prefix — independent of this translation's resource.
+//
+// The resource is deliberately "alert.rules" (not "folders"). The direct-scope
+// check builds Scope(name) from the request's object name (the rule UID); with a
+// "folders" resource that would produce folders:uid:<ruleUID>, which could collide
+// with a real folder grant when a rule UID happens to equal a folder UID and grant
+// unintended access. Using "alert.rules" yields alert.rules:uid:<ruleUID>, a scope
+// no grant ever has, so the direct-scope check is a guaranteed no-op and only the
+// folder-inheritance path decides access.
+//
+// The alert.rules:* actions are also part of the folder view/edit/admin action
+// sets, so users granted via managed folder roles are matched too.
+func newAlertRuleTranslation() translation {
+	t := translation{
+		// See doc comment: "alert.rules" makes the per-object direct-scope check a
+		// no-op; folder inheritance (below) does the real authorization.
+		resource:  "alert.rules",
+		attribute: "uid",
+		verbMapping: map[string]string{
+			utils.VerbGet:              accesscontrol.ActionAlertingRuleRead,
+			utils.VerbList:             accesscontrol.ActionAlertingRuleRead,
+			utils.VerbWatch:            accesscontrol.ActionAlertingRuleRead,
+			utils.VerbCreate:           accesscontrol.ActionAlertingRuleCreate,
+			utils.VerbUpdate:           accesscontrol.ActionAlertingRuleUpdate,
+			utils.VerbPatch:            accesscontrol.ActionAlertingRuleUpdate,
+			utils.VerbDelete:           accesscontrol.ActionAlertingRuleDelete,
+			utils.VerbDeleteCollection: accesscontrol.ActionAlertingRuleDelete,
+		},
+		folderSupport: true,
+	}
+
+	actionSetMapping := make(map[string][]string)
+	for verb, rbacAction := range t.verbMapping {
+		var actionSets []string
+		if slices.Contains(ossaccesscontrol.FolderViewActions, rbacAction) {
+			actionSets = append(actionSets, "folders:view")
+		}
+		if slices.Contains(ossaccesscontrol.FolderEditActions, rbacAction) {
+			actionSets = append(actionSets, "folders:edit")
+		}
+		if slices.Contains(ossaccesscontrol.FolderAdminActions, rbacAction) {
+			actionSets = append(actionSets, "folders:admin")
+		}
+		actionSetMapping[verb] = actionSets
+	}
+	t.actionSetMapping = actionSetMapping
+	return t
+}
+
+// newSilenceTranslation maps silences to the alert.silences:* actions.
+//
+// Silences have no App Platform kind of their own — they are still served by the
+// legacy Alertmanager API — but their permissions are folder-scoped exactly like
+// alert rules, so folder-scoped capability questions ("can this user create a
+// silence in folder F?") need a translation to resolve. The resource is
+// "alert.silences" for the same reason newAlertRuleTranslation uses
+// "alert.rules": the direct-scope check builds Scope(name) from the request's
+// object name, and alert.silences:uid:<name> is a scope no grant ever has, so
+// that check is a guaranteed no-op and folder inheritance decides access.
+//
+// There is no alert.silences:delete action; expiring a silence is a write.
+func newSilenceTranslation() translation {
+	t := translation{
+		resource:  "alert.silences",
+		attribute: "uid",
+		verbMapping: map[string]string{
+			utils.VerbGet:              accesscontrol.ActionAlertingSilencesRead,
+			utils.VerbList:             accesscontrol.ActionAlertingSilencesRead,
+			utils.VerbWatch:            accesscontrol.ActionAlertingSilencesRead,
+			utils.VerbCreate:           accesscontrol.ActionAlertingSilencesCreate,
+			utils.VerbUpdate:           accesscontrol.ActionAlertingSilencesWrite,
+			utils.VerbPatch:            accesscontrol.ActionAlertingSilencesWrite,
+			utils.VerbDelete:           accesscontrol.ActionAlertingSilencesWrite,
+			utils.VerbDeleteCollection: accesscontrol.ActionAlertingSilencesWrite,
+		},
+		folderSupport: true,
+	}
+
+	return withFolderActionSets(t)
+}
+
+// newVariableTranslation maps dashboard.grafana.app/variables to variables:*
+// and to the folder view/edit/admin action sets. Managed folder roles only
+// persist those action-set tokens when onlyStoreActionSets is on, so without
+// this mapping an Editor with folder Edit cannot create/update/delete
+// folder-scoped variables even though FolderEditActions includes variables:*.
+func newVariableTranslation() translation {
+	return withFolderActionSets(newResourceTranslation("variables", "uid", true, nil))
+}
+
+// newLibraryPanelTranslation maps dashboard.grafana.app/librarypanels to
+// library.panels:* and to the folder view/edit/admin action sets. Library panels
+// have no action sets of their own — they are only granted through folder
+// permissions — so without this mapping a user holding folder Edit via a managed
+// role cannot be seen to create/update/delete library panels in that folder.
+func newLibraryPanelTranslation() translation {
+	return withFolderActionSets(newResourceTranslation("library.panels", "uid", true, nil))
+}
+
+// withFolderActionSets attaches the folder view/edit/admin action sets to every
+// verb whose action belongs to the corresponding folder bundle. Use it for
+// resources that are granted purely through folder permissions.
+func withFolderActionSets(t translation) translation {
+	actionSetMapping := make(map[string][]string)
+	for verb, rbacAction := range t.verbMapping {
+		var actionSets []string
+		if slices.Contains(ossaccesscontrol.FolderViewActions, rbacAction) {
+			actionSets = append(actionSets, "folders:view")
+		}
+		if slices.Contains(ossaccesscontrol.FolderEditActions, rbacAction) {
+			actionSets = append(actionSets, "folders:edit")
+		}
+		if slices.Contains(ossaccesscontrol.FolderAdminActions, rbacAction) {
+			actionSets = append(actionSets, "folders:admin")
+		}
+		actionSetMapping[verb] = actionSets
+	}
+	t.actionSetMapping = actionSetMapping
+	return t
+}
+
+// newSettingsTranslation maps setting.grafana.app/settings to the legacy
+// settings:read / settings:write actions. The K8s object name is the section,
+// so it lands in the conventional "uid" (object-name) attribute and the scope
+// is settings:uid:<section>. Settings are authorized per section; key-level
+// granularity is intentionally dropped.
+func newSettingsTranslation() translation {
+	return translation{
+		resource:  "settings",
+		attribute: "uid",
+		verbMapping: map[string]string{
+			utils.VerbGet:              accesscontrol.ActionSettingsRead,
+			utils.VerbList:             accesscontrol.ActionSettingsRead,
+			utils.VerbWatch:            accesscontrol.ActionSettingsRead,
+			utils.VerbCreate:           accesscontrol.ActionSettingsWrite,
+			utils.VerbUpdate:           accesscontrol.ActionSettingsWrite,
+			utils.VerbPatch:            accesscontrol.ActionSettingsWrite,
+			utils.VerbDelete:           accesscontrol.ActionSettingsWrite,
+			utils.VerbDeleteCollection: accesscontrol.ActionSettingsWrite,
 		},
 		folderSupport: false,
 	}
@@ -216,22 +589,138 @@ func NewMapperRegistry() MapperRegistry {
 	}
 
 	mapper := mapper(map[string]map[string]translation{
+		"notifications.alerting.grafana.app": {
+			"routingtrees":        newRoutingTreeTranslation(),
+			"alertmanagerimports": newAlertmanagerImportsTranslation(),
+			// No silence kind is served here yet; the translation exists so folder-scoped
+			// silence capability checks resolve. See newSilenceTranslation.
+			"silences": newSilenceTranslation(),
+			"configs": newAlertingConfigTranslation(
+				accesscontrol.AlertingConfigResource,
+				accesscontrol.ActionAlertingConfigRead,
+				accesscontrol.ActionAlertingConfigUpdate,
+			),
+			"configs/status": newAlertingConfigTranslation(
+				accesscontrol.AlertingConfigResource,
+				accesscontrol.ActionAlertingConfigRead,
+				accesscontrol.ActionAlertingConfigStatusUpdate,
+			),
+		},
+		"rules.alerting.grafana.app": {
+			// All rule resources share the folder-scoped alert.rules:* actions.
+			"alertrules":     newAlertRuleTranslation(),
+			"recordingrules": newAlertRuleTranslation(),
+			"rulesequences":  newAlertRuleTranslation(),
+			"configs": newAlertingConfigTranslation(
+				accesscontrol.AlertingRulesConfigScopeRoot,
+				accesscontrol.ActionAlertingRulesConfigRead,
+				accesscontrol.ActionAlertingRulesConfigUpdate,
+			),
+			"configs/status": newAlertingConfigTranslation(
+				accesscontrol.AlertingRulesConfigScopeRoot,
+				accesscontrol.ActionAlertingRulesConfigRead,
+				accesscontrol.ActionAlertingRulesConfigStatusUpdate,
+			),
+		},
+		// Assistant-pushed alert-rule embeddings, authorized like the native rule kinds above.
+		"assistant.alertrules.ext.grafana.app": {
+			"alertrules": newAlertRuleTranslation(),
+		},
 		"dashboard.grafana.app": {
 			"dashboards":    newDashboardTranslation(),
-			"librarypanels": newResourceTranslation("library.panels", "uid", true, nil),
+			"snapshots":     newSnapshotTranslation(),
+			"notebooks":     newNotebookTranslation(),
+			"librarypanels": newLibraryPanelTranslation(),
+			"variables":     newVariableTranslation(),
+			// Annotations subresource for dashboards
+			// Uses dashboard scope (dashboards:uid:...) but annotation actions
+			"dashboards/annotations": translation{
+				resource:  "dashboards",
+				attribute: "uid",
+				verbMapping: map[string]string{
+					utils.VerbGet:              "annotations:read",
+					utils.VerbList:             "annotations:read",
+					utils.VerbWatch:            "annotations:read",
+					utils.VerbCreate:           "annotations:create",
+					utils.VerbUpdate:           "annotations:write",
+					utils.VerbPatch:            "annotations:write",
+					utils.VerbDelete:           "annotations:delete",
+					utils.VerbDeleteCollection: "annotations:delete",
+				},
+				// Mirror dashboard action sets so managed roles like "dashboards:view" also grant annotations:read.
+				actionSetMapping: map[string][]string{
+					utils.VerbGet:              {"dashboards:view", "folders:view", "dashboards:edit", "folders:edit", "dashboards:admin", "folders:admin"},
+					utils.VerbList:             {"dashboards:view", "folders:view", "dashboards:edit", "folders:edit", "dashboards:admin", "folders:admin"},
+					utils.VerbWatch:            {"dashboards:view", "folders:view", "dashboards:edit", "folders:edit", "dashboards:admin", "folders:admin"},
+					utils.VerbCreate:           {"dashboards:edit", "folders:edit", "dashboards:admin", "folders:admin"},
+					utils.VerbUpdate:           {"dashboards:edit", "folders:edit", "dashboards:admin", "folders:admin"},
+					utils.VerbPatch:            {"dashboards:edit", "folders:edit", "dashboards:admin", "folders:admin"},
+					utils.VerbDelete:           {"dashboards:edit", "folders:edit", "dashboards:admin", "folders:admin"},
+					utils.VerbDeleteCollection: {"dashboards:edit", "folders:edit", "dashboards:admin", "folders:admin"},
+				},
+				folderSupport: true,
+			},
 		},
 		"folder.grafana.app": {
 			"folders": newFolderTranslation(),
 		},
+		"playlist.grafana.app": {
+			// Playlists only define two actions (playlists:read / playlists:write) and are
+			// neither folder-scoped nor scope-checked by their own authorizer, so writes map
+			// to playlists:write and every verb skips scope. This lets the provisioning export
+			// preflight (run under the requesting user) authorize playlists like other kinds.
+			"playlists": translation{
+				resource:  "playlists",
+				attribute: "uid",
+				verbMapping: map[string]string{
+					utils.VerbGet:              "playlists:read",
+					utils.VerbList:             "playlists:read",
+					utils.VerbWatch:            "playlists:read",
+					utils.VerbCreate:           "playlists:write",
+					utils.VerbUpdate:           "playlists:write",
+					utils.VerbPatch:            "playlists:write",
+					utils.VerbDelete:           "playlists:write",
+					utils.VerbDeleteCollection: "playlists:write",
+				},
+				folderSupport:   false,
+				skipScopeOnVerb: skipScopeOnAllVerbs,
+			},
+		},
 		"iam.grafana.app": {
+			"permissions": translation{
+				resource:  "permissions",
+				attribute: "type",
+				verbMapping: map[string]string{
+					utils.VerbCreate: "roles:write",
+					utils.VerbUpdate: "roles:write",
+					utils.VerbPatch:  "roles:write",
+				},
+				folderSupport: false,
+				skipWildcard:  true,
+			},
 			// Users is a special case. We translate user permissions from id to uid based.
-			"users":           newResourceTranslation("users", "uid", false, map[string]bool{utils.VerbCreate: true}),
-			"serviceaccounts": newResourceTranslation("serviceaccounts", "uid", false, map[string]bool{utils.VerbCreate: true}),
+			"users": translation{
+				resource:  "users",
+				attribute: "uid",
+				verbMapping: map[string]string{
+					utils.VerbCreate:           "users:create",
+					utils.VerbGet:              "org.users:read",
+					utils.VerbUpdate:           "org.users:write",
+					utils.VerbPatch:            "org.users:write",
+					utils.VerbDelete:           "org.users:remove",
+					utils.VerbDeleteCollection: "users:delete",
+					utils.VerbList:             "org.users:read",
+					utils.VerbWatch:            "org.users:read",
+					utils.VerbGetPermissions:   "users.permissions:read",
+					utils.VerbSetPermissions:   "users.permissions:write",
+				},
+				folderSupport:   false,
+				skipScopeOnVerb: map[string]bool{utils.VerbCreate: true},
+			},
+			"serviceaccounts": newServiceAccountTranslation(),
 			// Teams is a special case. We translate user permissions from id to uid based.
 			"teams": newResourceTranslation("teams", "uid", false, map[string]bool{utils.VerbCreate: true}),
-			// ExternalGroupMappings is a special case. We translate team permissions from id to uid based.
-			"externalgroupmappings": newExternalGroupMappingTranslation(),
-			"coreroles": translation{
+			"globalroles": translation{
 				resource:  "roles",
 				attribute: "uid",
 				verbMapping: map[string]string{
@@ -239,9 +728,8 @@ func NewMapperRegistry() MapperRegistry {
 					utils.VerbList:  "roles:read",
 					utils.VerbWatch: "roles:read",
 				},
-				folderSupport: false,
-				// No need to skip scope on create for roles because we translate `permissions:type:delegate` to `roles:*``
-				skipScopeOnVerb: nil,
+				folderSupport:    false,
+				useWildcardScope: true,
 			},
 			"roles": translation{
 				resource:  "roles",
@@ -279,15 +767,20 @@ func NewMapperRegistry() MapperRegistry {
 		},
 		"provisioning.grafana.app": {
 			"repositories": newResourceTranslation("provisioning.repositories", "uid", false, skipScopeOnAllVerbs),
+			"connections":  newResourceTranslation("provisioning.connections", "uid", false, skipScopeOnAllVerbs),
 			"jobs":         newResourceTranslation("provisioning.jobs", "uid", false, skipScopeOnAllVerbs),
 			"historicjobs": newResourceTranslation("provisioning.historicjobs", "uid", false, skipScopeOnAllVerbs),
+			"settings":     newResourceTranslation("provisioning.settings", "", false, skipScopeOnAllVerbs),
+			"stats":        newResourceTranslation("provisioning.stats", "", false, skipScopeOnAllVerbs),
 		},
 		"secret.grafana.app": {
 			"securevalues": newResourceTranslation("secret.securevalues", "uid", false, nil),
 			"keepers":      newResourceTranslation("secret.keepers", "uid", false, nil),
 		},
-		"query.grafana.app": {
-			"query": translation{
+		"datasource.grafana.app": {
+			// Unified storage keeps every datasource type under this group
+			"datasources": newDatasourceQueryTranslation(),
+			"datasources/query": translation{
 				resource:  "datasources",
 				attribute: "uid",
 				verbMapping: map[string]string{
@@ -296,23 +789,99 @@ func NewMapperRegistry() MapperRegistry {
 				folderSupport:   false,
 				skipScopeOnVerb: nil,
 			},
+			// Only datasources:admin carries the caching actions.
+			"datasources/caching": translation{
+				resource:  "datasources",
+				attribute: "uid",
+				verbMapping: map[string]string{
+					utils.VerbGet:              "datasources.caching:read",
+					utils.VerbList:             "datasources.caching:read",
+					utils.VerbWatch:            "datasources.caching:read",
+					utils.VerbCreate:           "datasources.caching:write",
+					utils.VerbUpdate:           "datasources.caching:write",
+					utils.VerbPatch:            "datasources.caching:write",
+					utils.VerbDelete:           "datasources.caching:write",
+					utils.VerbDeleteCollection: "datasources.caching:write",
+				},
+				actionSetMapping: map[string][]string{
+					utils.VerbGet:              {"datasources:admin"},
+					utils.VerbList:             {"datasources:admin"},
+					utils.VerbWatch:            {"datasources:admin"},
+					utils.VerbCreate:           {"datasources:admin"},
+					utils.VerbUpdate:           {"datasources:admin"},
+					utils.VerbPatch:            {"datasources:admin"},
+					utils.VerbDelete:           {"datasources:admin"},
+					utils.VerbDeleteCollection: {"datasources:admin"},
+				},
+				folderSupport:   false,
+				skipScopeOnVerb: nil,
+			},
 		},
 		"plugins.grafana.app": {
-			"plugins":     newResourceTranslation("plugins.plugins", "uid", false, nil),
-			"pluginsmeta": newResourceTranslation("plugins.pluginsmeta", "uid", false, nil),
+			"plugins": newResourceTranslation("plugins.plugins", "uid", false, nil),
+			"metas":   newResourceTranslation("plugins.metas", "uid", false, nil),
+			// Unified storage keeps every app plugin's settings here, named by plugin ID
+			"app": newAppSettingsTranslation(),
+		},
+		"advisor.grafana.app": {
+			"checks":       newResourceTranslation("advisor.checks", "uid", false, nil),
+			"checktypes":   newResourceTranslation("advisor.checktypes", "uid", false, nil),
+			"register":     newResourceTranslation("advisor.register", "uid", false, nil),
+			"translations": newResourceTranslation("advisor.translations", "uid", false, nil),
+		},
+		"annotation.grafana.app": {
+			// Uses "type" as scope attribute for org-level annotations (e.g. annotations:type:organization).
+			// No actionSetMapping — dashboard action sets don't apply to org-level annotations.
+			"annotations": newResourceTranslation("annotations", "type", false, nil),
+		},
+		"setting.grafana.app": {
+			"settings": newSettingsTranslation(),
 		},
 	})
 
 	return mapper
 }
 
-func (m mapper) Get(group, resource string) (Mapping, bool) {
+// newPermissionsDelegationTranslation maps a delegation check to the RBAC
+// action being delegated. It mirrors the static permissions entry, except the
+// action comes from the request rather than a fixed verb mapping, so holding
+// a permissions:type:* scope on one action cannot authorize delegating another.
+func newPermissionsDelegationTranslation(action string) Mapping {
+	return &translation{
+		resource:  "permissions",
+		attribute: "type",
+		verbMapping: map[string]string{
+			utils.VerbCreate: action,
+			utils.VerbUpdate: action,
+			utils.VerbPatch:  action,
+		},
+		folderSupport: false,
+		skipWildcard:  true,
+	}
+}
+
+func (m mapper) Get(group, resource, subresource string) (Mapping, bool) {
+	group, resource, subresource = datasourcek8s.AuthorizationResource(group, resource, subresource)
+	// Delegation checks name the RBAC action being delegated as the subresource
+	// of the permissions pseudo-resource. The actions are open-ended, so the
+	// translation is built from the request instead of the static table. Only
+	// action-shaped values (containing a colon) are captured, so a real
+	// subresource of a future permissions resource falls through untouched.
+	if group == "iam.grafana.app" && resource == "permissions" && strings.Contains(subresource, ":") {
+		return newPermissionsDelegationTranslation(subresource), true
+	}
+
 	resources, ok := m[group]
 	if !ok {
 		return nil, false
 	}
 
-	t, ok := resources[resource]
+	lookupResource := resource
+	if subresource != "" {
+		lookupResource = resource + "/" + subresource
+	}
+
+	t, ok := resources[lookupResource]
 	if !ok {
 		return nil, false
 	}
@@ -321,15 +890,40 @@ func (m mapper) Get(group, resource string) (Mapping, bool) {
 }
 
 func (m mapper) GetAll(group string) []Mapping {
+	mappings := m.ResourceMappings(group)
+	if mappings == nil {
+		return nil
+	}
+	translations := make([]Mapping, 0, len(mappings))
+	for _, mapping := range mappings {
+		translations = append(translations, mapping.Mapping)
+	}
+
+	return translations
+}
+
+func (m mapper) ResourceMappings(group string) []ResourceMapping {
 	resources, ok := m[group]
 	if !ok {
 		return nil
 	}
 
-	translations := make([]Mapping, 0, len(resources))
-	for _, t := range resources {
-		translations = append(translations, &t)
+	mappings := make([]ResourceMapping, 0, len(resources))
+	for apiResource, t := range resources {
+		mapping := t
+		mappings = append(mappings, ResourceMapping{
+			APIResource: apiResource,
+			Mapping:     &mapping,
+		})
 	}
 
-	return translations
+	return mappings
+}
+
+func (m mapper) GetGroups() []string {
+	groups := make([]string, 0, len(m))
+	for group := range m {
+		groups = append(groups, group)
+	}
+	return groups
 }

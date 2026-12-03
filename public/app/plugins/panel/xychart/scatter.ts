@@ -3,25 +3,26 @@ import uPlot from 'uplot';
 
 import {
   FALLBACK_COLOR,
-  Field,
+  type Field,
   FieldType,
   formattedValueToString,
   getFieldColorModeForField,
-  GrafanaTheme2,
+  type GrafanaTheme2,
   MappingType,
   SpecialValueMatch,
   ThresholdsMode,
   colorManipulator,
 } from '@grafana/data';
+import { t } from '@grafana/i18n';
 import { AxisPlacement, FieldColorModeId, ScaleDirection, ScaleOrientation, VisibilityMode } from '@grafana/schema';
 import { UPlotConfigBuilder } from '@grafana/ui';
-import { FacetedData, FacetSeries } from '@grafana/ui/internal';
+import { type FacetedData, type FacetSeries } from '@grafana/ui/internal';
 
-import { pointWithin, Quadtree, Rect } from '../barchart/quadtree';
+import { pointWithin, Quadtree, type Rect } from '../barchart/quadtree';
 import { valuesToFills } from '../heatmap/utils';
 
 import { PointShape } from './panelcfg.gen';
-import { XYSeries } from './types2';
+import { type XYSeries } from './types2';
 import { getCommonPrefixSuffix } from './utils';
 
 interface DrawBubblesOpts {
@@ -39,7 +40,7 @@ interface DrawBubblesOpts {
 
 export const prepConfig = (xySeries: XYSeries[], theme: GrafanaTheme2) => {
   if (xySeries.length === 0) {
-    return { builder: null, prepData: () => [] };
+    return { builder: null, prepData: () => [], warn: t('xychart.errors.nodata', 'No data') };
   }
 
   let qt: Quadtree;
@@ -111,7 +112,7 @@ export const prepConfig = (xySeries: XYSeries[], theme: GrafanaTheme2) => {
           let sizes = opts.disp.size.values(u, seriesIdx);
           // let pointColors = opts.disp.color.values(u, seriesIdx);
           let pointColors = dispColors[seriesIdx - 1].values; // idxs
-          let pointPalette = dispColors[seriesIdx - 1].index as Array<CanvasRenderingContext2D['fillStyle']>;
+          let pointPalette = dispColors[seriesIdx - 1].index;
           let paletteHasAlpha = dispColors[seriesIdx - 1].hasAlpha;
 
           let isSquare = scatterInfo.pointShape === PointShape.Square;
@@ -137,9 +138,10 @@ export const prepConfig = (xySeries: XYSeries[], theme: GrafanaTheme2) => {
                 if (colorByValue) {
                   if (pointColors[i] !== curColorIdx) {
                     curColorIdx = pointColors[i];
-                    let c = curColorIdx === -1 ? FALLBACK_COLOR : pointPalette[curColorIdx];
-                    u.ctx.fillStyle = paletteHasAlpha ? c : colorManipulator.alpha(c as string, pointAlpha);
-                    u.ctx.strokeStyle = colorManipulator.alpha(c as string, 1);
+                    let c =
+                      curColorIdx === undefined || curColorIdx === -1 ? FALLBACK_COLOR : pointPalette[curColorIdx];
+                    u.ctx.fillStyle = paletteHasAlpha ? c : colorManipulator.alpha(c, pointAlpha);
+                    u.ctx.strokeStyle = colorManipulator.alpha(c, 1);
                   }
                 }
 
@@ -445,7 +447,7 @@ export const prepConfig = (xySeries: XYSeries[], theme: GrafanaTheme2) => {
 
     if (f != null) {
       Object.assign(cfg, fieldValueColors(f, theme));
-      cfg.hasAlpha = cfg.index.some((v) => !(v as string).endsWith('ff'));
+      cfg.hasAlpha = cfg.index.some((v) => !v.endsWith('ff'));
     }
 
     return cfg;
@@ -483,14 +485,20 @@ export const prepConfig = (xySeries: XYSeries[], theme: GrafanaTheme2) => {
           let maxVal = sizeRange.max;
           let valRange = maxVal - minVal;
 
-          diams = Array(len);
+          // Equal size values make valRange 0, which would produce NaN diameters.
+          // Point size is the configured fixed size. It is hidden when show is lines.
+          if (valRange === 0) {
+            diams = Array(len).fill(s.y.field.config.custom.pointSize.fixed);
+          } else {
+            diams = Array(len);
 
-          for (let i = 0; i < vals.length; i++) {
-            let val = vals[i];
+            for (let i = 0; i < vals.length; i++) {
+              let val = vals[i];
 
-            let valPct = (val - minVal) / valRange;
-            let pxArea = minPx + valPct * pxRange;
-            diams[i] = pxArea ** 0.5;
+              let valPct = (val - minVal) / valRange;
+              let pxArea = minPx + valPct * pxRange;
+              diams[i] = pxArea ** 0.5;
+            }
           }
         } else {
           diams = Array(len).fill(s.size.fixed!);
@@ -506,7 +514,7 @@ export const prepConfig = (xySeries: XYSeries[], theme: GrafanaTheme2) => {
     ];
   }
 
-  return { builder, prepData };
+  return { builder, prepData, warn: null };
 };
 
 export type PrepData = (xySeries: XYSeries[]) => FacetedData;
@@ -554,8 +562,8 @@ function getHex8Color(color: string, theme: GrafanaTheme2) {
   return tinycolor(theme.visualization.getColorByName(color)).toHex8String();
 }
 
-interface FieldColorValues {
-  index: unknown[];
+export interface FieldColorValues {
+  index: string[];
   getOne: GetOneValue;
   getAll: GetAllValues;
 }
@@ -567,8 +575,10 @@ type GetAllValues = (values: unknown[], min?: number, max?: number) => number[];
 type GetOneValue = (value: unknown, min?: number, max?: number) => number;
 
 /** compiler for values to palette color idxs (from thresholds, mappings, by-value gradients) */
-function fieldValueColors(f: Field, theme: GrafanaTheme2): FieldColorValues {
-  let index: unknown[] = [];
+// exported for golden tests that freeze its palette+index output ahead of the
+// field.display.colors() migration
+export function fieldValueColors(f: Field, theme: GrafanaTheme2): FieldColorValues {
+  let index: string[] = [];
   let getAll: GetAllValues = () => [];
   let getOne: GetOneValue = () => -1;
 
@@ -665,7 +675,7 @@ function fieldValueColors(f: Field, theme: GrafanaTheme2): FieldColorValues {
       index[i] = getHex8Color(calc(pct, pct), theme);
     }
 
-    getAll = (vals, min, max) => valuesToFills(vals as number[], index as string[], min!, max!);
+    getAll = (vals, min, max) => valuesToFills(vals as number[], index, min!, max!);
   }
 
   if (conds !== '') {

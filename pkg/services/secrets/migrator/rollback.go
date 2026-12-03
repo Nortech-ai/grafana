@@ -1,14 +1,15 @@
+//nolint:staticcheck // SA1019: Legacy envelope encryption migrator; intentionally uses deprecated secrets manager types.
 package migrator
 
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 
 	"github.com/grafana/grafana/pkg/infra/db"
 	"github.com/grafana/grafana/pkg/services/encryption"
 	"github.com/grafana/grafana/pkg/services/ngalert/notifier"
+	"github.com/grafana/grafana/pkg/services/ngalert/notifier/legacy_storage"
 	"github.com/grafana/grafana/pkg/services/secrets/manager"
 	"github.com/grafana/grafana/pkg/services/ssosettings/models"
 )
@@ -243,7 +244,7 @@ func (s alertingSecret) Rollback(
 				return err
 			}
 
-			for _, receiver := range postableUserConfig.AlertmanagerConfig.Receivers {
+			for _, receiver := range postableUserConfig.Receivers {
 				for _, gmr := range receiver.GrafanaManagedReceivers {
 					for k, v := range gmr.SecureSettings {
 						decoded, err := base64.StdEncoding.DecodeString(v)
@@ -269,7 +270,7 @@ func (s alertingSecret) Rollback(
 				}
 			}
 
-			marshalled, err := json.Marshal(postableUserConfig)
+			marshalled, err := legacy_storage.SerializeAlertmanagerConfig(*postableUserConfig)
 			if err != nil {
 				logger.Warn("Could not marshal configuration while rolling it back", "id", result.Id, "error", err)
 				return err

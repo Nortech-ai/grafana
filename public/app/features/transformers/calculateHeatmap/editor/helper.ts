@@ -1,13 +1,13 @@
-import { PanelOptionsEditorBuilder } from '@grafana/data';
+import { type PanelOptionsEditorBuilder } from '@grafana/data';
 import { t } from '@grafana/i18n';
-import { ScaleDistribution, HeatmapCalculationMode, HeatmapCalculationOptions } from '@grafana/schema';
+import { ScaleDistribution, HeatmapCalculationMode, type HeatmapCalculationOptions } from '@grafana/schema';
 import { ScaleDistributionEditor } from '@grafana/ui/internal';
 
 import { AxisEditor } from './AxisEditor';
 
-export function addHeatmapCalculationOptions(
+export function addHeatmapCalculationOptions<TOptions>(
   prefix: string,
-  builder: PanelOptionsEditorBuilder<any>,
+  builder: PanelOptionsEditorBuilder<TOptions>,
   source?: HeatmapCalculationOptions,
   category?: string[]
 ) {

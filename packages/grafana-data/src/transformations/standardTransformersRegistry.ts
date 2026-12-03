@@ -1,8 +1,8 @@
-import * as React from 'react';
+import type * as React from 'react';
 
-import { DataFrame } from '../types/dataFrame';
-import { DataTransformerInfo } from '../types/transformations';
-import { Registry, RegistryItem } from '../utils/Registry';
+import { type DataFrame } from '../types/dataFrame';
+import { type DataTransformerInfo } from '../types/transformations';
+import { Registry, type RegistryItem } from '../utils/Registry';
 
 export interface TransformerUIProps<T> {
   /**
@@ -18,9 +18,39 @@ export interface TransformerUIProps<T> {
 
 export interface TransformerRegistryItem<TOptions = any> extends RegistryItem {
   /**
-   * Object describing transformer configuration
+   * Resolver for the transformer configuration. Returns a promise that resolves to the
+   * DataTransformerInfo containing the operator function and metadata.
+   * Use `Promise.resolve(info)` for eagerly-loaded transformers.
    */
-  transformation: DataTransformerInfo<TOptions>;
+  transformation: () => Promise<DataTransformerInfo<TOptions>>;
+
+  /**
+   * Default options for this transformer, used when rendering the editor.
+   * Hoisted from DataTransformerInfo so it's available synchronously without
+   * resolving the transformation promise.
+   */
+  defaultOptions?: Partial<TOptions>;
+
+  /**
+   * Checks whether this transformer is applicable to the given data.
+   * Hoisted from DataTransformerInfo so the picker can check applicability
+   * without resolving the async transformation.
+   */
+  isApplicable?: (data: DataFrame[]) => number;
+
+  /**
+   * Description shown when the transformer is not applicable.
+   */
+  isApplicableDescription?: string | ((data: DataFrame[]) => string);
+
+  /**
+   * True when the transformer generates a dynamic refId for its output frame(s).
+   * Hoisted from DataTransformerInfo so the editor can show the dynamic refId
+   * without resolving the async transformation.
+   *
+   * A function when it depends on configuration — see {@link DataTransformerInfo.usesDynamicRefId}.
+   */
+  usesDynamicRefId?: boolean | ((options: TOptions) => boolean);
 
   /** Markdown with more detailed description and help */
   help?: string;
@@ -49,6 +79,18 @@ export interface TransformerRegistryItem<TOptions = any> extends RegistryItem {
    * Image representing the transformer, for light themes
    */
   imageLight: string;
+}
+
+/**
+ * Resolves {@link TransformerRegistryItem.usesDynamicRefId} against the transformation's current
+ * options, so callers do not have to care whether it is declared as a flag or a predicate.
+ */
+export function transformerUsesDynamicRefId<TOptions>(
+  item: TransformerRegistryItem<TOptions>,
+  options: TOptions
+): boolean {
+  const { usesDynamicRefId } = item;
+  return typeof usesDynamicRefId === 'function' ? usesDynamicRefId(options) : usesDynamicRefId === true;
 }
 
 export enum TransformerCategory {

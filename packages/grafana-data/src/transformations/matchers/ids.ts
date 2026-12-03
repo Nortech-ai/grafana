@@ -2,6 +2,7 @@
 
 // Builtin Predicates
 // not using 'any' and 'never' since they are reserved keywords
+/** @deprecated will be removed in a future release */
 export enum MatcherID {
   anyMatch = 'anyMatch', // checks children
   allMatch = 'allMatch', // checks children
@@ -55,4 +56,5 @@ export enum ValueMatcherID {
   substring = 'substring',
   notSubstring = 'notSubstring',
   between = 'between',
+  inSet = 'inSet',
 }

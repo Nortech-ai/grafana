@@ -1,23 +1,33 @@
-import { NavModel, NavModelItem, PageLayoutType, arrayUtils } from '@grafana/data';
-import { t } from '@grafana/i18n';
-import { SceneComponentProps, SceneObjectBase } from '@grafana/scenes';
-import { DashboardLink } from '@grafana/schema';
-import { Page } from 'app/core/components/Page/Page';
+import { lazy, Suspense } from 'react';
 
-import { DashboardScene } from '../scene/DashboardScene';
-import { NavToolbarActions } from '../scene/NavToolbarActions';
-import { DashboardLinkForm } from '../settings/links/DashboardLinkForm';
-import { DashboardLinkList } from '../settings/links/DashboardLinkList';
-import { NEW_LINK } from '../settings/links/utils';
+import { arrayUtils } from '@grafana/data';
+import { type SceneComponentProps, SceneObjectBase } from '@grafana/scenes';
+import { type DashboardLink } from '@grafana/schema';
+import { Spinner } from '@grafana/ui';
+
+import { type DashboardScene } from '../scene/DashboardScene';
+import { NEW_LINK, isLinkEditable } from '../settings/links/utils';
 import { getDashboardSceneFor } from '../utils/utils';
 
 import { EditListViewSceneUrlSync } from './EditListViewSceneUrlSync';
-import { DashboardEditView, DashboardEditListViewState, useDashboardEditPageNav } from './utils';
+import { type DashboardEditView, type DashboardEditListViewState } from './utils';
+
+const DashboardLinksEditViewRenderer = lazy(() =>
+  import('./SettingsRenderers').then((m) => ({ default: m.DashboardLinksEditViewRenderer }))
+);
+
+function LazyDashboardLinksEditViewRenderer(props: SceneComponentProps<DashboardLinksEditView>) {
+  return (
+    <Suspense fallback={<Spinner />}>
+      <DashboardLinksEditViewRenderer {...props} />
+    </Suspense>
+  );
+}
 
 export interface DashboardLinksEditViewState extends DashboardEditListViewState {}
 
 export class DashboardLinksEditView extends SceneObjectBase<DashboardLinksEditViewState> implements DashboardEditView {
-  static Component = DashboardLinksEditViewRenderer;
+  static Component = LazyDashboardLinksEditViewRenderer;
 
   protected _urlSync = new EditListViewSceneUrlSync(this);
 
@@ -42,9 +52,12 @@ export class DashboardLinksEditView extends SceneObjectBase<DashboardLinksEditVi
     this.setState({ editIndex: this.links.length - 1 });
   };
 
-  public onDelete = (idx: number) => {
-    this.links = [...this.links.slice(0, idx), ...this.links.slice(idx + 1)];
-
+  public onDelete = (editableIndex: number) => {
+    const index = this.convertEditableIndexToIndex(editableIndex);
+    if (index === -1) {
+      return;
+    }
+    this.links = [...this.links.slice(0, index), ...this.links.slice(index + 1)];
     this.setState({ editIndex: undefined });
   };
 
@@ -52,8 +65,13 @@ export class DashboardLinksEditView extends SceneObjectBase<DashboardLinksEditVi
     this.links = [...this.links, { ...link }];
   };
 
-  public onOrderChange = (idx: number, direction: number) => {
-    this.links = arrayUtils.moveItemImmutably(this.links, idx, idx + direction);
+  public onOrderChange = (editableIndex: number, direction: number) => {
+    const index = this.convertEditableIndexToIndex(editableIndex);
+    const targetIndex = this.convertEditableIndexToIndex(editableIndex + direction);
+    if (index === -1 || targetIndex === -1) {
+      return;
+    }
+    this.links = arrayUtils.moveItemImmutably(this.links, index, targetIndex);
   };
 
   public onEdit = (editIndex: number) => {
@@ -61,74 +79,32 @@ export class DashboardLinksEditView extends SceneObjectBase<DashboardLinksEditVi
   };
 
   public onUpdateLink = (link: DashboardLink) => {
-    const idx = this.state.editIndex;
-
-    if (idx === undefined) {
+    const editableIndex = this.state.editIndex;
+    if (editableIndex === undefined) {
       return;
     }
-
-    this.links = [...this.links.slice(0, idx), link, ...this.links.slice(idx + 1)];
+    const index = this.convertEditableIndexToIndex(editableIndex);
+    if (index === -1) {
+      return;
+    }
+    this.links = [...this.links.slice(0, index), link, ...this.links.slice(index + 1)];
   };
+
+  private convertEditableIndexToIndex(editableIndex: number): number {
+    const links = this.links;
+    let count = 0;
+    for (let i = 0; i < links.length; i++) {
+      if (isLinkEditable(links[i])) {
+        if (count === editableIndex) {
+          return i;
+        }
+        count++;
+      }
+    }
+    return -1;
+  }
 
   public onGoBack = () => {
     this.setState({ editIndex: undefined });
   };
-}
-
-function DashboardLinksEditViewRenderer({ model }: SceneComponentProps<DashboardLinksEditView>) {
-  const { editIndex } = model.useState();
-  const dashboard = getDashboardSceneFor(model);
-  const { links } = dashboard.useState();
-  const { navModel, pageNav } = useDashboardEditPageNav(dashboard, model.getUrlKey());
-  const linkToEdit = editIndex !== undefined ? links[editIndex] : undefined;
-
-  if (linkToEdit) {
-    return (
-      <EditLinkView
-        pageNav={pageNav}
-        navModel={navModel}
-        link={linkToEdit}
-        dashboard={dashboard}
-        onChange={model.onUpdateLink}
-        onGoBack={model.onGoBack}
-      />
-    );
-  }
-
-  return (
-    <Page navModel={navModel} pageNav={pageNav} layout={PageLayoutType.Standard}>
-      <NavToolbarActions dashboard={dashboard} />
-      <DashboardLinkList
-        links={links}
-        onNew={model.onNewLink}
-        onEdit={model.onEdit}
-        onDelete={model.onDelete}
-        onDuplicate={model.onDuplicate}
-        onOrderChange={model.onOrderChange}
-      />
-    </Page>
-  );
-}
-
-interface EditLinkViewProps {
-  link?: DashboardLink;
-  pageNav: NavModelItem;
-  navModel: NavModel;
-  dashboard: DashboardScene;
-  onChange: (link: DashboardLink) => void;
-  onGoBack: () => void;
-}
-
-function EditLinkView({ pageNav, link, navModel, dashboard, onChange, onGoBack }: EditLinkViewProps) {
-  const editLinkPageNav = {
-    text: t('dashboard-scene.edit-link-view.edit-link-page-nav.text.edit-link', 'Edit link'),
-    parentItem: pageNav,
-  };
-
-  return (
-    <Page navModel={navModel} pageNav={editLinkPageNav} layout={PageLayoutType.Standard}>
-      <NavToolbarActions dashboard={dashboard} />
-      <DashboardLinkForm link={link!} onUpdate={onChange} onGoBack={onGoBack} />
-    </Page>
-  );
 }

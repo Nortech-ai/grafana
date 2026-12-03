@@ -3,12 +3,15 @@ package builders
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	dashV1 "github.com/grafana/grafana/apps/dashboard/pkg/apis/dashboard/v1beta1"
+	dashboardapp "github.com/grafana/grafana/apps/dashboard/pkg/apis"
+	dashV1 "github.com/grafana/grafana/apps/dashboard/pkg/apis/dashboard/v1"
 	"github.com/grafana/grafana/pkg/apimachinery/utils"
 	"github.com/grafana/grafana/pkg/services/store/kind/dashboard"
 	"github.com/grafana/grafana/pkg/storage/unified/resource"
@@ -18,6 +21,7 @@ import (
 const DASHBOARD_SCHEMA_VERSION = "schema_version"
 const DASHBOARD_LINK_COUNT = "link_count"
 const DASHBOARD_PANEL_TYPES = "panel_types"
+const DASHBOARD_PANEL_TITLE = "panel_title"
 const DASHBOARD_DS_TYPES = "ds_types"
 const DASHBOARD_TRANSFORMATIONS = "transformation"
 const DASHBOARD_LIBRARY_PANEL_REFERENCE = "reference.LibraryPanel"
@@ -38,151 +42,15 @@ const DASHBOARD_ERRORS_LAST_30_DAYS = "errors_last_30_days"
 const DASHBOARD_ERRORS_TOTAL = "errors_total"
 const DASHBOARD_ERRORS_TODAY = "errors_today"
 
+// DashboardSearchFields are read from the generated dashboard manifest, where
+// they are declared in apps/dashboard/kinds/manifest.cue. They are all computed
+// fields (no resource path); DashboardDocumentBuilder fills them in from the
+// parsed spec and the usage-insights stats.
+var DashboardSearchFields = resource.NewManifestBackedProvider(
+	dashboardapp.LocalManifest().ManifestData,
+).Fields(dashV1.DashboardResourceInfo.GroupVersionResource())
+
 func DashboardBuilder(namespaced resource.NamespacedDocumentSupplier) (resource.DocumentBuilderInfo, error) {
-	fields, err := resource.NewSearchableDocumentFields([]*resourcepb.ResourceTableColumnDefinition{
-		{
-			Name:        DASHBOARD_SCHEMA_VERSION,
-			Type:        resourcepb.ResourceTableColumnDefinition_INT32,
-			Description: "Numeric version saying when the schema was saved",
-			Properties: &resourcepb.ResourceTableColumnDefinition_Properties{
-				NotNull: true,
-			},
-		},
-		{
-			Name:        DASHBOARD_LINK_COUNT,
-			Type:        resourcepb.ResourceTableColumnDefinition_INT32,
-			Description: "How many links appear on the page",
-		},
-		{
-			Name:        DASHBOARD_PANEL_TYPES,
-			Type:        resourcepb.ResourceTableColumnDefinition_STRING,
-			IsArray:     true,
-			Description: "How many links appear on the page",
-			Properties: &resourcepb.ResourceTableColumnDefinition_Properties{
-				Filterable: true,
-			},
-		},
-		{
-			Name:        DASHBOARD_ERRORS_TODAY,
-			Type:        resourcepb.ResourceTableColumnDefinition_INT64,
-			Description: "Number of errors that occurred today",
-			Properties: &resourcepb.ResourceTableColumnDefinition_Properties{
-				Filterable: true,
-			},
-		},
-		{
-			Name:        DASHBOARD_ERRORS_LAST_1_DAYS,
-			Type:        resourcepb.ResourceTableColumnDefinition_INT64,
-			Description: "Number of errors that occurred in the last 1 days",
-			Properties: &resourcepb.ResourceTableColumnDefinition_Properties{
-				Filterable: true,
-			},
-		},
-		{
-			Name:        DASHBOARD_ERRORS_LAST_7_DAYS,
-			Type:        resourcepb.ResourceTableColumnDefinition_INT64,
-			Description: "Number of errors that occurred in the last 7 days",
-			Properties: &resourcepb.ResourceTableColumnDefinition_Properties{
-				Filterable: true,
-			},
-		},
-		{
-			Name:        DASHBOARD_ERRORS_LAST_30_DAYS,
-			Type:        resourcepb.ResourceTableColumnDefinition_INT64,
-			Description: "Number of errors that occurred in the last 30 days",
-			Properties: &resourcepb.ResourceTableColumnDefinition_Properties{
-				Filterable: true,
-			},
-		},
-		{
-			Name:        DASHBOARD_ERRORS_TOTAL,
-			Type:        resourcepb.ResourceTableColumnDefinition_INT64,
-			Description: "Total number of errors",
-			Properties: &resourcepb.ResourceTableColumnDefinition_Properties{
-				Filterable: true,
-			},
-		},
-		{
-			Name:        DASHBOARD_QUERIES_TODAY,
-			Type:        resourcepb.ResourceTableColumnDefinition_INT64,
-			Description: "Number of queries that occurred today",
-			Properties: &resourcepb.ResourceTableColumnDefinition_Properties{
-				Filterable: true,
-			},
-		},
-		{
-			Name:        DASHBOARD_QUERIES_LAST_1_DAYS,
-			Type:        resourcepb.ResourceTableColumnDefinition_INT64,
-			Description: "Number of queries that occurred in the last 1 days",
-			Properties: &resourcepb.ResourceTableColumnDefinition_Properties{
-				Filterable: true,
-			},
-		},
-		{
-			Name:        DASHBOARD_QUERIES_LAST_7_DAYS,
-			Type:        resourcepb.ResourceTableColumnDefinition_INT64,
-			Description: "Number of queries that occurred in the last 7 days",
-			Properties: &resourcepb.ResourceTableColumnDefinition_Properties{
-				Filterable: true,
-			},
-		},
-		{
-			Name:        DASHBOARD_QUERIES_LAST_30_DAYS,
-			Type:        resourcepb.ResourceTableColumnDefinition_INT64,
-			Description: "Number of queries that occurred in the last 30 days",
-			Properties: &resourcepb.ResourceTableColumnDefinition_Properties{
-				Filterable: true,
-			},
-		},
-		{
-			Name:        DASHBOARD_QUERIES_TOTAL,
-			Type:        resourcepb.ResourceTableColumnDefinition_INT64,
-			Description: "Total number of queries",
-			Properties: &resourcepb.ResourceTableColumnDefinition_Properties{
-				Filterable: true,
-			},
-		},
-		{
-			Name:        DASHBOARD_VIEWS_TODAY,
-			Type:        resourcepb.ResourceTableColumnDefinition_INT64,
-			Description: "Number of views that occurred today",
-			Properties: &resourcepb.ResourceTableColumnDefinition_Properties{
-				Filterable: true,
-			},
-		},
-		{
-			Name:        DASHBOARD_VIEWS_LAST_1_DAYS,
-			Type:        resourcepb.ResourceTableColumnDefinition_INT64,
-			Description: "Number of views that occurred in the last 1 days",
-			Properties: &resourcepb.ResourceTableColumnDefinition_Properties{
-				Filterable: true,
-			},
-		},
-		{
-			Name:        DASHBOARD_VIEWS_LAST_7_DAYS,
-			Type:        resourcepb.ResourceTableColumnDefinition_INT64,
-			Description: "Number of views that occurred in the last 7 days",
-			Properties: &resourcepb.ResourceTableColumnDefinition_Properties{
-				Filterable: true,
-			},
-		},
-		{
-			Name:        DASHBOARD_VIEWS_LAST_30_DAYS,
-			Type:        resourcepb.ResourceTableColumnDefinition_INT64,
-			Description: "Number of views that occurred in the last 30 days",
-			Properties: &resourcepb.ResourceTableColumnDefinition_Properties{
-				Filterable: true,
-			},
-		},
-		{
-			Name:        DASHBOARD_VIEWS_TOTAL,
-			Type:        resourcepb.ResourceTableColumnDefinition_INT64,
-			Description: "Total number of views",
-			Properties: &resourcepb.ResourceTableColumnDefinition_Properties{
-				Filterable: true,
-			},
-		},
-	})
 	if namespaced == nil {
 		namespaced = func(ctx context.Context, namespace string, blob resource.BlobSupport) (resource.DocumentBuilder, error) {
 			return &DashboardDocumentBuilder{
@@ -195,11 +63,11 @@ func DashboardBuilder(namespaced resource.NamespacedDocumentSupplier) (resource.
 			}, nil
 		}
 	}
+	gr := dashV1.DashboardResourceInfo.GroupResource()
 	return resource.DocumentBuilderInfo{
-		GroupResource: dashV1.DashboardResourceInfo.GroupResource(),
-		Fields:        fields,
+		GroupResource: gr,
 		Namespaced:    namespaced,
-	}, err
+	}, nil
 }
 
 type DashboardDocumentBuilder struct {
@@ -219,19 +87,20 @@ type DashboardDocumentBuilder struct {
 
 type DashboardStats interface {
 	GetStats(ctx context.Context, namespace string) (map[string]map[string]int64, error)
+	GetDashboardStats(ctx context.Context, namespace, dashboardUid string) (map[string]int64, error)
 }
 
 type DashboardStatsLookup = func(ctx context.Context, uid string) map[string]int64
 
-var _ resource.DocumentBuilder = &DashboardDocumentBuilder{}
+var _ resource.DocumentBuilder = (*DashboardDocumentBuilder)(nil)
 
 func (s *DashboardDocumentBuilder) BuildDocument(ctx context.Context, key *resourcepb.ResourceKey, rv int64, value []byte) (*resource.IndexableDocument, error) {
 	if s.Namespace != "" && s.Namespace != key.Namespace {
 		return nil, fmt.Errorf("invalid namespace")
 	}
 
-	tmp := &unstructured.Unstructured{}
-	err := tmp.UnmarshalJSON(value)
+	// Do not unmarshal spec, ReadDashboardWithLogContext already does that for the fields we need
+	tmp, err := unmarshalMetadataOnly(value)
 	if err != nil {
 		return nil, err
 	}
@@ -244,11 +113,8 @@ func (s *DashboardDocumentBuilder) BuildDocument(ctx context.Context, key *resou
 	blob := obj.GetBlob()
 	if blob != nil {
 		rsp, err := s.Blob.GetResourceBlob(ctx, key, blob, true)
-		if err != nil {
-			return nil, err
-		}
-		if rsp.Error != nil {
-			return nil, fmt.Errorf("error reading blob: %+v", rsp.Error)
+		if err := resource.ErrorFromResponse(rsp.GetError(), err); err != nil {
+			return nil, fmt.Errorf("error reading blob: %w", err)
 		}
 		value = rsp.Value
 	}
@@ -262,27 +128,34 @@ func (s *DashboardDocumentBuilder) BuildDocument(ctx context.Context, key *resou
 	}
 	// metadata name is the dashboard uid
 	summary.UID = obj.GetName()
-	summary.ID = obj.GetDeprecatedInternalID() // nolint:staticcheck
 
-	doc := resource.NewIndexableDocument(key, rv, obj)
-	doc.Title = summary.Title
+	doc := resource.NewIndexableDocument(key, rv, obj, summary.Title)
+	// TODO: add selectable fields
 	doc.Description = summary.Description
 	doc.Tags = summary.Tags
 
+	panelTitles := []string{}
 	panelTypes := []string{}
 	transformations := []string{}
 	dsTypes := []string{}
 
-	for _, p := range summary.Panels {
-		if p.Type != "" {
+	for p := range summary.PanelIterator() {
+		switch p.Type {
+		case "": // ignore
+		case "row": // row should map to a layout type when we support v2 constructs
+		default:
 			panelTypes = append(panelTypes, p.Type)
+		}
+
+		if len(p.Title) > 0 {
+			panelTitles = append(panelTitles, p.Title)
 		}
 		if len(p.Transformer) > 0 {
 			transformations = append(transformations, p.Transformer...)
 		}
 		if p.LibraryPanel != "" {
 			doc.References = append(doc.References, resource.ResourceReference{
-				Group:    "dashboards.grafana.app",
+				Group:    "dashboard.grafana.app",
 				Kind:     "LibraryPanel",
 				Name:     p.LibraryPanel,
 				Relation: "depends-on",
@@ -304,22 +177,24 @@ func (s *DashboardDocumentBuilder) BuildDocument(ctx context.Context, key *resou
 	}
 
 	doc.Fields = map[string]any{
-		DASHBOARD_SCHEMA_VERSION:        summary.SchemaVersion,
-		DASHBOARD_LINK_COUNT:            summary.LinkCount,
-		resource.SEARCH_FIELD_LEGACY_ID: summary.ID,
+		DASHBOARD_SCHEMA_VERSION: summary.SchemaVersion,
+		DASHBOARD_LINK_COUNT:     summary.LinkCount,
 	}
 
+	if len(panelTitles) > 0 {
+		doc.Fields[DASHBOARD_PANEL_TITLE] = panelTitles
+	}
 	if len(panelTypes) > 0 {
 		sort.Strings(panelTypes)
-		doc.Fields[DASHBOARD_PANEL_TYPES] = panelTypes
+		doc.Fields[DASHBOARD_PANEL_TYPES] = slices.Compact(panelTypes) // distinct values
 	}
 	if len(dsTypes) > 0 {
 		sort.Strings(dsTypes)
-		doc.Fields[DASHBOARD_DS_TYPES] = dsTypes
+		doc.Fields[DASHBOARD_DS_TYPES] = slices.Compact(dsTypes) // distinct values
 	}
 	if len(transformations) > 0 {
 		sort.Strings(transformations)
-		doc.Fields[DASHBOARD_TRANSFORMATIONS] = transformations
+		doc.Fields[DASHBOARD_TRANSFORMATIONS] = slices.Compact(transformations) // distinct values
 	}
 
 	for k, v := range s.Stats[summary.UID] {
@@ -329,34 +204,23 @@ func (s *DashboardDocumentBuilder) BuildDocument(ctx context.Context, key *resou
 	return doc, nil
 }
 
-func DashboardFields() []string {
-	baseFields := []string{
-		DASHBOARD_SCHEMA_VERSION,
-		DASHBOARD_LINK_COUNT,
-		DASHBOARD_PANEL_TYPES,
-		DASHBOARD_DS_TYPES,
-		DASHBOARD_TRANSFORMATIONS,
+// unmarshalMetadataOnly parses a K8s resource JSON and returns an
+// unstructured.Unstructured with only metadata populated (spec is omitted).
+// This avoids the cost of recursively parsing the (potentially huge) dashboard specs.
+func unmarshalMetadataOnly(data []byte) (*unstructured.Unstructured, error) {
+	var partial struct {
+		APIVersion string                 `json:"apiVersion"`
+		Kind       string                 `json:"kind"`
+		Metadata   map[string]interface{} `json:"metadata"`
 	}
-
-	return append(baseFields, UsageInsightsFields()...)
-}
-
-func UsageInsightsFields() []string {
-	return []string{
-		DASHBOARD_VIEWS_LAST_1_DAYS,
-		DASHBOARD_VIEWS_LAST_7_DAYS,
-		DASHBOARD_VIEWS_LAST_30_DAYS,
-		DASHBOARD_VIEWS_TODAY,
-		DASHBOARD_VIEWS_TOTAL,
-		DASHBOARD_QUERIES_LAST_1_DAYS,
-		DASHBOARD_QUERIES_LAST_7_DAYS,
-		DASHBOARD_QUERIES_LAST_30_DAYS,
-		DASHBOARD_QUERIES_TODAY,
-		DASHBOARD_QUERIES_TOTAL,
-		DASHBOARD_ERRORS_LAST_1_DAYS,
-		DASHBOARD_ERRORS_LAST_7_DAYS,
-		DASHBOARD_ERRORS_LAST_30_DAYS,
-		DASHBOARD_ERRORS_TODAY,
-		DASHBOARD_ERRORS_TOTAL,
+	if err := json.Unmarshal(data, &partial); err != nil {
+		return nil, err
 	}
+	return &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": partial.APIVersion,
+			"kind":       partial.Kind,
+			"metadata":   partial.Metadata,
+		},
+	}, nil
 }

@@ -2,10 +2,13 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
 
-	"k8s.io/apimachinery/pkg/api/errors"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
@@ -13,102 +16,52 @@ import (
 
 	"github.com/grafana/grafana/apps/shorturl/pkg/apis/shorturl/v1beta1"
 	"github.com/grafana/grafana/pkg/api/dtos"
-	"github.com/grafana/grafana/pkg/api/response"
 	"github.com/grafana/grafana/pkg/api/routing"
 	"github.com/grafana/grafana/pkg/middleware"
 	"github.com/grafana/grafana/pkg/registry/apps/shorturl"
 	grafanaapiserver "github.com/grafana/grafana/pkg/services/apiserver"
 	"github.com/grafana/grafana/pkg/services/apiserver/endpoints/request"
 	contextmodel "github.com/grafana/grafana/pkg/services/contexthandler/model"
-	"github.com/grafana/grafana/pkg/services/featuremgmt"
-	"github.com/grafana/grafana/pkg/services/shorturls"
 	"github.com/grafana/grafana/pkg/setting"
 	"github.com/grafana/grafana/pkg/util"
 	"github.com/grafana/grafana/pkg/util/errhttp"
 	"github.com/grafana/grafana/pkg/web"
 )
 
+// shortURLReplacementCollectionPath is the app-platform resource collection
+// that replaces legacy /api/short-urls creation. Its GET verb is "list" and
+// is admin-only (see apps/shorturl/pkg/app/authorizer.go), so it must not be
+// advertised as the replacement for the get-by-uid handler.
+const shortURLReplacementCollectionPath = "/apis/shorturl.grafana.app/v1beta1/namespaces/{namespace}/shorturls"
+
+// shortURLReplacementItemPath returns the single-resource path that replaces
+// the legacy get-by-uid endpoint; its GET verb is "get", open to any role.
+func shortURLReplacementItemPath(uid string) string {
+	return shortURLReplacementCollectionPath + "/" + uid
+}
+
+// setShortURLDeprecationHeaders marks a legacy short-url response as
+// deprecated per the API deprecation checklist. Update
+// X-API-Deprecation-Date if the announcement date changes.
+func setShortURLDeprecationHeaders(c *contextmodel.ReqContext, replacement string) {
+	c.Resp.Header().Set("Warning", `299 - "Deprecated API: use the Grafana App Platform Short URL API instead."`)
+	c.Resp.Header().Set("X-API-Deprecation-Date", "2026-09-14")
+	c.Resp.Header().Set("X-API-Replacement", replacement)
+}
+
 func (hs *HTTPServer) registerShortURLAPI(apiRoute routing.RouteRegister) {
 	reqSignedIn := middleware.ReqSignedIn
 
-	//nolint:staticcheck // not yet migrated to OpenFeature
-	if hs.Features.IsEnabledGlobally(featuremgmt.FlagKubernetesShortURLs) {
-		handler := newShortURLK8sHandler(hs)
-		apiRoute.Post("/api/short-urls", reqSignedIn, handler.createKubernetesShortURLsHandler)
-		apiRoute.Get("/api/short-urls/:uid", reqSignedIn, handler.getKubernetesShortURLsHandler)
-		apiRoute.Get("/goto/:uid", reqSignedIn, handler.getKubernetesRedirectFromShortURL, hs.Index)
-	} else {
-		apiRoute.Post("/api/short-urls", reqSignedIn, hs.createShortURL)
-		apiRoute.Get("/api/short-urls/:uid", reqSignedIn, hs.getShortURL)
-		apiRoute.Get("/goto/:uid", reqSignedIn, hs.redirectFromShortURL, hs.Index)
-	}
-}
+	handler := newShortURLK8sHandler(hs)
 
-// createShortURL handles requests to create short URLs.
-func (hs *HTTPServer) createShortURL(c *contextmodel.ReqContext) response.Response {
-	cmd := &dtos.CreateShortURLCmd{}
-	if err := web.Bind(c.Req, &cmd); err != nil {
-		return response.Err(shorturls.ErrShortURLBadRequest.Errorf("bad request data: %w", err))
-	}
-	hs.log.Debug("Received request to create short URL", "path", cmd.Path)
-	shortURL, err := hs.ShortURLService.CreateShortURL(c.Req.Context(), c.SignedInUser, cmd)
-	if err != nil {
-		return response.Err(err)
-	}
+	// Deprecated: use /apis/shorturl.grafana.app/ instead
+	apiRoute.Post("/api/short-urls", reqSignedIn, handler.createKubernetesShortURLsHandler)
+	// Deprecated: use /apis/shorturl.grafana.app/ instead
+	apiRoute.Get("/api/short-urls/:uid", reqSignedIn, handler.getKubernetesShortURLsHandler)
 
-	shortURLDTO := hs.ShortURLService.ConvertShortURLToDTO(shortURL, hs.Cfg.AppURL)
-	c.Logger.Debug("Created short URL", "url", shortURLDTO.URL)
-
-	return response.JSON(http.StatusOK, shortURLDTO)
-}
-
-func (hs *HTTPServer) redirectFromShortURL(c *contextmodel.ReqContext) {
-	shortURLUID := web.Params(c.Req)[":uid"]
-
-	if !util.IsValidShortUID(shortURLUID) {
-		return
-	}
-
-	shortURL, err := hs.ShortURLService.GetShortURLByUID(c.Req.Context(), c.SignedInUser, shortURLUID)
-	if err != nil {
-		// If we didn't get the URL for whatever reason, we redirect to the
-		// main page, otherwise we get into an endless loops of redirects, as
-		// we would try to redirect again.
-		if shorturls.ErrShortURLNotFound.Is(err) {
-			hs.log.Debug("Not redirecting short URL since not found", "uid", shortURLUID)
-			c.Redirect(hs.Cfg.AppURL, http.StatusPermanentRedirect)
-			return
-		}
-		hs.log.Error("Short URL redirection error", "err", err)
-		c.Redirect(hs.Cfg.AppURL, http.StatusTemporaryRedirect)
-		return
-	}
-
-	// Failure to update LastSeenAt should still allow to redirect
-	if err := hs.ShortURLService.UpdateLastSeenAt(c.Req.Context(), shortURL); err != nil {
-		hs.log.Error("Failed to update short URL last seen at", "error", err)
-	}
-
-	hs.log.Debug("Redirecting short URL", "path", shortURL.Path)
-	c.Redirect(setting.ToAbsUrl(shortURL.Path), http.StatusFound)
-}
-
-// getShortURL handles requests to get short URLs.
-func (hs *HTTPServer) getShortURL(c *contextmodel.ReqContext) response.Response {
-	shortURLUID := web.Params(c.Req)[":uid"]
-
-	if !util.IsValidShortUID(shortURLUID) {
-		return response.Err(shorturls.ErrShortURLBadRequest.Errorf("invalid uid"))
-	}
-
-	shortURL, err := hs.ShortURLService.GetShortURLByUID(c.Req.Context(), c.SignedInUser, shortURLUID)
-	if err != nil {
-		if shorturls.ErrShortURLNotFound.Is(err) {
-			return response.Err(shorturls.ErrShortURLNotFound.Errorf("shorturl not found: %w", err))
-		}
-	}
-
-	return response.JSON(http.StatusOK, shortURL)
+	// Not deprecated: this is the public redirect link end users click when
+	// they open a shared short URL, not an API integration point.
+	apiRoute.Get("/goto/:uid", reqSignedIn, handler.getKubernetesRedirectFromShortURL, hs.Index)
 }
 
 type shortURLK8sHandler struct {
@@ -128,12 +81,14 @@ func newShortURLK8sHandler(hs *HTTPServer) *shortURLK8sHandler {
 }
 
 func (sk8s *shortURLK8sHandler) getKubernetesShortURLsHandler(c *contextmodel.ReqContext) {
+	shortURLUID := web.Params(c.Req)[":uid"]
+	setShortURLDeprecationHeaders(c, shortURLReplacementItemPath(shortURLUID))
+
 	client, ok := sk8s.getClient(c)
 	if !ok {
 		return
 	}
 
-	shortURLUID := web.Params(c.Req)[":uid"]
 	if !util.IsValidShortUID(shortURLUID) {
 		c.JsonApiErr(http.StatusBadRequest, "Invalid short URL UID format", fmt.Errorf("invalid short URL UID: %s", shortURLUID))
 		return
@@ -146,20 +101,27 @@ func (sk8s *shortURLK8sHandler) getKubernetesShortURLsHandler(c *contextmodel.Re
 		return
 	}
 
-	c.JSON(http.StatusOK, shorturl.UnstructuredToLegacyShortURL(*out))
+	legacyShortURL, err := shorturl.UnstructuredToLegacyShortURL(*out)
+	if err != nil {
+		sk8s.writeError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, legacyShortURL)
 }
 
 func (sk8s *shortURLK8sHandler) getKubernetesRedirectFromShortURL(c *contextmodel.ReqContext) {
 	uid := web.Params(c.Req)[":uid"]
 	if !util.IsValidShortUID(uid) {
 		c.Logger.Warn("Invalid short URL UID format", "uid", uid)
-		c.Redirect(sk8s.cfg.AppURL, http.StatusFound)
+		c.Redirect(sk8s.cfg.AppURL, http.StatusPermanentRedirect)
 		return
 	}
 
 	client, err := kubernetes.NewForConfig(sk8s.clientConfigProvider.GetDirectRestConfig(c))
 	if err != nil {
-		c.JsonApiErr(500, "client", err)
+		c.Logger.Error("Short URL redirection error: failed to create kubernetes client", "err", err)
+		c.Redirect(sk8s.cfg.AppURL, http.StatusTemporaryRedirect)
 		return
 	}
 
@@ -173,23 +135,65 @@ func (sk8s *shortURLK8sHandler) getKubernetesRedirectFromShortURL(c *contextmode
 		Do(c.Req.Context())
 
 	if err = result.Error(); err != nil {
-		c.JsonApiErr(500, "goto", err)
+		// Only emit a 308 when the 404 is from our API group. errors.IsNotFound
+		// matches any 404 from the apiserver, including infrastructure problems
+		// (CRD not registered, wrong API path) — those surface with
+		// Details.Group="meta.k8s.io" and must not be cached as a permanent
+		// redirect, or a client would keep bypassing a working link after the
+		// backend issue is fixed.
+		var statusErr *k8serrors.StatusError
+		if errors.As(err, &statusErr) && k8serrors.IsNotFound(err) &&
+			statusErr.ErrStatus.Details != nil &&
+			statusErr.ErrStatus.Details.Group == v1beta1.APIGroup {
+			c.Logger.Debug("Not redirecting short URL since not found", "uid", uid)
+			c.Redirect(sk8s.cfg.AppURL, http.StatusPermanentRedirect)
+			return
+		}
+		c.Logger.Error("Short URL redirection error: goto subresource call failed", "uid", uid, "err", err)
+		c.Redirect(sk8s.cfg.AppURL, http.StatusTemporaryRedirect)
 		return
 	}
 
 	body, err := result.Raw()
 	if err != nil {
-		c.JsonApiErr(500, "body", err)
+		c.Logger.Error("Short URL redirection error: failed to read response body", "uid", uid, "err", err)
+		c.Redirect(sk8s.cfg.AppURL, http.StatusTemporaryRedirect)
 		return
 	}
 
-	value := &v1beta1.GetGoto{}
+	value := &v1beta1.GetGotoResponse{}
 	if err = json.Unmarshal(body, value); err != nil {
-		c.JsonApiErr(500, "unmarshal", err)
+		c.Logger.Error("Short URL redirection error: failed to unmarshal response", "uid", uid, "err", err)
+		c.Redirect(sk8s.cfg.AppURL, http.StatusTemporaryRedirect)
 		return
 	}
 	if value.Url == "" {
-		c.JsonApiErr(500, "invalid", fmt.Errorf("expected url"))
+		c.Logger.Error("Short URL redirection error: empty url in response", "uid", uid)
+		c.Redirect(sk8s.cfg.AppURL, http.StatusTemporaryRedirect)
+		return
+	}
+
+	// Safety net: validate the redirect URL is not an open redirect.
+	// The URL from the goto subresource is already an absolute URL (appURL + path),
+	// so we parse it and validate the path component.
+	parsedURL, parseErr := url.Parse(value.Url)
+	if parseErr != nil {
+		c.Logger.Error("Short URL redirection error: invalid redirect URL", "uid", uid, "url", value.Url, "err", parseErr)
+		c.Redirect(sk8s.cfg.AppURL, http.StatusTemporaryRedirect)
+		return
+	}
+	// Ensure the redirect URL is relative to this server by checking it has no scheme
+	// or its host matches what we expect. Since the goto handler constructs the URL
+	// as appURL + "/" + path, we just need to verify it's not pointing externally.
+	appParsed, appParseErr := url.Parse(sk8s.cfg.AppURL)
+	if appParseErr != nil || appParsed.Host == "" {
+		c.Logger.Error("Short URL redirection error: invalid app URL configuration", "err", appParseErr)
+		c.Redirect(sk8s.cfg.AppURL, http.StatusTemporaryRedirect)
+		return
+	}
+	if parsedURL.Host != "" && !strings.EqualFold(parsedURL.Host, appParsed.Host) {
+		c.Logger.Error("Short URL redirect points to external host, refusing", "url", value.Url)
+		c.Redirect(sk8s.cfg.AppURL, http.StatusFound)
 		return
 	}
 
@@ -198,6 +202,8 @@ func (sk8s *shortURLK8sHandler) getKubernetesRedirectFromShortURL(c *contextmode
 }
 
 func (sk8s *shortURLK8sHandler) createKubernetesShortURLsHandler(c *contextmodel.ReqContext) {
+	setShortURLDeprecationHeaders(c, shortURLReplacementCollectionPath)
+
 	client, ok := sk8s.getClient(c)
 	if !ok {
 		return
@@ -222,7 +228,11 @@ func (sk8s *shortURLK8sHandler) createKubernetesShortURLsHandler(c *contextmodel
 	}
 
 	c.Logger.Info("Successfully created short URL", "path", cmd.Path, "uid", out.GetName())
-	c.JSON(http.StatusOK, shorturl.UnstructuredToLegacyShortURLDTO(*out, sk8s.cfg.AppURL))
+	var orgID *int64
+	if sk8s.cfg.StackID == "" {
+		orgID = &c.OrgID
+	}
+	c.JSON(http.StatusOK, shorturl.UnstructuredToLegacyShortURLDTO(*out, sk8s.cfg.AppURL, orgID))
 }
 
 //-----------------------------------------------------------------------------------------
@@ -230,6 +240,7 @@ func (sk8s *shortURLK8sHandler) createKubernetesShortURLsHandler(c *contextmodel
 //-----------------------------------------------------------------------------------------
 
 func (sk8s *shortURLK8sHandler) getClient(c *contextmodel.ReqContext) (dynamic.ResourceInterface, bool) {
+	// NOTE! if you are copying this, consider using the hs.clientGenerator to get a typed client!
 	dyn, err := dynamic.NewForConfig(sk8s.clientConfigProvider.GetDirectRestConfig(c))
 	if err != nil {
 		c.JsonApiErr(500, "client", err)
@@ -240,7 +251,7 @@ func (sk8s *shortURLK8sHandler) getClient(c *contextmodel.ReqContext) (dynamic.R
 
 func (sk8s *shortURLK8sHandler) writeError(c *contextmodel.ReqContext, err error) {
 	//nolint:errorlint
-	statusError, ok := err.(*errors.StatusError)
+	statusError, ok := err.(*k8serrors.StatusError)
 	if ok {
 		c.JsonApiErr(int(statusError.Status().Code), statusError.Status().Message, err)
 		return

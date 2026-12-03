@@ -2,6 +2,7 @@ package features
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -19,9 +20,9 @@ import (
 	"github.com/grafana/grafana-plugin-sdk-go/data/utils/jsoniter"
 	"github.com/grafana/grafana-plugin-sdk-go/live"
 
+	"github.com/grafana/grafana/apps/live/pkg/model"
 	"github.com/grafana/grafana/pkg/apimachinery/identity"
 	"github.com/grafana/grafana/pkg/services/apiserver"
-	"github.com/grafana/grafana/pkg/services/live/model"
 )
 
 // WatchRunner will start a watch task and broadcast results
@@ -49,18 +50,15 @@ func (b *WatchRunner) GetHandlerForPath(_ string) (model.ChannelHandler, error) 
 // * v0alpha1/dashboards/u12345
 // * v0alpha1/dashboards=ABCD/u12345
 func (b *WatchRunner) OnSubscribe(_ context.Context, u identity.Requester, e model.SubscribeEvent) (model.SubscribeReply, backend.SubscribeStreamStatus, error) {
-	// To make sure we do not share resources across users, in clude the UID in the path
+	// To make sure we do not share resources across users, include the UID in the path
 	userID := u.GetIdentifier()
-	if userID == "" {
+	if u.GetIdentityType() == types.TypeAnonymous {
+		userID = "anonymous"
+	} else if userID == "" {
 		return model.SubscribeReply{}, backend.SubscribeStreamStatusPermissionDenied, fmt.Errorf("missing user identity")
 	}
 	if !strings.HasSuffix(e.Path, userID) {
 		return model.SubscribeReply{}, backend.SubscribeStreamStatusPermissionDenied, fmt.Errorf("path must end with user uid (%s)", userID)
-	}
-
-	// While testing with provisioning repositories, we will limit this to admin only
-	if !u.HasRole(identity.RoleAdmin) {
-		return model.SubscribeReply{}, backend.SubscribeStreamStatusPermissionDenied, fmt.Errorf("only admin users for now")
 	}
 
 	b.watchingMu.Lock()
@@ -105,13 +103,24 @@ func (b *WatchRunner) OnSubscribe(_ context.Context, u identity.Requester, e mod
 	if len(name) > 1 {
 		opts.FieldSelector = "metadata.name=" + name
 	}
+
+	// Support resourceVersion from subscription data.
+	if len(e.Data) > 0 {
+		var subData struct {
+			ResourceVersion string `json:"resourceVersion,omitempty"`
+		}
+		if err := json.Unmarshal(e.Data, &subData); err == nil && subData.ResourceVersion != "" {
+			opts.ResourceVersion = subData.ResourceVersion
+		}
+	}
+
 	watch, err := client.Watch(ctx, opts)
 	if err != nil {
 		return model.SubscribeReply{}, backend.SubscribeStreamStatusNotFound, err
 	}
 
 	current = &watcher{
-		orgId:     u.GetOrgID(),
+		ns:        u.GetNamespace(),
 		channel:   e.Channel,
 		publisher: b.publisher,
 		watch:     watch,
@@ -159,7 +168,7 @@ func (b *WatchRunner) OnPublish(_ context.Context, u identity.Requester, e model
 }
 
 type watcher struct {
-	orgId     int64
+	ns        string
 	channel   string
 	publisher model.ChannelPublisher
 	done      bool
@@ -188,24 +197,13 @@ func (b *watcher) run(ctx context.Context) {
 				return
 			}
 
-			cfg := jsoniter.ConfigCompatibleWithStandardLibrary
-			stream := cfg.BorrowStream(nil)
-			defer cfg.ReturnStream(stream)
+			data, err := marshalWatchEvent(event)
+			if err != nil {
+				logger.Error("marshal error", "channel", b.channel, "err", err)
+				continue
+			}
 
-			// regular json.Marshal() uses upper case
-			stream.WriteObjectStart()
-			stream.WriteObjectField("type")
-			stream.WriteString(string(event.Type))
-			stream.WriteMore()
-			stream.WriteObjectField("object")
-			stream.WriteVal(event.Object)
-			stream.WriteObjectEnd()
-
-			buf := stream.Buffer()
-			data := make([]byte, len(buf))
-			copy(data, buf)
-
-			err := b.publisher(b.orgId, b.channel, data)
+			err = b.publisher(b.ns, b.channel, data)
 			if err != nil {
 				logger.Error("publish error", "channel", b.channel, "err", err)
 				b.watch.Stop()
@@ -214,4 +212,29 @@ func (b *watcher) run(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// marshalWatchEvent serializes a watch event to JSON. This is extracted from the
+// run loop so that defer correctly returns the borrowed jsoniter stream each call.
+func marshalWatchEvent(event watch.Event) ([]byte, error) {
+	cfg := jsoniter.ConfigCompatibleWithStandardLibrary
+	stream := cfg.BorrowStream(nil)
+	defer cfg.ReturnStream(stream)
+
+	stream.WriteObjectStart()
+	stream.WriteObjectField("type")
+	stream.WriteString(string(event.Type))
+	stream.WriteMore()
+	stream.WriteObjectField("object")
+	stream.WriteVal(event.Object)
+	stream.WriteObjectEnd()
+
+	if stream.Error != nil {
+		return nil, stream.Error
+	}
+
+	buf := stream.Buffer()
+	data := make([]byte, len(buf))
+	copy(data, buf)
+	return data, nil
 }

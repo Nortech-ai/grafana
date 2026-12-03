@@ -1,15 +1,20 @@
+import { waitFor } from '@testing-library/react';
+import { of } from 'rxjs';
+import { testWithFeatureToggles } from 'test/test-utils';
+
 import {
   FieldType,
   LoadingState,
-  PanelData,
-  PluginExtensionPanelContext,
+  type PanelData,
+  type PluginExtensionPanelContext,
   PluginExtensionTypes,
   getDefaultTimeRange,
+  store,
   toDataFrame,
-  urlUtil,
 } from '@grafana/data';
 import { getPanelPlugin } from '@grafana/data/test';
 import { config, locationService } from '@grafana/runtime';
+import { FlagKeys, setGetObservablePluginLinks } from '@grafana/runtime/internal';
 import {
   LocalValueVariable,
   SceneQueryRunner,
@@ -18,18 +23,23 @@ import {
   VizPanel,
   VizPanelMenu,
 } from '@grafana/scenes';
+import { LegendDisplayMode, type VizLegendOptions } from '@grafana/schema';
+import { setTestFlags } from '@grafana/test-utils/unstable';
+import { LS_STYLES_COPY_KEY } from 'app/core/constants';
 import { contextSrv } from 'app/core/services/context_srv';
-import { GetExploreUrlArguments } from 'app/core/utils/explore';
+import { type GetExploreUrlArguments } from 'app/core/utils/explore';
 import { grantUserPermissions } from 'app/features/alerting/unified/mocks';
 import { scenesPanelToRuleFormValues } from 'app/features/alerting/unified/utils/rule-form';
 import * as storeModule from 'app/store/store';
 import { AccessControlAction } from 'app/types/accessControl';
 
 import { buildPanelEditScene } from '../panel-edit/PanelEditor';
+import { DashboardInteractions } from '../utils/interactions';
 
 import { DashboardScene } from './DashboardScene';
+import { NewAlertRuleDrawer } from './NewAlertRuleDrawer';
 import { VizPanelLinks, VizPanelLinksMenu } from './PanelLinks';
-import { panelMenuBehavior } from './PanelMenuBehavior';
+import { panelMenuBehavior, toggleVizPanelLegend } from './PanelMenuBehavior';
 import { DefaultGridLayoutManager } from './layout-default/DefaultGridLayoutManager';
 
 const mocks = {
@@ -51,15 +61,21 @@ jest.mock('app/store/store', () => ({
   dispatch: jest.fn(),
 }));
 
-const getPluginExtensionsMock = jest.fn().mockReturnValue({ extensions: [] });
-jest.mock('app/features/plugins/extensions/getPluginExtensions', () => ({
-  ...jest.requireActual('app/features/plugins/extensions/getPluginExtensions'),
-  createPluginExtensionsGetter: () => getPluginExtensionsMock,
-}));
+const getObservablePluginLinksMock = jest.fn().mockReturnValue(of([]));
+setGetObservablePluginLinks(getObservablePluginLinksMock);
 
 describe('panelMenuBehavior', () => {
   beforeAll(() => {
     locationService.push('/d/dash-1?from=now-5m&to=now');
+  });
+
+  // The exact item counts asserted below assume the menu has no Time settings item.
+  beforeEach(() => {
+    setTestFlags({ panelTimeSettings: false });
+  });
+
+  afterEach(() => {
+    setTestFlags({});
   });
 
   it('Given standard panel', async () => {
@@ -96,6 +112,95 @@ describe('panelMenuBehavior', () => {
     expect(menu.state.items?.[4].subMenu?.length).toBe(3);
   });
 
+  it('adds a Time settings item after Inspect when panelTimeSettings is on', async () => {
+    setTestFlags({ panelTimeSettings: true });
+    const { menu, panel } = await buildTestScene({});
+
+    panel.getPlugin = () => getPanelPlugin({ skipDataQuery: false });
+
+    mocks.contextSrv.hasAccessToExplore.mockReturnValue(true);
+    mocks.getExploreUrl.mockReturnValue(Promise.resolve('/explore'));
+
+    menu.activate();
+
+    await new Promise((r) => setTimeout(r, 1));
+
+    expect(menu.state.items?.length).toBe(7);
+    expect(menu.state.items?.[4].text).toBe('Inspect');
+    expect(menu.state.items?.[5].text).toBe('Time settings');
+  });
+
+  it.each(['view', 'agent'] as const)('opens panel editing from the %s menu and enters Editing', async (mode) => {
+    setTestFlags({ dashboardNewLayouts: true, 'grafana.dashboardPreviewMode': true });
+    const { scene, panel, menu } = await buildTestScene({});
+    let deactivateMenu = () => {};
+    try {
+      scene.setState({ mode, isEditing: true, editable: true });
+      panel.getPlugin = () => getPanelPlugin({ skipDataQuery: false });
+      deactivateMenu = menu.activate();
+      await waitFor(() =>
+        expect(menu.state.items?.find((item) => item.text === 'Edit')?.href).toContain('editPanel=12')
+      );
+      scene.urlSync?.updateFromUrl({ editPanel: 'panel-12' });
+      await waitFor(() => expect(scene.state.editPanel?.getUrlKey()).toBe('12'));
+      expect(scene.state.mode).toBe('edit');
+    } finally {
+      deactivateMenu();
+      setTestFlags({});
+    }
+  });
+
+  describe('legend toggle', () => {
+    const legend = (overrides: Partial<VizLegendOptions>): VizLegendOptions => ({
+      showLegend: true,
+      displayMode: LegendDisplayMode.List,
+      placement: 'bottom',
+      calcs: [],
+      ...overrides,
+    });
+
+    it.each([
+      { name: 'visible list legend', legend: legend({}), expected: 'Hide legend' },
+      { name: 'showLegend: false', legend: legend({ showLegend: false }), expected: 'Show legend' },
+      {
+        name: 'deprecated hidden display mode',
+        legend: legend({ displayMode: LegendDisplayMode.Hidden }),
+        expected: 'Show legend',
+      },
+    ])('labels the menu item "$expected" for a $name', async ({ legend, expected }) => {
+      const { menu, panel } = await buildTestScene({});
+      panel.getPlugin = () => getPanelPlugin({ skipDataQuery: false });
+      panel.setState({ options: { legend } });
+
+      menu.activate();
+      await new Promise((r) => setTimeout(r, 1));
+
+      const moreSubMenu = menu.state.items?.find((i) => i.text === 'More...')?.subMenu;
+      expect(moreSubMenu?.find((i) => /legend/.test(i.text))?.text).toBe(expected);
+    });
+
+    it.each([
+      { name: 'hides a visible legend', legend: legend({}), update: { showLegend: false } },
+      {
+        name: 'shows a legend hidden by showLegend',
+        legend: legend({ showLegend: false }),
+        update: { showLegend: true },
+      },
+      {
+        name: 'shows a legend hidden by the deprecated display mode by switching it to list',
+        legend: legend({ displayMode: LegendDisplayMode.Hidden }),
+        update: { showLegend: true, displayMode: LegendDisplayMode.List },
+      },
+    ])('$name', ({ legend, update }) => {
+      const onOptionsChange = jest.fn();
+      const panel = { state: { options: { legend } }, onOptionsChange } as unknown as VizPanel;
+
+      toggleVizPanelLegend(panel);
+
+      expect(onOptionsChange).toHaveBeenCalledWith({ legend: update });
+    });
+  });
+
   it('should have reduced menu options when panel editor is open', async () => {
     const { scene, menu, panel } = await buildTestScene({});
     scene.setState({ editPanel: buildPanelEditScene(panel) });
@@ -125,8 +230,8 @@ describe('panelMenuBehavior', () => {
 
   describe('when extending panel menu from plugins', () => {
     it('should contain menu item from link extension', async () => {
-      getPluginExtensionsMock.mockReturnValue({
-        extensions: [
+      getObservablePluginLinksMock.mockReturnValue(
+        of([
           {
             id: '1',
             pluginId: '...',
@@ -135,8 +240,8 @@ describe('panelMenuBehavior', () => {
             description: 'Declaring an incident in the app',
             path: '/a/grafana-basic-app/declare-incident',
           },
-        ],
-      });
+        ])
+      );
 
       const { menu, panel } = await buildTestScene({});
 
@@ -164,8 +269,8 @@ describe('panelMenuBehavior', () => {
     });
 
     it('should truncate menu item title to 25 chars', async () => {
-      getPluginExtensionsMock.mockReturnValue({
-        extensions: [
+      getObservablePluginLinksMock.mockReturnValue(
+        of([
           {
             id: '1',
             pluginId: '...',
@@ -174,8 +279,8 @@ describe('panelMenuBehavior', () => {
             description: 'Declaring an incident in the app',
             path: '/a/grafana-basic-app/declare-incident',
           },
-        ],
-      });
+        ])
+      );
 
       const { menu, panel } = await buildTestScene({});
 
@@ -203,8 +308,8 @@ describe('panelMenuBehavior', () => {
     });
 
     it('should show icons for link extensions (if they provide it)', async () => {
-      getPluginExtensionsMock.mockReturnValue({
-        extensions: [
+      getObservablePluginLinksMock.mockReturnValue(
+        of([
           {
             id: '1',
             pluginId: '...',
@@ -214,8 +319,8 @@ describe('panelMenuBehavior', () => {
             path: '/a/grafana-basic-app/declare-incident',
             icon: 'external-link-alt',
           },
-        ],
-      });
+        ])
+      );
 
       const { menu, panel } = await buildTestScene({});
 
@@ -246,8 +351,8 @@ describe('panelMenuBehavior', () => {
     it('should pass onClick from plugin extension link to menu item', async () => {
       const expectedOnClick = jest.fn();
 
-      getPluginExtensionsMock.mockReturnValue({
-        extensions: [
+      getObservablePluginLinksMock.mockReturnValue(
+        of([
           {
             id: '1',
             pluginId: '...',
@@ -256,8 +361,8 @@ describe('panelMenuBehavior', () => {
             description: 'Declaring an incident in the app',
             onClick: expectedOnClick,
           },
-        ],
-      });
+        ])
+      );
 
       const { menu, panel } = await buildTestScene({});
 
@@ -330,9 +435,10 @@ describe('panelMenuBehavior', () => {
           },
         },
         data,
+        panelPathId: expect.any(String) as unknown as string,
       };
 
-      expect(getPluginExtensionsMock).toBeCalledWith(expect.objectContaining({ context }));
+      expect(getObservablePluginLinksMock).toBeCalledWith(expect.objectContaining({ context }));
     });
 
     it('should pass context with default time zone values when configuring extension', async () => {
@@ -387,14 +493,15 @@ describe('panelMenuBehavior', () => {
           },
         },
         data,
+        panelPathId: expect.any(String) as unknown as string,
       };
 
-      expect(getPluginExtensionsMock).toBeCalledWith(expect.objectContaining({ context }));
+      expect(getObservablePluginLinksMock).toBeCalledWith(expect.objectContaining({ context }));
     });
 
     it('should contain menu item with category', async () => {
-      getPluginExtensionsMock.mockReturnValue({
-        extensions: [
+      getObservablePluginLinksMock.mockReturnValue(
+        of([
           {
             id: '1',
             pluginId: '...',
@@ -404,8 +511,8 @@ describe('panelMenuBehavior', () => {
             path: '/a/grafana-basic-app/declare-incident',
             category: 'Incident',
           },
-        ],
-      });
+        ])
+      );
 
       const { menu, panel } = await buildTestScene({});
 
@@ -438,8 +545,8 @@ describe('panelMenuBehavior', () => {
     });
 
     it('should truncate category to 25 chars', async () => {
-      getPluginExtensionsMock.mockReturnValue({
-        extensions: [
+      getObservablePluginLinksMock.mockReturnValue(
+        of([
           {
             id: '1',
             pluginId: '...',
@@ -449,8 +556,8 @@ describe('panelMenuBehavior', () => {
             path: '/a/grafana-basic-app/declare-incident',
             category: 'Declare incident when pressing this amazing menu item',
           },
-        ],
-      });
+        ])
+      );
 
       const { menu, panel } = await buildTestScene({});
 
@@ -483,8 +590,8 @@ describe('panelMenuBehavior', () => {
     });
 
     it('should contain menu item with category and append items without category after divider', async () => {
-      getPluginExtensionsMock.mockReturnValue({
-        extensions: [
+      getObservablePluginLinksMock.mockReturnValue(
+        of([
           {
             id: '1',
             pluginId: '...',
@@ -502,8 +609,8 @@ describe('panelMenuBehavior', () => {
             description: 'Declaring an incident in the app',
             path: '/a/grafana-basic-app/declare-incident',
           },
-        ],
-      });
+        ])
+      );
 
       const { menu, panel } = await buildTestScene({});
 
@@ -539,6 +646,46 @@ describe('panelMenuBehavior', () => {
           }),
         ])
       );
+    });
+
+    it('should add root category items to the main menu', async () => {
+      getObservablePluginLinksMock.mockReturnValue(
+        of([
+          {
+            id: '1',
+            pluginId: '...',
+            type: PluginExtensionTypes.link,
+            title: 'Root Action',
+            description: 'Action at root level',
+            path: '/path',
+            category: '${root}',
+          },
+        ])
+      );
+
+      const { menu, panel } = await buildTestScene({});
+
+      panel.getPlugin = () => getPanelPlugin({ skipDataQuery: false });
+
+      mocks.contextSrv.hasAccessToExplore.mockReturnValue(true);
+      mocks.getExploreUrl.mockReturnValue(Promise.resolve('/explore'));
+
+      menu.activate();
+
+      await new Promise((r) => setTimeout(r, 1));
+
+      // Should be in main menu
+      expect(menu.state.items).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            text: 'Root Action',
+            href: '/path',
+          }),
+        ])
+      );
+
+      // Extensions submenu should not exist if only root items
+      expect(menu.state.items?.find((i) => i.text === 'Extensions')).toBeUndefined();
     });
 
     it('it should not contain remove and duplicate menu items when not in edit mode', async () => {
@@ -596,8 +743,8 @@ describe('panelMenuBehavior', () => {
 
     describe('plugin links', () => {
       it('should not show Metrics Drilldown menu when no Metrics Drilldown links exist', async () => {
-        getPluginExtensionsMock.mockReturnValue({
-          extensions: [
+        getObservablePluginLinksMock.mockReturnValue(
+          of([
             {
               id: '1',
               pluginId: '...',
@@ -606,8 +753,8 @@ describe('panelMenuBehavior', () => {
               description: 'Some other extension',
               path: '/a/other-app/action',
             },
-          ],
-        });
+          ])
+        );
 
         const { menu, panel } = await buildTestScene({});
 
@@ -634,8 +781,8 @@ describe('panelMenuBehavior', () => {
       });
 
       it('should separate Metrics Drilldown links into their own menu', async () => {
-        getPluginExtensionsMock.mockReturnValue({
-          extensions: [
+        getObservablePluginLinksMock.mockReturnValue(
+          of([
             {
               id: '1',
               pluginId: '...',
@@ -653,8 +800,8 @@ describe('panelMenuBehavior', () => {
               description: 'Some other extension',
               path: '/a/other-app/action',
             },
-          ],
-        });
+          ])
+        );
 
         const { menu, panel } = await buildTestScene({});
 
@@ -674,18 +821,14 @@ describe('panelMenuBehavior', () => {
 
         expect(metricsDrilldownMenu).toBeDefined();
         expect(metricsDrilldownMenu?.iconClassName).toBe('code-branch');
-        expect(metricsDrilldownMenu?.subMenu).toEqual([
-          expect.objectContaining({
-            text: 'metrics-drilldown',
-            type: 'group',
-            subMenu: expect.arrayContaining([
-              expect.objectContaining({
-                text: 'Open in Metrics Drilld...',
-                href: '/a/grafana-metricsdrilldown-app/trail',
-              }),
-            ]),
-          }),
-        ]);
+        expect(metricsDrilldownMenu?.subMenu).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              text: 'Open in Metrics Drilld...',
+              href: '/a/grafana-metricsdrilldown-app/trail',
+            }),
+          ])
+        );
 
         expect(extensionsMenu).toBeDefined();
         expect(extensionsMenu?.iconClassName).toBe('plug');
@@ -698,8 +841,8 @@ describe('panelMenuBehavior', () => {
       });
 
       it('should not show extensions menu when no non-Metrics Drilldown links exist', async () => {
-        getPluginExtensionsMock.mockReturnValue({
-          extensions: [
+        getObservablePluginLinksMock.mockReturnValue(
+          of([
             {
               id: '1',
               pluginId: '...',
@@ -709,8 +852,8 @@ describe('panelMenuBehavior', () => {
               path: '/a/grafana-metricsdrilldown-app/trail',
               category: 'metrics-drilldown',
             },
-          ],
-        });
+          ])
+        );
 
         const { menu, panel } = await buildTestScene({});
 
@@ -728,18 +871,14 @@ describe('panelMenuBehavior', () => {
 
         expect(metricsDrilldownMenu).toBeDefined();
         expect(extensionsMenu).toBeUndefined();
-        expect(metricsDrilldownMenu?.subMenu).toEqual([
-          expect.objectContaining({
-            text: 'metrics-drilldown',
-            type: 'group',
-            subMenu: expect.arrayContaining([
-              expect.objectContaining({
-                text: 'Open in Metrics Drilld...',
-                href: '/a/grafana-metricsdrilldown-app/trail',
-              }),
-            ]),
-          }),
-        ]);
+        expect(metricsDrilldownMenu?.subMenu).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              text: 'Open in Metrics Drilld...',
+              href: '/a/grafana-metricsdrilldown-app/trail',
+            }),
+          ])
+        );
       });
     });
   });
@@ -748,53 +887,117 @@ describe('panelMenuBehavior', () => {
     beforeEach(() => {
       jest.spyOn(storeModule, 'dispatch').mockImplementation(() => {});
       jest.spyOn(locationService, 'push').mockImplementation(() => {});
-      jest.spyOn(urlUtil, 'renderUrl').mockImplementation((url, params) => `${url}?${JSON.stringify(params)}`);
     });
 
-    it('should navigate to alert creation page on success', async () => {
-      const { menu, panel } = await buildTestScene({});
-      const mockFormValues = { someKey: 'someValue' };
+    describe('when createAlertRuleFromPanel is enabled', () => {
+      testWithFeatureToggles({ enable: ['createAlertRuleFromPanel'] });
 
-      config.unifiedAlertingEnabled = true;
-      grantUserPermissions([AccessControlAction.AlertingRuleRead, AccessControlAction.AlertingRuleUpdate]);
+      it('should open the new alert rule drawer with prefilled values on success', async () => {
+        const { menu, panel, scene } = await buildTestScene({});
+        const mockFormValues = { someKey: 'someValue' };
 
-      jest
-        .spyOn(require('app/features/alerting/unified/utils/rule-form'), 'scenesPanelToRuleFormValues')
-        .mockResolvedValue(mockFormValues);
+        config.unifiedAlertingEnabled = true;
+        grantUserPermissions([AccessControlAction.AlertingRuleRead, AccessControlAction.AlertingRuleUpdate]);
 
-      // activate the menu
-      menu.activate();
-      // wait for the menu to be activated
-      await new Promise((r) => setTimeout(r, 1));
-      // use userEvent mechanism to click the menu item
-      const moreMenu = menu.state.items?.find((i) => i.text === 'More...')?.subMenu;
-      const alertMenuItem = moreMenu?.find((i) => i.text === 'New alert rule')?.onClick;
-      expect(alertMenuItem).toBeDefined();
+        jest
+          .spyOn(require('app/features/alerting/unified/utils/rule-form'), 'scenesPanelToRuleFormValues')
+          .mockResolvedValue(mockFormValues);
+        const showModalSpy = jest.spyOn(scene, 'showModal');
 
-      alertMenuItem?.({} as React.MouseEvent);
-      expect(scenesPanelToRuleFormValues).toHaveBeenCalledWith(panel);
+        menu.activate();
+        await new Promise((r) => setTimeout(r, 1));
+
+        const moreMenu = menu.state.items?.find((i) => i.text === 'More...')?.subMenu;
+        const alertMenuItem = moreMenu?.find((i) => i.text === 'New alert rule')?.onClick;
+        expect(alertMenuItem).toBeDefined();
+
+        await alertMenuItem?.({} as React.MouseEvent);
+        await new Promise((r) => setTimeout(r, 0));
+
+        expect(scenesPanelToRuleFormValues).toHaveBeenCalledWith(panel);
+        expect(locationService.push).not.toHaveBeenCalled();
+        expect(showModalSpy).toHaveBeenCalledTimes(1);
+        const drawer = showModalSpy.mock.calls[0][0];
+        expect(drawer).toBeInstanceOf(NewAlertRuleDrawer);
+        expect((drawer as NewAlertRuleDrawer).state.prefill).toEqual(mockFormValues);
+      });
+
+      it('should show error notification and not open the drawer when no alerting-capable query is found', async () => {
+        const { menu, scene } = await buildTestScene({});
+
+        config.unifiedAlertingEnabled = true;
+        grantUserPermissions([AccessControlAction.AlertingRuleRead, AccessControlAction.AlertingRuleUpdate]);
+
+        jest
+          .spyOn(require('app/features/alerting/unified/utils/rule-form'), 'scenesPanelToRuleFormValues')
+          .mockResolvedValue(undefined);
+        const showModalSpy = jest.spyOn(scene, 'showModal');
+
+        menu.activate();
+        await new Promise((r) => setTimeout(r, 1));
+
+        const moreMenu = menu.state.items?.find((i) => i.text === 'More...')?.subMenu;
+        const alertMenuItem = moreMenu?.find((i) => i.text === 'New alert rule')?.onClick;
+
+        await alertMenuItem?.({} as React.MouseEvent);
+        await new Promise((r) => setTimeout(r, 0));
+
+        expect(showModalSpy).not.toHaveBeenCalled();
+        expect(storeModule.dispatch).toHaveBeenCalled();
+      });
+
+      it('should show error notification and not open the drawer on failure', async () => {
+        const { menu, panel, scene } = await buildTestScene({});
+        const mockError = new Error('Test error');
+        jest
+          .spyOn(require('app/features/alerting/unified/utils/rule-form'), 'scenesPanelToRuleFormValues')
+          .mockRejectedValue(mockError);
+        const showModalSpy = jest.spyOn(scene, 'showModal');
+
+        menu.activate();
+        await new Promise((r) => setTimeout(r, 1));
+
+        const moreMenu = menu.state.items?.find((i) => i.text === 'More...')?.subMenu;
+        const alertMenuItem = moreMenu?.find((i) => i.text === 'New alert rule')?.onClick;
+        expect(alertMenuItem).toBeDefined();
+
+        await alertMenuItem?.({} as React.MouseEvent);
+
+        await new Promise((r) => setTimeout(r, 0));
+
+        expect(scenesPanelToRuleFormValues).toHaveBeenCalledWith(panel);
+        expect(showModalSpy).not.toHaveBeenCalled();
+      });
     });
 
-    it('should show error notification on failure', async () => {
-      const { menu, panel } = await buildTestScene({});
-      const mockError = new Error('Test error');
-      jest
-        .spyOn(require('app/features/alerting/unified/utils/rule-form'), 'scenesPanelToRuleFormValues')
-        .mockRejectedValue(mockError);
-      // Don't make notifyApp throw an error, just mock it
+    describe('when createAlertRuleFromPanel is disabled', () => {
+      testWithFeatureToggles({ disable: ['createAlertRuleFromPanel'] });
 
-      menu.activate();
-      await new Promise((r) => setTimeout(r, 1));
+      it('should navigate to /alerting/new and not open the drawer', async () => {
+        const { menu, scene } = await buildTestScene({});
+        const mockFormValues = { someKey: 'someValue' };
 
-      const moreMenu = menu.state.items?.find((i) => i.text === 'More...')?.subMenu;
-      const alertMenuItem = moreMenu?.find((i) => i.text === 'New alert rule')?.onClick;
-      expect(alertMenuItem).toBeDefined();
+        config.unifiedAlertingEnabled = true;
+        grantUserPermissions([AccessControlAction.AlertingRuleRead, AccessControlAction.AlertingRuleUpdate]);
 
-      await alertMenuItem?.({} as React.MouseEvent);
+        jest
+          .spyOn(require('app/features/alerting/unified/utils/rule-form'), 'scenesPanelToRuleFormValues')
+          .mockResolvedValue(mockFormValues);
+        const showModalSpy = jest.spyOn(scene, 'showModal');
 
-      await new Promise((r) => setTimeout(r, 0));
+        menu.activate();
+        await new Promise((r) => setTimeout(r, 1));
 
-      expect(scenesPanelToRuleFormValues).toHaveBeenCalledWith(panel);
+        const moreMenu = menu.state.items?.find((i) => i.text === 'More...')?.subMenu;
+        const alertMenuItem = moreMenu?.find((i) => i.text === 'New alert rule')?.onClick;
+
+        await alertMenuItem?.({} as React.MouseEvent);
+        await new Promise((r) => setTimeout(r, 0));
+
+        expect(showModalSpy).not.toHaveBeenCalled();
+        expect(locationService.push).toHaveBeenCalledTimes(1);
+        expect(locationService.push).toHaveBeenCalledWith(expect.stringContaining('/alerting/new'));
+      });
     });
 
     it('should render "New alert rule" menu item when user has permissions to read and update alerts', async () => {
@@ -847,6 +1050,238 @@ describe('panelMenuBehavior', () => {
 
     afterEach(() => {
       jest.restoreAllMocks();
+    });
+  });
+
+  describe('Panel styles menu', () => {
+    async function buildTimeseriesTestScene(isEditing = true) {
+      const menu = new VizPanelMenu({ $behaviors: [panelMenuBehavior] });
+      const panel = new VizPanel({
+        title: 'Timeseries Panel',
+        pluginId: 'timeseries',
+        key: 'panel-ts',
+        menu,
+      });
+
+      panel.getPlugin = () => getPanelPlugin({ skipDataQuery: false });
+
+      new DashboardScene({
+        title: 'My dashboard',
+        uid: 'dash-1',
+        meta: { canEdit: true },
+        isEditing,
+        body: DefaultGridLayoutManager.fromVizPanels([panel]),
+      });
+
+      menu.activate();
+      await new Promise((r) => setTimeout(r, 1));
+
+      return { menu, panel };
+    }
+
+    afterEach(() => {
+      store.delete(LS_STYLES_COPY_KEY);
+    });
+
+    it('should call analytics when copy styles is clicked', async () => {
+      const spy = jest.spyOn(DashboardInteractions, 'panelStylesMenuClicked');
+      const { menu } = await buildTimeseriesTestScene();
+
+      const copyItem = menu.state.items?.find((i) => i.text === 'Styles')?.subMenu?.[0];
+      copyItem?.onClick?.({} as never);
+
+      expect(spy).toHaveBeenCalledWith('copy', 'timeseries', expect.any(Number));
+    });
+
+    it('should call analytics when paste styles is clicked', async () => {
+      store.set(LS_STYLES_COPY_KEY, JSON.stringify({ panelType: 'timeseries', styles: {} }));
+      const spy = jest.spyOn(DashboardInteractions, 'panelStylesMenuClicked');
+      const { menu } = await buildTimeseriesTestScene();
+
+      const pasteItem = menu.state.items?.find((i) => i.text === 'Styles')?.subMenu?.[1];
+      pasteItem?.onClick?.({} as never);
+
+      expect(spy).toHaveBeenCalledWith('paste', 'timeseries', expect.any(Number));
+    });
+
+    it('should not show styles menu for unsupported panel types', async () => {
+      const { menu } = await buildTestScene({});
+
+      expect(menu.state.items?.find((i) => i.text === 'Styles')).toBeUndefined();
+    });
+
+    it('should show styles menu when in edit mode', async () => {
+      const { menu } = await buildTimeseriesTestScene();
+
+      expect(menu.state.items?.find((i) => i.text === 'Styles')).toBeDefined();
+    });
+
+    it('should not show styles menu when not in edit mode', async () => {
+      const { menu } = await buildTimeseriesTestScene(false);
+
+      expect(menu.state.items?.find((i) => i.text === 'Styles')).toBeUndefined();
+    });
+
+    it.each([
+      'trend',
+      'candlestick',
+      'stat',
+      'gauge',
+      'bargauge',
+      'barchart',
+      'piechart',
+      'histogram',
+      'heatmap',
+      'state-timeline',
+      'status-history',
+      'xychart',
+    ])('should show styles menu for %s panel', async (pluginId) => {
+      const menu = new VizPanelMenu({ $behaviors: [panelMenuBehavior] });
+      const panel = new VizPanel({ title: `${pluginId} Panel`, pluginId, key: `panel-${pluginId}`, menu });
+      panel.getPlugin = () => getPanelPlugin({ skipDataQuery: false });
+
+      new DashboardScene({
+        title: 'My dashboard',
+        uid: 'dash-1',
+        meta: { canEdit: true },
+        isEditing: true,
+        body: DefaultGridLayoutManager.fromVizPanels([panel]),
+      });
+
+      menu.activate();
+      await new Promise((r) => setTimeout(r, 1));
+
+      expect(menu.state.items?.find((i) => i.text === 'Styles')).toBeDefined();
+    });
+
+    it.each([
+      'trend',
+      'candlestick',
+      'stat',
+      'gauge',
+      'bargauge',
+      'barchart',
+      'piechart',
+      'histogram',
+      'heatmap',
+      'state-timeline',
+      'status-history',
+      'xychart',
+    ])('should show paste option for %s panel when matching styles are copied', async (pluginId) => {
+      store.set(LS_STYLES_COPY_KEY, JSON.stringify({ panelType: pluginId, styles: {} }));
+
+      const menu = new VizPanelMenu({ $behaviors: [panelMenuBehavior] });
+      const panel = new VizPanel({ title: `${pluginId} Panel`, pluginId, key: `panel-${pluginId}`, menu });
+      panel.getPlugin = () => getPanelPlugin({ skipDataQuery: false });
+
+      new DashboardScene({
+        title: 'My dashboard',
+        uid: 'dash-1',
+        meta: { canEdit: true },
+        isEditing: true,
+        body: DefaultGridLayoutManager.fromVizPanels([panel]),
+      });
+
+      menu.activate();
+      await new Promise((r) => setTimeout(r, 1));
+
+      const stylesMenu = menu.state.items?.find((i) => i.text === 'Styles')?.subMenu;
+      expect(stylesMenu).toHaveLength(2);
+      expect(stylesMenu?.[1].text).toBe('Paste styles');
+    });
+
+    it.each([
+      'trend',
+      'candlestick',
+      'stat',
+      'gauge',
+      'bargauge',
+      'barchart',
+      'piechart',
+      'histogram',
+      'heatmap',
+      'state-timeline',
+      'status-history',
+      'xychart',
+    ])('should not show paste option for %s panel when timeseries styles are copied', async (pluginId) => {
+      store.set(LS_STYLES_COPY_KEY, JSON.stringify({ panelType: 'timeseries', styles: {} }));
+
+      const menu = new VizPanelMenu({ $behaviors: [panelMenuBehavior] });
+      const panel = new VizPanel({ title: `${pluginId} Panel`, pluginId, key: `panel-${pluginId}`, menu });
+      panel.getPlugin = () => getPanelPlugin({ skipDataQuery: false });
+
+      new DashboardScene({
+        title: 'My dashboard',
+        uid: 'dash-1',
+        meta: { canEdit: true },
+        isEditing: true,
+        body: DefaultGridLayoutManager.fromVizPanels([panel]),
+      });
+
+      menu.activate();
+      await new Promise((r) => setTimeout(r, 1));
+
+      const stylesMenu = menu.state.items?.find((i) => i.text === 'Styles')?.subMenu;
+      expect(stylesMenu).toHaveLength(1);
+      expect(stylesMenu?.[0].text).toBe('Copy styles');
+    });
+  });
+
+  describe('choose notebook', () => {
+    afterEach(() => {
+      setTestFlags({});
+      mocks.contextSrv.hasPermission.mockReset();
+    });
+
+    async function itemsWith({ notebooks, permission }: { notebooks: boolean; permission: boolean }) {
+      setTestFlags({ [FlagKeys.DashboardNotebooks]: notebooks });
+      mocks.contextSrv.hasPermission.mockReturnValue(permission);
+
+      const { menu, panel } = await buildTestScene({});
+      panel.getPlugin = () => getPanelPlugin({ skipDataQuery: false });
+
+      menu.activate();
+      await new Promise((r) => setTimeout(r, 1));
+
+      return menu.state.items ?? [];
+    }
+
+    it('is hidden when notebooks are disabled', async () => {
+      const items = await itemsWith({ notebooks: false, permission: true });
+
+      expect(items.find((item) => item.text === 'Add to notebook')).toBeUndefined();
+    });
+
+    it('is hidden without permission to write or create', async () => {
+      const items = await itemsWith({ notebooks: true, permission: false });
+
+      expect(items.find((item) => item.text === 'Add to notebook')).toBeUndefined();
+    });
+
+    // Adding a panel to a notebook writes to the notebook, so it must not be gated on dashboard
+    // edit mode the way Remove is.
+    it('is offered while reading the dashboard, not only while editing it', async () => {
+      const items = await itemsWith({ notebooks: true, permission: true });
+
+      expect(items.find((item) => item.text === 'Add to notebook')).toEqual(
+        expect.objectContaining({ iconClassName: 'book' })
+      );
+      expect(items.find((item) => item.text === 'Remove')).toBeUndefined();
+    });
+
+    it('sits in its own section immediately above Remove while editing', async () => {
+      setTestFlags({ [FlagKeys.DashboardNotebooks]: true });
+      mocks.contextSrv.hasPermission.mockReturnValue(true);
+
+      const { scene, menu, panel } = await buildTestScene({});
+      panel.getPlugin = () => getPanelPlugin({ skipDataQuery: false });
+      scene.setState({ isEditing: true });
+
+      menu.activate();
+      await new Promise((r) => setTimeout(r, 1));
+
+      const texts = (menu.state.items ?? []).map((item) => (item.type === 'divider' ? '---' : item.text));
+      expect(texts.slice(-4)).toEqual(['---', 'Add to notebook', '---', 'Remove']);
     });
   });
 });

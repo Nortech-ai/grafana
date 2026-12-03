@@ -1,6 +1,9 @@
-import { DashboardScene } from 'app/features/dashboard-scene/scene/DashboardScene';
+import { type DashboardScene } from 'app/features/dashboard-scene/scene/DashboardScene';
 
+import { useDashboardRepositoryView } from '../../hooks/useDashboardRepositoryView';
+import { RepoViewStatus } from '../../hooks/useGetResourceRepositoryView';
 import { useProvisionedDashboardData } from '../../hooks/useProvisionedDashboardData';
+import { ProvisionedFormGate } from '../ProvisionedFormGate';
 
 import { DeleteProvisionedDashboardForm } from './DeleteProvisionedDashboardForm';
 
@@ -14,23 +17,26 @@ export interface Props {
  * Drawer component for deleting a git provisioned dashboard.
  */
 export function DeleteProvisionedDashboardDrawer({ dashboard, onDismiss }: Props) {
-  const { defaultValues, loadedFromRef, readOnly, workflowOptions, isNew, repository } =
-    useProvisionedDashboardData(dashboard);
-
-  if (!defaultValues) {
-    return null;
-  }
+  const view = useDashboardRepositoryView(dashboard);
+  const { defaultValues, readOnly, canPushToConfiguredBranch, isNew, repository, repoDataStatus, error } =
+    useProvisionedDashboardData(dashboard, view);
 
   return (
-    <DeleteProvisionedDashboardForm
-      dashboard={dashboard}
-      defaultValues={defaultValues}
-      loadedFromRef={loadedFromRef}
-      readOnly={readOnly}
-      repository={repository}
-      isNew={isNew}
-      workflowOptions={workflowOptions}
-      onDismiss={onDismiss}
-    />
+    <ProvisionedFormGate
+      isLoading={repoDataStatus === RepoViewStatus.Loading}
+      isOrphaned={repoDataStatus === RepoViewStatus.Orphaned}
+      isError={repoDataStatus === RepoViewStatus.Error || !defaultValues}
+      error={error}
+    >
+      <DeleteProvisionedDashboardForm
+        dashboard={dashboard}
+        defaultValues={defaultValues!}
+        readOnly={readOnly}
+        repository={repository}
+        isNew={isNew}
+        canPushToConfiguredBranch={canPushToConfiguredBranch}
+        onDismiss={onDismiss}
+      />
+    </ProvisionedFormGate>
   );
 }

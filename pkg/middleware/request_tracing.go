@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	semconv "go.opentelemetry.io/otel/semconv/v1.17.0"
@@ -53,6 +54,7 @@ var unnamedHandlers = []struct {
 	{handler: "/healthz", pathPattern: regexp.MustCompile("^/healthz")},
 	{handler: "/api/health", pathPattern: regexp.MustCompile("^/api/health")},
 	{handler: "/robots.txt", pathPattern: regexp.MustCompile("^/robots.txt$")},
+	{handler: "/", pathPattern: regexp.MustCompile("^/$")},
 	// bundle all pprof endpoints under the same handler name
 	{handler: "/debug/pprof-handlers", pathPattern: regexp.MustCompile("^/debug/pprof")},
 }
@@ -73,16 +75,20 @@ func RouteOperationName(req *http.Request) (string, bool) {
 	return "", false
 }
 
-// Paths that don't need tracing spans applied to them because of the
-// little value that would provide us
-func SkipTracingPaths(req *http.Request) bool {
-	return strings.HasPrefix(req.URL.Path, "/public/") ||
+func ShouldTraceWithExceptions(req *http.Request) bool {
+	// Paths that don't need tracing spans applied to them because of the
+	// little value that would provide us
+	if strings.HasPrefix(req.URL.Path, "/public/") ||
 		req.URL.Path == "/robots.txt" ||
 		req.URL.Path == "/favicon.ico" ||
-		req.URL.Path == "/api/health"
+		req.URL.Path == "/api/health" {
+		return false
+	}
+
+	return true
 }
 
-func TraceAllPaths(req *http.Request) bool {
+func ShouldTraceAllPaths(req *http.Request) bool {
 	return true
 }
 
@@ -102,6 +108,10 @@ func RequestTracing(tracer trace.Tracer, shouldTrace func(*http.Request) bool) w
 
 			ctx, span := tracer.Start(ctx, spanName, trace.WithAttributes(
 				semconv.HTTPURLKey.String(req.RequestURI),
+				// url.path is the routed path with any serve_from_sub_path prefix
+				// already trimmed (unlike RequestURI), so downstream consumers such
+				// as the tracing endpoint filter can match on a stable value.
+				attribute.String("url.path", req.URL.Path),
 				semconv.HTTPMethodKey.String(req.Method),
 			), trace.WithSpanKind(trace.SpanKindServer))
 			defer span.End()

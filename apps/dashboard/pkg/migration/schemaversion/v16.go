@@ -3,6 +3,7 @@ package schemaversion
 import (
 	"context"
 	"math"
+	"slices"
 )
 
 const (
@@ -46,7 +47,8 @@ func upgradeToGridLayout(dashboard map[string]interface{}) {
 	widthFactor := gridColumnCount / 12.0
 
 	// Find max panel ID (lines 1014-1021 in TS)
-	maxPanelID := getMaxPanelID(rows)
+	// Also check top-level panels which may have been assigned IDs by ensurePanelsHaveUniqueIds
+	maxPanelID := getMaxPanelID(dashboard, rows)
 	nextRowID := maxPanelID + 1
 
 	// Match frontend: dashboard.panels already exists with top-level panels
@@ -148,7 +150,7 @@ func upgradeToGridLayout(dashboard map[string]interface{}) {
 
 			panelWidth, panelHeight := calculatePanelDimensionsFromSpan(span, panel, widthFactor, rowGridHeight)
 
-			panelPos := rowArea.getPanelPosition(panelHeight, panelWidth)
+			panelPos := rowArea.getPanelPosition(panelHeight, panelWidth, false)
 			yPos = rowArea.yPos
 
 			// Set gridPos (lines 1072-1077 in TS)
@@ -227,18 +229,18 @@ func (r *rowArea) addPanel(gridPos map[string]interface{}) {
 	}
 }
 
-func (r *rowArea) getPanelPosition(panelHeight int, panelWidth int) map[string]interface{} {
+func (r *rowArea) getPanelPosition(panelHeight int, panelWidth int, callOnce bool) map[string]interface{} {
 	var startPlace, endPlace int
 	found := false
 
 	// Find available space from right to left
-	for i := len(r.area) - 1; i >= 0; i-- {
-		if r.height-r.area[i] > 0 {
+	for i, v := range slices.Backward(r.area) {
+		if r.height-v > 0 {
 			if !found {
 				endPlace = i
 				found = true
 			} else {
-				if i < len(r.area)-1 && r.area[i] <= r.area[i+1] {
+				if i < len(r.area)-1 && v <= r.area[i+1] {
 					startPlace = i
 				} else {
 					break
@@ -263,16 +265,39 @@ func (r *rowArea) getPanelPosition(panelHeight int, panelWidth int) map[string]i
 		}
 	}
 
-	// Wrap to next row
-	r.yPos += r.height
-	r.reset()
-	return r.getPanelPosition(panelHeight, panelWidth)
+	// Wrap to next row, but only once. Matches the frontend's callOnce guard
+	// (DashboardMigrator.ts). Without it, a panel too wide to ever fit the grid
+	// (e.g. span > 12, yielding panelWidth > gridColumnCount) recurses forever.
+	if !callOnce {
+		r.yPos += r.height
+		r.reset()
+		return r.getPanelPosition(panelHeight, panelWidth, true)
+	}
+
+	// Panel cannot be placed; return nil like the frontend returns null. The
+	// caller reads x/y via GetIntValue, which falls back to 0 for a nil map.
+	return nil
 }
 
-func getMaxPanelID(rows []interface{}) int {
+func getMaxPanelID(dashboard map[string]interface{}, rows []interface{}) int {
 	maxID := 0
 	hasValidID := false
 
+	// Check top-level panels first (these may have been assigned IDs by ensurePanelsHaveUniqueIds)
+	if panels, ok := dashboard["panels"].([]interface{}); ok {
+		for _, panelInterface := range panels {
+			if panel, ok := panelInterface.(map[string]interface{}); ok {
+				if id := GetIntValue(panel, "id", 0); id > 0 {
+					hasValidID = true
+					if id > maxID {
+						maxID = id
+					}
+				}
+			}
+		}
+	}
+
+	// Also check panels inside rows
 	for _, rowInterface := range rows {
 		if row, ok := rowInterface.(map[string]interface{}); ok {
 			if panels, ok := row["panels"].([]interface{}); ok {

@@ -32,6 +32,10 @@ type SQLFilter struct {
 	Args  []any
 }
 
+func (f SQLFilter) AllowsAllRecords() bool {
+	return f.Where == allowAllQuery.Where
+}
+
 // Filter creates a where clause to restrict the view of a query based on a users permissions
 // Scopes that exists for all actions will be parsed and compared against the supplied sqlID
 // Prefix parameter is the prefix of the scope that we support (e.g. "users:id:")
@@ -193,4 +197,24 @@ func RolePrefixesFilter(rolePrefixes []string) (string, []any) {
 	}
 
 	return query, params
+}
+
+// ManagedPermissionsActionSetsFilter returns a SQL clause that excludes individual
+// dashboard/folder action permissions from managed roles. These permissions are
+// redundant when action sets are enabled, because ExpandActionSets expands the
+// action set permissions (e.g. dashboards:view) into the underlying individual
+// actions (e.g. dashboards:read) in memory.
+//
+// This can dramatically reduce the number of permission rows loaded from the
+// database for large installations where many managed permissions accumulated
+// before action sets were enabled by default.
+func ManagedPermissionsActionSetsFilter() string {
+	return ` AND NOT (
+		role.name LIKE 'managed:%'
+		AND permission.kind IN ('dashboards', 'folders')
+		AND permission.action NOT IN (
+			'dashboards:view', 'dashboards:edit', 'dashboards:admin',
+			'folders:view', 'folders:edit', 'folders:admin'
+		)
+	)`
 }

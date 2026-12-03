@@ -1,11 +1,12 @@
-import { createAction, createAsyncThunk, Update } from '@reduxjs/toolkit';
+import { createAction, createAsyncThunk, type Update } from '@reduxjs/toolkit';
 import { from, forkJoin, timeout, lastValueFrom, catchError, of } from 'rxjs';
 
-import { PanelPlugin, PluginError } from '@grafana/data';
+import { type PanelPlugin, type PluginError } from '@grafana/data';
 import { config, getBackendSrv, isFetchError } from '@grafana/runtime';
-import { Settings } from 'app/core/config';
+import { refetchPanelPluginMetas } from '@grafana/runtime/internal';
 import { importPanelPlugin } from 'app/features/plugins/importPanelPlugin';
-import { StoreState, ThunkResult } from 'app/types/store';
+import { type PluginDashboard } from 'app/types/plugins';
+import { type StoreState, type ThunkResult } from 'app/types/store';
 
 import { clearPluginInfoInCache } from '../../loader/pluginInfoCache';
 import {
@@ -13,6 +14,7 @@ import {
   getPluginErrors,
   getLocalPlugins,
   getPluginDetails,
+  getPluginInsights,
   installPlugin,
   uninstallPlugin,
   getInstancePlugins,
@@ -20,7 +22,14 @@ import {
 } from '../api';
 import { STATE_PREFIX } from '../constants';
 import { mapLocalToCatalog, mergeLocalsAndRemotes } from '../helpers';
-import { CatalogPlugin, RemotePlugin, LocalPlugin, InstancePlugin, ProvisionedPlugin, PluginStatus } from '../types';
+import {
+  type CatalogPlugin,
+  type RemotePlugin,
+  type LocalPlugin,
+  type InstancePlugin,
+  type ProvisionedPlugin,
+  PluginStatus,
+} from '../types';
 
 // Fetches
 export const fetchAll = createAsyncThunk(`${STATE_PREFIX}/fetchAll`, async (_, thunkApi) => {
@@ -165,23 +174,23 @@ export const fetchDetails = createAsyncThunk<Update<CatalogPlugin, string>, stri
   }
 );
 
-export const addPlugins = createAction<CatalogPlugin[]>(`${STATE_PREFIX}/addPlugins`);
+export const fetchPluginInsights = createAsyncThunk<Update<CatalogPlugin, string>, { id: string; version?: string }>(
+  `${STATE_PREFIX}/fetchPluginInsights`,
+  async ({ id, version }, thunkApi) => {
+    try {
+      const insights = await getPluginInsights(id, version);
 
-// 1. gets remote equivalents from the store (if there are any)
-// 2. merges the remote equivalents with the local plugins
-// 3. updates the store with the updated CatalogPlugin objects
-export const addLocalPlugins = createAction<LocalPlugin[]>(`${STATE_PREFIX}/addLocalPlugins`);
-
-// 1. gets local equivalents from the store (if there are any)
-// 2. merges the local equivalents with the remote plugins
-// 3. updates the store with the updated CatalogPlugin objects
-export const addRemotePlugins = createAction<RemotePlugin[]>(`${STATE_PREFIX}/addLocalPlugins`);
-
-// 1. merges the local and remote plugins
-// 2. updates the store with the CatalogPlugin objects
-export const addLocalAndRemotePlugins = createAction<{ local: LocalPlugin[]; remote: RemotePlugin[] }>(
-  `${STATE_PREFIX}/addLocalPlugins`
+      return {
+        id,
+        changes: { insights },
+      };
+    } catch (e) {
+      return thunkApi.rejectWithValue('Unknown error.');
+    }
+  }
 );
+
+export const addPlugins = createAction<CatalogPlugin[]>(`${STATE_PREFIX}/addPlugins`);
 
 // We are also using the install API endpoint to update the plugin
 export const install = createAsyncThunk<
@@ -203,7 +212,7 @@ export const install = createAsyncThunk<
 
   try {
     await installPlugin(id, version);
-    await updatePanels();
+    await refetchPanelPluginMetas();
 
     if (installType !== PluginStatus.INSTALL) {
       clearPluginInfoInCache(id);
@@ -229,7 +238,7 @@ export const uninstall = createAsyncThunk<Update<CatalogPlugin, string>, string>
   async (id, thunkApi) => {
     try {
       await uninstallPlugin(id);
-      await updatePanels();
+      await refetchPanelPluginMetas();
 
       clearPluginInfoInCache(id);
 
@@ -248,13 +257,16 @@ export const uninstall = createAsyncThunk<Update<CatalogPlugin, string>, string>
 // We need this to be backwards-compatible with other parts of Grafana.
 // (Originally in "public/app/features/plugins/state/actions.ts")
 // TODO<remove once the "plugin_admin_enabled" feature flag is removed>
-export const loadPluginDashboards = createAsyncThunk(`${STATE_PREFIX}/loadPluginDashboards`, async (_, thunkApi) => {
-  const state = thunkApi.getState() as StoreState;
-  const dataSourceType = state.dataSources.dataSource.type;
-  const url = `api/plugins/${dataSourceType}/dashboards`;
+export const loadPluginDashboards = createAsyncThunk<PluginDashboard[], void, { state: StoreState }>(
+  `${STATE_PREFIX}/loadPluginDashboards`,
+  async (_, thunkApi) => {
+    const state = thunkApi.getState();
+    const dataSourceType = state.dataSources.dataSource.type;
+    const url = `api/plugins/${dataSourceType}/dashboards`;
 
-  return getBackendSrv().get(url);
-});
+    return getBackendSrv().get<PluginDashboard[]>(url);
+  }
+);
 
 export const panelPluginLoaded = createAction<PanelPlugin>(`${STATE_PREFIX}/panelPluginLoaded`);
 
@@ -265,7 +277,8 @@ export const panelPluginLoaded = createAction<PanelPlugin>(`${STATE_PREFIX}/pane
 // TODO<remove once the "plugin_admin_enabled" feature flag is removed>
 export const loadPanelPlugin = (id: string): ThunkResult<Promise<PanelPlugin>> => {
   return async (dispatch, getStore) => {
-    let plugin = getStore().plugins.panels[id];
+    const state = getStore();
+    let plugin = state.plugins.panels[id];
 
     if (!plugin) {
       plugin = await importPanelPlugin(id);
@@ -279,11 +292,3 @@ export const loadPanelPlugin = (id: string): ThunkResult<Promise<PanelPlugin>> =
     return plugin;
   };
 };
-
-function updatePanels() {
-  return getBackendSrv()
-    .get('/api/frontend/settings')
-    .then((settings: Settings) => {
-      config.panels = settings.panels;
-    });
-}

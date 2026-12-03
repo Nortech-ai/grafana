@@ -8,6 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/grafana/grafana-app-sdk/logging"
 	"github.com/grafana/grafana-app-sdk/resource"
 	advisorv0alpha1 "github.com/grafana/grafana/apps/advisor/pkg/apis/advisor/v0alpha1"
@@ -18,28 +21,35 @@ import (
 	contextmodel "github.com/grafana/grafana/pkg/services/contexthandler/model"
 	"github.com/grafana/grafana/pkg/services/user"
 	"github.com/grafana/grafana/pkg/web"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func TestGetCheck(t *testing.T) {
 	obj := &advisorv0alpha1.Check{}
-	obj.SetLabels(map[string]string{checks.TypeLabel: "testType"})
+	obj.SetLabels(map[string]string{checks.TypeLabel: "mock"})
 
-	checkMap := map[string]checks.Check{
-		"testType": &mockCheck{},
-	}
-
-	check, err := getCheck(obj, checkMap)
+	check, err := getCheck(obj, &mockCheckRegistry{})
 	assert.NoError(t, err)
 	assert.NotNil(t, check)
 }
 
+// Checks are processed concurrently and Init keeps per-run state in the check, so every
+// Check must get its own instance.
+func TestGetCheck_NewInstance(t *testing.T) {
+	obj := &advisorv0alpha1.Check{}
+	obj.SetLabels(map[string]string{checks.TypeLabel: "mock"})
+	registry := &mockCheckRegistry{}
+
+	first, err := getCheck(obj, registry)
+	require.NoError(t, err)
+	second, err := getCheck(obj, registry)
+	require.NoError(t, err)
+	assert.NotSame(t, first, second)
+}
+
 func TestGetCheck_MissingLabel(t *testing.T) {
 	obj := &advisorv0alpha1.Check{}
-	checkMap := map[string]checks.Check{}
 
-	_, err := getCheck(obj, checkMap)
+	_, err := getCheck(obj, &mockCheckRegistry{})
 	assert.Error(t, err)
 	assert.Equal(t, "missing check type as label", err.Error())
 }
@@ -48,13 +58,23 @@ func TestGetCheck_UnknownType(t *testing.T) {
 	obj := &advisorv0alpha1.Check{}
 	obj.SetLabels(map[string]string{checks.TypeLabel: "unknownType"})
 
-	checkMap := map[string]checks.Check{
-		"testType": &mockCheck{},
-	}
-
-	_, err := getCheck(obj, checkMap)
+	_, err := getCheck(obj, &mockCheckRegistry{})
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "unknown check type unknownType")
+	assert.Contains(t, err.Error(), "Supported types are: mock")
+}
+
+type mockCheckRegistry struct{}
+
+func (m *mockCheckRegistry) Checks() []checks.Check {
+	return []checks.Check{&mockCheck{}}
+}
+
+func (m *mockCheckRegistry) Check(id string) (checks.Check, bool) {
+	if id != "mock" {
+		return nil, false
+	}
+	return &mockCheck{}, true
 }
 
 func TestProcessCheck(t *testing.T) {
@@ -219,7 +239,7 @@ func TestProcessCheckRetry_RetryError(t *testing.T) {
 		t.Fatal(err)
 	}
 	meta.SetCreatedBy("user:1")
-	client := &mockClient{}
+	client := &mockClient{res: obj}
 	typesClient := &mockTypesClient{}
 	ctx := context.TODO()
 
@@ -231,6 +251,41 @@ func TestProcessCheckRetry_RetryError(t *testing.T) {
 	err = processCheckRetry(ctx, logging.DefaultLogger, client, typesClient, obj, check)
 	assert.Error(t, err)
 	assert.Equal(t, checks.StatusAnnotationError, obj.GetAnnotations()[checks.StatusAnnotation])
+}
+
+func TestProcessCheckRetry_DryRun_NeverPersisted(t *testing.T) {
+	// Simulates a dry-run update: the retry annotation on obj (the hypothetical new
+	// state from the admission request) never actually lands in storage, since a
+	// dry-run request is never persisted. grafana-app-sdk's AdmissionRequest has no
+	// dryRun flag, so this is detected indirectly by the annotation never showing up
+	// when polling storage. No patches should be issued in this case.
+	retryAnnotationPollingInterval = 1 * time.Millisecond
+	obj := &advisorv0alpha1.Check{}
+	obj.SetAnnotations(map[string]string{
+		checks.RetryAnnotation:  "item",
+		checks.StatusAnnotation: checks.StatusAnnotationProcessed,
+	})
+	meta, err := utils.MetaAccessor(obj)
+	require.NoError(t, err)
+	meta.SetCreatedBy("user:1")
+
+	// storedObj represents the object as it actually exists in storage: no retry
+	// annotation was ever persisted for it, since the update was a dry-run.
+	storedObj := &advisorv0alpha1.Check{}
+	storedObj.SetAnnotations(map[string]string{
+		checks.StatusAnnotation: checks.StatusAnnotationProcessed,
+	})
+	client := &mockClient{res: storedObj}
+	typesClient := &mockTypesClient{}
+	ctx := context.TODO()
+
+	check := &mockCheck{
+		items: []any{"item"},
+	}
+
+	err = processCheckRetry(ctx, logging.DefaultLogger, client, typesClient, obj, check)
+	assert.Error(t, err)
+	assert.Empty(t, client.values, "no patches should be issued for a retry annotation that never lands in storage")
 }
 
 func TestProcessCheckRetry_SkipMissingItem(t *testing.T) {
@@ -346,6 +401,96 @@ func TestProcessCheckRetry_Success_Polling(t *testing.T) {
 	assert.Equal(t, 1, retryCount)
 }
 
+func TestProcessCheckRetry_PreservesOtherItemsFailures(t *testing.T) {
+	obj := &advisorv0alpha1.Check{}
+	obj.SetAnnotations(map[string]string{
+		checks.RetryAnnotation:  "item",
+		checks.StatusAnnotation: checks.StatusAnnotationProcessed,
+	})
+	obj.Status.Report.Failures = []advisorv0alpha1.CheckReportFailure{
+		{ItemID: "item", StepID: "step-item"},
+		{ItemID: "other-item", StepID: "step-other"},
+	}
+	meta, err := utils.MetaAccessor(obj)
+	require.NoError(t, err)
+	meta.SetCreatedBy("user:1")
+	client := &mockClient{res: obj}
+	typesClient := &mockTypesClient{}
+	ctx := context.TODO()
+
+	check := &mockCheck{
+		items: []any{"item"},
+		// retry returns no failures for "item"
+	}
+
+	err = processCheckRetry(ctx, logging.DefaultLogger, client, typesClient, obj, check)
+	assert.NoError(t, err)
+	assert.Len(t, obj.Status.Report.Failures, 1)
+	assert.Equal(t, "other-item", obj.Status.Report.Failures[0].ItemID)
+	assert.Equal(t, "step-other", obj.Status.Report.Failures[0].StepID)
+}
+
+func TestProcessCheckRetry_AddsNewFailuresFromRetry(t *testing.T) {
+	obj := &advisorv0alpha1.Check{}
+	obj.SetAnnotations(map[string]string{
+		checks.RetryAnnotation:  "item",
+		checks.StatusAnnotation: checks.StatusAnnotationProcessed,
+	})
+	obj.Status.Report.Failures = []advisorv0alpha1.CheckReportFailure{
+		{ItemID: "item", StepID: "old-step"},
+	}
+	meta, err := utils.MetaAccessor(obj)
+	require.NoError(t, err)
+	meta.SetCreatedBy("user:1")
+	client := &mockClient{res: obj}
+	typesClient := &mockTypesClient{}
+	ctx := context.TODO()
+
+	check := &mockCheck{
+		items: []any{"item"},
+		retryFailures: []advisorv0alpha1.CheckReportFailure{
+			{StepID: "new-step", Item: "new failure", ItemID: "item"},
+		},
+	}
+
+	err = processCheckRetry(ctx, logging.DefaultLogger, client, typesClient, obj, check)
+	assert.NoError(t, err)
+	assert.Len(t, obj.Status.Report.Failures, 1)
+	assert.Equal(t, "item", obj.Status.Report.Failures[0].ItemID)
+	assert.Equal(t, "new-step", obj.Status.Report.Failures[0].StepID)
+	assert.Equal(t, "new failure", obj.Status.Report.Failures[0].Item)
+}
+
+func TestProcessCheckRetry_AddsFailuresWhenNoneExisted(t *testing.T) {
+	obj := &advisorv0alpha1.Check{}
+	obj.SetAnnotations(map[string]string{
+		checks.RetryAnnotation:  "item",
+		checks.StatusAnnotation: checks.StatusAnnotationProcessed,
+	})
+	// No existing failures for the retried item (empty Report.Failures)
+	obj.Status.Report.Failures = []advisorv0alpha1.CheckReportFailure{}
+	meta, err := utils.MetaAccessor(obj)
+	require.NoError(t, err)
+	meta.SetCreatedBy("user:1")
+	client := &mockClient{res: obj}
+	typesClient := &mockTypesClient{}
+	ctx := context.TODO()
+
+	check := &mockCheck{
+		items: []any{"item"},
+		retryFailures: []advisorv0alpha1.CheckReportFailure{
+			{StepID: "retry-step", Item: "failure from retry", ItemID: "item"},
+		},
+	}
+
+	err = processCheckRetry(ctx, logging.DefaultLogger, client, typesClient, obj, check)
+	assert.NoError(t, err)
+	assert.Len(t, obj.Status.Report.Failures, 1, "retry should add new failures when none existed")
+	assert.Equal(t, "item", obj.Status.Report.Failures[0].ItemID)
+	assert.Equal(t, "retry-step", obj.Status.Report.Failures[0].StepID)
+	assert.Equal(t, "failure from retry", obj.Status.Report.Failures[0].Item)
+}
+
 func TestRunStepsInParallel_ConcurrentHeaderAccess(t *testing.T) {
 	// Create an HTTP request with headers to simulate the real scenario
 	req, err := http.NewRequest("GET", "/test", nil)
@@ -375,7 +520,7 @@ func TestRunStepsInParallel_ConcurrentHeaderAccess(t *testing.T) {
 	// Create multiple items to process
 	const numItems = 20
 	items := make([]any, numItems)
-	for i := 0; i < numItems; i++ {
+	for i := range numItems {
 		items[i] = fmt.Sprintf("item-%d", i)
 	}
 
@@ -440,9 +585,10 @@ func (m *mockTypesClient) Get(ctx context.Context, id resource.Identifier) (reso
 }
 
 type mockCheck struct {
-	err       error
-	items     []any
-	runPanics bool
+	err           error
+	items         []any
+	runPanics     bool
+	retryFailures []advisorv0alpha1.CheckReportFailure // if set, step Run returns these (for retry tests)
 }
 
 func (m *mockCheck) ID() string {
@@ -467,13 +613,14 @@ func (m *mockCheck) Init(ctx context.Context) error {
 
 func (m *mockCheck) Steps() []checks.Step {
 	return []checks.Step{
-		&mockStep{err: m.err, panics: m.runPanics},
+		&mockStep{err: m.err, panics: m.runPanics, failures: m.retryFailures},
 	}
 }
 
 type mockStep struct {
-	err    error
-	panics bool
+	err      error
+	panics   bool
+	failures []advisorv0alpha1.CheckReportFailure // when non-nil, returned from Run (for retry tests)
 }
 
 func (m *mockStep) Run(ctx context.Context, log logging.Logger, obj *advisorv0alpha1.CheckSpec, items any) ([]advisorv0alpha1.CheckReportFailure, error) {
@@ -482,6 +629,9 @@ func (m *mockStep) Run(ctx context.Context, log logging.Logger, obj *advisorv0al
 	}
 	if m.err != nil {
 		return nil, m.err
+	}
+	if m.failures != nil {
+		return m.failures, nil
 	}
 	if _, ok := items.(error); ok {
 		return []advisorv0alpha1.CheckReportFailure{{}}, nil

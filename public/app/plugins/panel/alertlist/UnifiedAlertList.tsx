@@ -1,11 +1,11 @@
 import { css } from '@emotion/css';
 import { sortBy } from 'lodash';
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useEffectOnce, useToggle } from 'react-use';
 
-import { GrafanaTheme2, PanelProps } from '@grafana/data';
+import { type GrafanaTheme2, type PanelProps } from '@grafana/data';
 import { Trans, t } from '@grafana/i18n';
-import { TimeRangeUpdatedEvent } from '@grafana/runtime';
+import { config, TimeRangeUpdatedEvent } from '@grafana/runtime';
 import {
   Alert,
   BigValue,
@@ -13,16 +13,18 @@ import {
   BigValueGraphMode,
   BigValueJustifyMode,
   BigValueTextMode,
+  Link,
   LoadingPlaceholder,
   ScrollContainer,
   useStyles2,
+  useTheme2,
 } from '@grafana/ui';
-import { config } from 'app/core/config';
 import alertDef from 'app/features/alerting/state/alertDef';
 import { alertRuleApi } from 'app/features/alerting/unified/api/alertRuleApi';
 import { INSTANCES_DISPLAY_LIMIT } from 'app/features/alerting/unified/components/rules/RuleDetails';
 import { useCombinedRuleNamespaces } from 'app/features/alerting/unified/hooks/useCombinedRuleNamespaces';
 import { useUnifiedAlertingSelector } from 'app/features/alerting/unified/hooks/useUnifiedAlertingSelector';
+import { useRouteProxyActive } from 'app/features/alerting/unified/plugin-proxy/withRouteProxy';
 import {
   fetchAllPromAndRulerRulesAction,
   fetchPromAndRulerRulesAction,
@@ -37,19 +39,26 @@ import {
 } from 'app/features/alerting/unified/utils/redux';
 import { flattenCombinedRules, getFirstActiveAt } from 'app/features/alerting/unified/utils/rules';
 import { getDashboardSrv } from 'app/features/dashboard/services/DashboardSrv';
-import { DashboardModel } from 'app/features/dashboard/state/DashboardModel';
-import { Matcher } from 'app/plugins/datasource/alertmanager/types';
-import { ThunkDispatch, useDispatch } from 'app/types/store';
+import { type DashboardModel } from 'app/features/dashboard/state/DashboardModel';
+import { type Matcher } from 'app/plugins/datasource/alertmanager/types';
+import { type ThunkDispatch, useDispatch } from 'app/types/store';
 import { PromAlertingRuleState } from 'app/types/unified-alerting-dto';
 
 import { AlertingAction, useAlertingAbility } from '../../../features/alerting/unified/hooks/useAbilities';
 import { getAlertingRule } from '../../../features/alerting/unified/utils/rules';
-import { AlertingRule, CombinedRuleWithLocation } from '../../../types/unified-alerting';
+import { type AlertingRule, type CombinedRuleWithLocation } from '../../../types/unified-alerting';
 
-import { GroupMode, SortOrder, StateFilter, UnifiedAlertListOptions, ViewMode } from './types';
+import {
+  GroupMode,
+  SortOrder,
+  STAT_THRESHOLDS_DEFAULT,
+  type StateFilter,
+  type UnifiedAlertListOptions,
+  ViewMode,
+} from './types';
 import GroupedModeView from './unified-alerting/GroupedView';
 import UngroupedModeView from './unified-alerting/UngroupedView';
-import { filterAlerts } from './util';
+import { buildAlertingListUrl, filterAlerts, getStatDisplayValue } from './util';
 
 function getStateList(state: StateFilter) {
   const reducer = (list: string[], [stateKey, value]: [string, boolean]) => {
@@ -62,15 +71,20 @@ function getStateList(state: StateFilter) {
   return Object.entries(state).reduce(reducer, []);
 }
 
+// In grouped mode, instances from multiple alert rules are merged into arbitrary groups,
+// so the per-rule backend limit of INSTANCES_DISPLAY_LIMIT is too low — a single group
+// can easily exceed it by combining instances across rules. We use a higher limit here.
+const GROUPED_INSTANCES_LIMIT = 100;
+
 const fetchPromAndRuler = ({
   dispatch,
-  limitInstances,
+  limitAlerts,
   matcherList,
   dataSourceName,
   stateList,
 }: {
   dispatch: ThunkDispatch;
-  limitInstances: boolean;
+  limitAlerts: number | undefined;
   matcherList?: Matcher[] | undefined;
   dataSourceName?: string;
   stateList: string[];
@@ -79,7 +93,7 @@ const fetchPromAndRuler = ({
     dispatch(
       fetchPromAndRulerRulesAction({
         rulesSourceName: dataSourceName,
-        limitAlerts: limitInstances ? INSTANCES_DISPLAY_LIMIT : undefined,
+        limitAlerts,
         matcher: matcherList,
         state: stateList,
       })
@@ -87,7 +101,7 @@ const fetchPromAndRuler = ({
   } else {
     dispatch(
       fetchAllPromAndRulerRulesAction(false, {
-        limitAlerts: limitInstances ? INSTANCES_DISPLAY_LIMIT : undefined,
+        limitAlerts,
         matcher: matcherList,
         state: stateList,
       })
@@ -117,10 +131,10 @@ function UnifiedAlertList(props: PanelProps<UnifiedAlertListOptions>) {
     props.options.stateFilter.inactive = undefined; // now disable inactive
   }, [props.options.stateFilter]);
 
-  let dashboard: DashboardModel | undefined = undefined;
+  const dashboardRef = useRef<DashboardModel | undefined>(undefined);
 
   useEffectOnce(() => {
-    dashboard = getDashboardSrv().getCurrent();
+    dashboardRef.current = getDashboardSrv().getCurrent();
   });
 
   const stateList = useMemo(() => getStateList(props.options.stateFilter), [props.options.stateFilter]);
@@ -144,13 +158,20 @@ function UnifiedAlertList(props: PanelProps<UnifiedAlertListOptions>) {
 
   //For grafana managed rules, get the result using RTK Query to avoid the need of using the redux store
   //See https://github.com/grafana/grafana/pull/70482
+  const isGroupedMode = options.groupMode === GroupMode.Custom;
+  const effectiveLimitAlerts = isGroupedMode
+    ? GROUPED_INSTANCES_LIMIT
+    : limitInstances
+      ? INSTANCES_DISPLAY_LIMIT
+      : undefined;
+
   const {
     currentData: grafanaPromRules = [],
     isLoading: grafanaRulesLoading,
     refetch: refetchGrafanaPromRules,
   } = usePrometheusRulesByNamespaceQuery(
     {
-      limitAlerts: limitInstances ? INSTANCES_DISPLAY_LIMIT : undefined,
+      limitAlerts: effectiveLimitAlerts,
       matcher: matcherList,
       state: stateList,
     },
@@ -160,15 +181,19 @@ function UnifiedAlertList(props: PanelProps<UnifiedAlertListOptions>) {
   useEffect(() => {
     //we need promRules and rulerRules for getting the uid when creating the alert link in panel in case of being a rulerRule.
     if (!promRulesRequests.loading) {
-      fetchPromAndRuler({ dispatch, limitInstances, matcherList, dataSourceName, stateList });
+      fetchPromAndRuler({ dispatch, limitAlerts: effectiveLimitAlerts, matcherList, dataSourceName, stateList });
     }
+  }, [dispatch, matcherList, stateList, effectiveLimitAlerts, dataSourceName, promRulesRequests.loading]);
+
+  useEffect(() => {
+    const dashboard = dashboardRef.current;
     const sub = dashboard?.events.subscribe(TimeRangeUpdatedEvent, () => {
       if (shouldFetchGrafanaRules) {
         refetchGrafanaPromRules();
       }
 
       if (!dataSourceName || dataSourceName !== GRAFANA_RULES_SOURCE_NAME) {
-        fetchPromAndRuler({ dispatch, limitInstances, matcherList, dataSourceName, stateList });
+        fetchPromAndRuler({ dispatch, limitAlerts: effectiveLimitAlerts, matcherList, dataSourceName, stateList });
       }
     });
     return () => {
@@ -176,22 +201,20 @@ function UnifiedAlertList(props: PanelProps<UnifiedAlertListOptions>) {
     };
   }, [
     dispatch,
-    dashboard,
     matcherList,
     stateList,
-    limitInstances,
+    effectiveLimitAlerts,
     dataSourceName,
     refetchGrafanaPromRules,
     shouldFetchGrafanaRules,
-    promRulesRequests.loading,
   ]);
 
   const handleInstancesLimit = (limit: boolean) => {
     if (limit) {
-      fetchPromAndRuler({ dispatch, limitInstances, matcherList, dataSourceName, stateList });
+      fetchPromAndRuler({ dispatch, limitAlerts: INSTANCES_DISPLAY_LIMIT, matcherList, dataSourceName, stateList });
       toggleLimit(true);
     } else {
-      fetchPromAndRuler({ dispatch, limitInstances: false, matcherList, dataSourceName, stateList });
+      fetchPromAndRuler({ dispatch, limitAlerts: undefined, matcherList, dataSourceName, stateList });
       toggleLimit(false);
     }
   };
@@ -226,15 +249,13 @@ function UnifiedAlertList(props: PanelProps<UnifiedAlertListOptions>) {
       {havePreviousResults && (
         <section>
           {props.options.viewMode === ViewMode.Stat && (
-            <BigValue
-              colorMode={BigValueColorMode.None}
+            <StatView
+              rules={rules}
               width={props.width}
               height={props.height}
-              graphMode={BigValueGraphMode.None}
-              textMode={BigValueTextMode.Auto}
-              justifyMode={BigValueJustifyMode.Auto}
-              theme={config.theme2}
-              value={{ text: `${rules.length}`, numeric: rules.length }}
+              options={parsedOptions}
+              dashboardUid={options.dashboardAlerts ? dashboardRef.current?.uid : undefined}
+              styles={styles}
             />
           )}
           {props.options.viewMode === ViewMode.List && props.options.groupMode === GroupMode.Custom && (
@@ -255,6 +276,66 @@ function UnifiedAlertList(props: PanelProps<UnifiedAlertListOptions>) {
       {renderLoading && <LoadingPlaceholder text={t('alertlist.unified-alert-list.text-loading', 'Loading...')} />}
     </ScrollContainer>
   );
+}
+
+function StatView({
+  rules,
+  width,
+  height,
+  options,
+  dashboardUid,
+  styles,
+}: {
+  rules: CombinedRuleWithLocation[];
+  width: number;
+  height: number;
+  options: UnifiedAlertListOptions;
+  dashboardUid?: string;
+  styles: ReturnType<typeof getStyles>;
+}) {
+  const enhancementsEnabled = Boolean(config.featureToggles.alertingAlertListPanelEnhancements);
+  const theme = useTheme2();
+  // Grafana's rule list stops showing data source managed rules once the plugin is installed, so a
+  // panel pointed at one of those data sources has to link into the plugin instead.
+  const routeProxyActive = useRouteProxyActive();
+  const linksToPluginRules =
+    routeProxyActive && Boolean(options.datasource) && options.datasource !== GRAFANA_DATASOURCE_NAME;
+
+  const displayValue = enhancementsEnabled
+    ? getStatDisplayValue(
+        rules.length,
+        options.statColorMode ?? BigValueColorMode.None,
+        options.statThresholds ?? STAT_THRESHOLDS_DEFAULT,
+        options.statValueMappings ?? [],
+        theme
+      )
+    : { text: `${rules.length}`, numeric: rules.length };
+
+  const colorMode = enhancementsEnabled ? (options.statColorMode ?? BigValueColorMode.None) : BigValueColorMode.None;
+
+  const bigValue = (
+    <BigValue
+      colorMode={colorMode}
+      width={width}
+      height={height}
+      graphMode={BigValueGraphMode.None}
+      textMode={BigValueTextMode.Auto}
+      justifyMode={BigValueJustifyMode.Auto}
+      theme={theme}
+      value={displayValue}
+    />
+  );
+
+  if (enhancementsEnabled) {
+    const href = buildAlertingListUrl(options, dashboardUid, linksToPluginRules);
+    return (
+      <Link href={href} className={styles.statLink}>
+        {bigValue}
+      </Link>
+    );
+  }
+
+  return bigValue;
 }
 
 function sortRules(sortOrder: SortOrder, rules: CombinedRuleWithLocation[]) {
@@ -440,15 +521,17 @@ export const getStyles = (theme: GrafanaTheme2) => ({
   customGroupDetails: css({
     marginBottom: theme.spacing(0.5),
   }),
-  link: css({
-    wordBreak: 'break-all',
-    color: theme.colors.primary.text,
-    display: 'flex',
-    alignItems: 'center',
-    gap: theme.spacing(1),
-  }),
   hidden: css({
     display: 'none',
+  }),
+  statLink: css({
+    display: 'block',
+    width: '100%',
+    height: '100%',
+    textDecoration: 'none',
+    '&:hover': {
+      textDecoration: 'none',
+    },
   }),
 });
 

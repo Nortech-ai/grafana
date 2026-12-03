@@ -7,17 +7,18 @@ import (
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apiserver/pkg/admission"
+	"k8s.io/apiserver/pkg/endpoints/request"
 
-	folders "github.com/grafana/grafana/apps/folder/pkg/apis/folder/v1beta1"
+	folders "github.com/grafana/grafana/apps/folder/pkg/apis/folder/v1"
 	"github.com/grafana/grafana/pkg/apimachinery/utils"
 	grafanarest "github.com/grafana/grafana/pkg/apiserver/rest"
 	"github.com/grafana/grafana/pkg/services/accesscontrol"
-	"github.com/grafana/grafana/pkg/services/dashboards"
 	"github.com/grafana/grafana/pkg/services/folder"
-	"github.com/grafana/grafana/pkg/services/folder/foldertest"
 	"github.com/grafana/grafana/pkg/services/user"
+	"github.com/grafana/grafana/pkg/setting"
 	"github.com/grafana/grafana/pkg/storage/unified/resource"
 	"github.com/grafana/grafana/pkg/storage/unified/resourcepb"
 )
@@ -45,7 +46,7 @@ func TestFolderAPIBuilder_Validate_Create(t *testing.T) {
 				},
 				name: "general",
 			},
-			err: dashboards.ErrFolderInvalidUID,
+			err: folder.ErrInvalidUID,
 		},
 		{
 			name: "should return no error if every validation passes",
@@ -68,7 +69,7 @@ func TestFolderAPIBuilder_Validate_Create(t *testing.T) {
 				},
 				name: "foo",
 			},
-			err: dashboards.ErrFolderTitleEmpty,
+			err: folder.ErrTitleEmpty,
 		},
 		{
 			name: "should return error if folder is a parent of itself",
@@ -143,10 +144,9 @@ func TestFolderAPIBuilder_Validate_Create(t *testing.T) {
 			us := grafanarest.NewMockStorage(t)
 
 			b := &FolderAPIBuilder{
-				namespacer: func(_ int64) string { return "123" },
-				folderSvc:  foldertest.NewFakeService(),
-				storage:    us,
-				parents:    newParentsGetter(us, 2), // Max Depth of 2
+				storage:              us,
+				parents:              newParentsGetter(us),
+				maxNestedFolderDepth: setting.NewCfg().MaxNestedFolderDepth,
 			}
 
 			tt.input.obj.Name = tt.input.name
@@ -156,7 +156,7 @@ func TestFolderAPIBuilder_Validate_Create(t *testing.T) {
 				tt.setupFn(us)
 			}
 
-			err := b.Validate(context.Background(), admission.NewAttributesRecord(
+			err := b.Validate(request.WithNamespace(context.Background(), "stacks-123"), admission.NewAttributesRecord(
 				tt.input.obj,
 				nil,
 				folders.SchemeGroupVersion.WithKind("folder"),
@@ -180,11 +180,65 @@ func TestFolderAPIBuilder_Validate_Create(t *testing.T) {
 	}
 }
 
+func TestFolderAPIBuilder_Validate_CreateMissingParent(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		parentName         string
+		missingGrandparent bool
+	}{
+		{name: "immediate parent missing", parentName: "missing"},
+		{name: "grandparent missing", parentName: "parent", missingGrandparent: true},
+	} {
+		for _, dryRun := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/dryRun=%t", tc.name, dryRun), func(t *testing.T) {
+				storage := grafanarest.NewMockStorage(t)
+				if tc.missingGrandparent {
+					storage.On("Get", mock.Anything, "parent", &metav1.GetOptions{}).Return(&folders.Folder{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:        "parent",
+							Annotations: map[string]string{utils.AnnoKeyFolder: "missing"},
+						},
+						Spec: folders.FolderSpec{Title: "parent"},
+					}, nil).Once()
+				}
+				storage.On("Get", mock.Anything, "missing", &metav1.GetOptions{}).
+					Return(nil, apierrors.NewNotFound(folders.FolderResourceInfo.GroupResource(), "missing")).Once()
+				b := &FolderAPIBuilder{
+					storage:              storage,
+					parents:              newParentsGetter(storage),
+					maxNestedFolderDepth: 5,
+				}
+				obj := &folders.Folder{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        "child",
+						Annotations: map[string]string{utils.AnnoKeyFolder: tc.parentName},
+					},
+					Spec: folders.FolderSpec{Title: "child"},
+				}
+				err := b.Validate(request.WithNamespace(context.Background(), "default"), admission.NewAttributesRecord(
+					obj, nil, folders.SchemeGroupVersion.WithKind("Folder"), "default", obj.Name,
+					folders.SchemeGroupVersion.WithResource("folders"), "", admission.Create,
+					nil, dryRun, &user.SignedInUser{},
+				), nil)
+				if dryRun || tc.missingGrandparent {
+					require.NoError(t, err)
+				} else {
+					require.True(t, apierrors.IsBadRequest(err), "expected BadRequest, got %v", err)
+				}
+			})
+		}
+	}
+}
+
 func TestFolderAPIBuilder_Validate_Delete(t *testing.T) {
+	zeroGrace := int64(0)
+
 	tests := []struct {
-		name          string
-		statsResponse []*resourcepb.ResourceStatsResponse_Stats
-		wantErr       bool
+		name                 string
+		statsResponse        []*resourcepb.ResourceStatsResponse_Stats
+		deleteOptions        *metav1.DeleteOptions
+		cascadeDeleteEnabled bool
+		wantErr              bool
 	}{
 		{
 			name: "should allow deletion when folder is empty",
@@ -196,6 +250,13 @@ func TestFolderAPIBuilder_Validate_Delete(t *testing.T) {
 			name: "should return folder not empty when folder contains dashboards",
 			statsResponse: []*resourcepb.ResourceStatsResponse_Stats{
 				{Count: 2, Resource: "dashboards", Group: "dashboard.grafana.app"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "should return folder not empty when folder contains variables",
+			statsResponse: []*resourcepb.ResourceStatsResponse_Stats{
+				{Count: 4, Resource: "variables", Group: "dashboard.grafana.app"},
 			},
 			wantErr: true,
 		},
@@ -216,14 +277,14 @@ func TestFolderAPIBuilder_Validate_Delete(t *testing.T) {
 		{
 			name: "should return folder not empty when folder contains folders",
 			statsResponse: []*resourcepb.ResourceStatsResponse_Stats{
-				{Count: 2, Resource: "folders", Group: "folders.grafana.app"},
+				{Count: 2, Resource: "folders", Group: "folder.grafana.app"},
 			},
 			wantErr: true,
 		},
 		{
 			name: "should return folder not empty when folder has mixed resources with validated types",
 			statsResponse: []*resourcepb.ResourceStatsResponse_Stats{
-				{Count: 10, Resource: "folders", Group: "folders.grafana.app"},
+				{Count: 10, Resource: "folders", Group: "folder.grafana.app"},
 				{Count: 2, Resource: "dashboards", Group: "dashboard.grafana.app"},
 				{Count: 5, Resource: "playlists", Group: "playlist.grafana.app"},
 			},
@@ -235,7 +296,7 @@ func TestFolderAPIBuilder_Validate_Delete(t *testing.T) {
 				{Count: 1, Resource: "dashboards", Group: "dashboard.grafana.app"},
 				{Count: 2, Resource: "alertrules", Group: "alerting.grafana.app"},
 				{Count: 1, Resource: "library_elements", Group: "library.grafana.app"},
-				{Count: 1, Resource: "folders", Group: "folders.grafana.app"},
+				{Count: 1, Resource: "folders", Group: "folder.grafana.app"},
 			},
 			wantErr: true,
 		},
@@ -245,7 +306,7 @@ func TestFolderAPIBuilder_Validate_Delete(t *testing.T) {
 				{Count: 0, Resource: "dashboards", Group: "dashboard.grafana.app"},
 				{Count: 0, Resource: "alertrules", Group: "alerting.grafana.app"},
 				{Count: 0, Resource: "library_elements", Group: "library.grafana.app"},
-				{Count: 0, Resource: "folders", Group: "folders.grafana.app"},
+				{Count: 0, Resource: "folders", Group: "folder.grafana.app"},
 				{Count: 10, Resource: "playlists", Group: "playlist.grafana.app"},
 			},
 			wantErr: false,
@@ -263,6 +324,23 @@ func TestFolderAPIBuilder_Validate_Delete(t *testing.T) {
 			statsResponse: []*resourcepb.ResourceStatsResponse_Stats{},
 			wantErr:       false,
 		},
+		{
+			name: "should reject force delete when cascade gate disabled",
+			statsResponse: []*resourcepb.ResourceStatsResponse_Stats{
+				{Resource: "folders", Count: 1, Group: "folder.grafana.app"},
+			},
+			deleteOptions:        &metav1.DeleteOptions{GracePeriodSeconds: &zeroGrace},
+			cascadeDeleteEnabled: false,
+			wantErr:              true,
+		},
+		{
+			name: "should allow force delete when cascade gate enabled",
+			statsResponse: []*resourcepb.ResourceStatsResponse_Stats{
+				{Resource: "folders", Count: 1, Group: "folder.grafana.app"},
+			},
+			deleteOptions:        &metav1.DeleteOptions{GracePeriodSeconds: &zeroGrace},
+			cascadeDeleteEnabled: true,
+		},
 	}
 
 	obj := &folders.Folder{
@@ -279,16 +357,18 @@ func TestFolderAPIBuilder_Validate_Delete(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			us := grafanarest.NewMockStorage(t)
 			sm := resource.NewMockResourceClient(t)
-			sm.On("GetStats", mock.Anything, &resourcepb.ResourceStatsRequest{Namespace: obj.Namespace, Folder: obj.Name}).Return(
-				&resourcepb.ResourceStatsResponse{Stats: tt.statsResponse},
-				nil,
-			).Once()
+			if !tt.cascadeDeleteEnabled || !forceDeleteFromDeleteOptions(tt.deleteOptions) {
+				sm.On("GetStats", mock.Anything, &resourcepb.ResourceStatsRequest{Namespace: obj.Namespace, Kinds: countedKinds, Folder: []string{obj.Name}}).Return(
+					&resourcepb.ResourceStatsResponse{Stats: tt.statsResponse},
+					nil,
+				).Once()
+			}
+
+			setKubernetesFolderCascadeDeleteToggle(t, tt.cascadeDeleteEnabled)
 
 			b := &FolderAPIBuilder{
-				namespacer: func(_ int64) string { return "123" },
-				folderSvc:  foldertest.NewFakeService(),
-				storage:    us,
-				searcher:   sm,
+				storage:  us,
+				searcher: sm,
 			}
 
 			err := b.Validate(context.Background(), admission.NewAttributesRecord(
@@ -299,8 +379,8 @@ func TestFolderAPIBuilder_Validate_Delete(t *testing.T) {
 				obj.Name,
 				folders.SchemeGroupVersion.WithResource("folders"),
 				"",
-				"DELETE",
-				nil,
+				admission.Delete,
+				tt.deleteOptions,
 				true,
 				&user.SignedInUser{},
 			),
@@ -376,6 +456,7 @@ func TestFolderAPIBuilder_Validate_Update(t *testing.T) {
 				m.On("Get", mock.Anything, "new-parent", mock.Anything).Return(
 					&folders.Folder{},
 					nil).Once()
+				// the old parent is covered by the shared expectation above
 			},
 		},
 		{
@@ -439,14 +520,11 @@ func TestFolderAPIBuilder_Validate_Update(t *testing.T) {
 				m.On("Get", mock.Anything, "p1", mock.Anything).Return(
 					&folders.Folder{
 						ObjectMeta: metav1.ObjectMeta{
-							Name:        "p1",
+							Name: "p1",
+							// p1 is at root: the canonical annotation is "general",
+							// and newParentsGetter must stop here without fetching
+							// "general" as a real folder (it is not a resource).
 							Annotations: map[string]string{"grafana.app/folder": folder.GeneralFolderUID},
-						},
-					}, nil)
-				m.On("Get", mock.Anything, folder.GeneralFolderUID, mock.Anything).Return(
-					&folders.Folder{
-						ObjectMeta: metav1.ObjectMeta{
-							Name: folder.GeneralFolderUID,
 						},
 					}, nil)
 			},
@@ -469,16 +547,22 @@ func TestFolderAPIBuilder_Validate_Update(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			us := grafanarest.NewMockStorage(t)
 			sm := resource.NewMockResourceClient(t)
+			// the source chain is resolved to reject moves out of the k6 tree
+			us.On("Get", mock.Anything, "valid-parent", mock.Anything).Return(
+				&folders.Folder{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        "valid-parent",
+						Annotations: map[string]string{"grafana.app/folder": folder.GeneralFolderUID},
+					},
+				}, nil).Maybe()
 			if tt.setupFn != nil {
 				tt.setupFn(us)
 			}
 
 			b := &FolderAPIBuilder{
-				namespacer: func(_ int64) string { return "123" },
-				folderSvc:  foldertest.NewFakeService(),
-				storage:    us,
-				searcher:   sm,
-				parents:    newParentsGetter(us, folder.MaxNestedFolderDepth),
+				storage:  us,
+				searcher: sm,
+				parents:  newParentsGetter(us),
 			}
 
 			err := b.Validate(context.Background(), admission.NewAttributesRecord(
@@ -568,11 +652,9 @@ func TestFolderAPIBuilder_Mutate_Create(t *testing.T) {
 			us := grafanarest.NewMockStorage(t)
 			sm := resource.NewMockResourceClient(t)
 			b := &FolderAPIBuilder{
-				namespacer: func(_ int64) string { return "123" },
-				folderSvc:  foldertest.NewFakeService(),
-				storage:    us,
-				searcher:   sm,
-				parents:    newParentsGetter(us, folder.MaxNestedFolderDepth),
+				storage:  us,
+				searcher: sm,
+				parents:  newParentsGetter(us),
 			}
 			admAttr := admission.NewAttributesRecord(
 				tt.input,
@@ -674,11 +756,9 @@ func TestFolderAPIBuilder_Mutate_Update(t *testing.T) {
 	us := grafanarest.NewMockStorage(t)
 	sm := resource.NewMockResourceClient(t)
 	b := &FolderAPIBuilder{
-		namespacer: func(_ int64) string { return "123" },
-		folderSvc:  foldertest.NewFakeService(),
-		storage:    us,
-		searcher:   sm,
-		parents:    newParentsGetter(us, folder.MaxNestedFolderDepth),
+		storage:  us,
+		searcher: sm,
+		parents:  newParentsGetter(us),
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

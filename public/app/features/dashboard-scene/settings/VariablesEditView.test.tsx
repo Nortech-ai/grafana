@@ -1,16 +1,20 @@
+import { act } from '@testing-library/react';
 import { of } from 'rxjs';
+import { render } from 'test/test-utils';
 
 import {
   FieldType,
   LoadingState,
-  PanelData,
+  type PanelData,
   VariableSupportType,
   getDefaultTimeRange,
   toDataFrame,
 } from '@grafana/data';
 import { getPanelPlugin } from '@grafana/data/test';
 import { setPluginImportUtils, setRunRequest } from '@grafana/runtime';
+import { FlagKeys } from '@grafana/runtime/internal';
 import { SceneVariableSet, CustomVariable, VizPanel, AdHocFiltersVariable, SceneTimeRange } from '@grafana/scenes';
+import { setTestFlags } from '@grafana/test-utils/unstable';
 import { mockDataSource } from 'app/features/alerting/unified/mocks';
 import { LegacyVariableQueryEditor } from 'app/features/variables/editor/LegacyVariableQueryEditor';
 
@@ -66,6 +70,12 @@ const runRequestMock = jest.fn().mockReturnValue(
 setRunRequest(runRequestMock);
 
 describe('VariablesEditView', () => {
+  beforeAll(() => {
+    setTestFlags({ [FlagKeys.GrafanaDashboardSettingsRedesign]: false });
+  });
+  afterAll(() => {
+    setTestFlags({});
+  });
   describe('Dashboard Variables state', () => {
     let dashboard: DashboardScene;
     let variableView: VariablesEditView;
@@ -170,11 +180,11 @@ describe('VariablesEditView', () => {
       errorSpy.mockRestore();
     });
 
-    it('should change the variable type creating a new variable object', () => {
+    it('should change the variable type creating a new variable object', async () => {
       const previousVariable = variableView.getVariables()[1] as CustomVariable;
       variableView.onEdit('customVar2');
 
-      variableView.onTypeChange('adhoc');
+      await variableView.onTypeChange('adhoc');
       expect(variableView.getVariables()).toHaveLength(3);
       const variable = variableView.getVariables()[1];
       expect(variable).not.toBe(previousVariable);
@@ -193,8 +203,8 @@ describe('VariablesEditView', () => {
       expect(variableView.state.editIndex).toBeUndefined();
     });
 
-    it('should add default new query variable when onAdd is called', () => {
-      variableView.onAdd();
+    it('should add default new query variable when onAdd is called', async () => {
+      await variableView.onAdd();
       expect(variableView.getVariables()).toHaveLength(4);
       expect(variableView.getVariables()[3].state.name).toBe('query0');
       expect(variableView.getVariables()[3].state.type).toBe('query');
@@ -202,6 +212,51 @@ describe('VariablesEditView', () => {
 
     afterEach(() => {
       jest.clearAllMocks();
+    });
+  });
+
+  describe('Provisioned by data source section', () => {
+    let variableView: VariablesEditView;
+
+    beforeEach(async () => {
+      // New layouts plus the settings redesign replace this list with a sidebar redirect.
+      // setTestFlags replaces the whole config, so keep the redesign flag from beforeAll.
+      setTestFlags({
+        [FlagKeys.GrafanaDashboardSettingsRedesign]: false,
+        dashboardNewLayouts: false,
+      });
+      const result = await buildTestScene();
+      variableView = result.variableView;
+    });
+
+    afterEach(() => {
+      act(() => {
+        setTestFlags({ [FlagKeys.GrafanaDashboardSettingsRedesign]: false });
+      });
+    });
+
+    it('should not show Provisioned by data source section when no variables have origin', async () => {
+      const { findByText, queryByText } = render(<variableView.Component model={variableView} />);
+
+      expect(await findByText('customVar')).toBeInTheDocument();
+      expect(queryByText('Provisioned by data source')).not.toBeInTheDocument();
+    });
+
+    // remove test when we remove the variable tab in dashboard settings
+    it('should show Provisioned by data source section when at least one variable has origin', async () => {
+      const variables = variableView.getVariableSet().state.variables;
+      const originVariable = new CustomVariable({
+        name: 'dsVar',
+        query: 'val1, val2',
+        value: 'val1',
+        text: 'val1',
+        origin: { type: 'datasource', group: 'prometheus' },
+      });
+      variableView.getVariableSet().setState({ variables: [...variables, originVariable] });
+
+      const { findByText } = render(<variableView.Component model={variableView} />);
+
+      expect(await findByText('Provisioned by data source')).toBeInTheDocument();
     });
   });
 
@@ -216,7 +271,7 @@ describe('VariablesEditView', () => {
     });
 
     // FIXME: This is not working because the variable is replaced or it is not resolved yet
-    it.skip('should keep dependencies between variables the type is changed so the variable is replaced', () => {
+    it.skip('should keep dependencies between variables the type is changed so the variable is replaced', async () => {
       // Uses function to avoid store reference to previous existing variables
       const getSourceVariable = () => variableView.getVariables()[0] as CustomVariable;
       const getDependantVariable = () => variableView.getVariables()[1] as CustomVariable;
@@ -227,7 +282,7 @@ describe('VariablesEditView', () => {
 
       variableView.onEdit(getSourceVariable().state.name);
       // Simulating changing the type and update the value
-      variableView.onTypeChange('constant');
+      await variableView.onTypeChange('constant');
       getSourceVariable().setState({ value: 'newValue' });
 
       expect(getSourceVariable().getValue()).toBe('newValue');
@@ -245,7 +300,7 @@ describe('VariablesEditView', () => {
 
       variableView.onEdit(getSourceVariable().state.name);
       // Simulating changing the type and update the value
-      variableView.onTypeChange('constant');
+      await variableView.onTypeChange('constant');
       getSourceVariable().setState({ value: 'newValue' });
 
       expect(getSourceVariable().getValue()).toBe('newValue');

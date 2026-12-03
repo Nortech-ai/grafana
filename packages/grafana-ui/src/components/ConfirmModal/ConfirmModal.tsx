@@ -1,11 +1,9 @@
 import { css, cx } from '@emotion/css';
 import * as React from 'react';
-import type { JSX } from 'react';
-
-import { IconName } from '@grafana/data';
+import { useRef, type JSX } from 'react';
 
 import { useStyles2 } from '../../themes/ThemeContext';
-import { ButtonVariant } from '../Button/Button';
+import { type ButtonVariant } from '../Button/Button';
 import { Modal } from '../Modal/Modal';
 
 import { ConfirmContent } from './ConfirmContent';
@@ -27,15 +25,15 @@ export interface ConfirmModalProps {
   dismissText?: string;
   /** Variant for dismiss button */
   dismissVariant?: ButtonVariant;
-  /** Icon for the modal header */
-  icon?: IconName;
   /** Additional styling for modal container */
   modalClass?: string;
   /** Text user needs to fill in before confirming */
   confirmationText?: string;
   /** Text for alternative button */
   alternativeText?: string;
-  /** Confirm button variant */
+  /** Confirm button variant
+   * @deprecated Use `confirmVariant` instead. This prop will be removed in a future release.
+   */
   confirmButtonVariant?: ButtonVariant;
   /** Confirm action callback
    * Return a promise to disable the confirm button until the promise is resolved
@@ -66,26 +64,35 @@ export const ConfirmModal = ({
   dismissVariant = 'secondary',
   alternativeText,
   modalClass,
-  icon = 'exclamation-triangle',
   onConfirm,
   onDismiss,
   onAlternative,
-  confirmButtonVariant = 'destructive',
+  confirmButtonVariant,
   disabled,
 }: ConfirmModalProps): JSX.Element => {
   const styles = useStyles2(getStyles);
+  const confirmButtonRef = useRef<HTMLButtonElement>(null);
+  const confirmPromptRef = useRef<HTMLInputElement>(null);
 
   return (
-    <Modal className={cx(styles.modal, modalClass)} title={title} icon={icon} isOpen={isOpen} onDismiss={onDismiss}>
+    <Modal
+      className={cx(styles.modal, modalClass)}
+      title={title}
+      isOpen={isOpen}
+      onDismiss={onDismiss}
+      initialFocus={confirmationText && !disabled ? confirmPromptRef : confirmButtonRef}
+    >
       <ConfirmContent
         body={body}
         description={description}
         confirmButtonLabel={confirmText}
+        confirmButtonRef={confirmButtonRef}
+        confirmButtonVariant={confirmButtonVariant ?? confirmVariant}
         dismissButtonLabel={dismissText}
         dismissButtonVariant={dismissVariant}
         confirmPromptText={confirmationText}
+        confirmPromptRef={confirmPromptRef}
         alternativeButtonLabel={alternativeText}
-        confirmButtonVariant={confirmButtonVariant}
         onConfirm={onConfirm}
         onDismiss={onDismiss}
         onAlternative={onAlternative}

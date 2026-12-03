@@ -2,9 +2,9 @@ import { css, cx } from '@emotion/css';
 import { useDialog } from '@react-aria/dialog';
 import { FocusScope } from '@react-aria/focus';
 import { useOverlay } from '@react-aria/overlays';
-import { Children, forwardRef, HTMLAttributes, useState, useRef, useLayoutEffect, createRef } from 'react';
+import { Children, forwardRef, type HTMLAttributes, useState, useRef, useLayoutEffect, createRef } from 'react';
 
-import { GrafanaTheme2 } from '@grafana/data';
+import { type GrafanaTheme2 } from '@grafana/data';
 import { t } from '@grafana/i18n';
 
 import { useTheme2 } from '../../themes/ThemeContext';
@@ -43,7 +43,10 @@ export const ToolbarButtonRow = forwardRef<HTMLDivElement, Props>(
       },
       overflowItemsRef
     );
-    const { dialogProps } = useDialog({}, overflowItemsRef);
+    const { dialogProps } = useDialog(
+      { 'aria-label': t('grafana-ui.toolbar-button-row.dialog-label', 'More items') },
+      overflowItemsRef
+    );
     const theme = useTheme2();
     const overflowButtonOrder = alignment === 'left' ? childVisibility.indexOf(false) - 1 : childVisibility.length;
     const styles = getStyles(theme, overflowButtonOrder, alignment);

@@ -1,24 +1,31 @@
 import * as React from 'react';
 import { Component } from 'react';
-import uPlot, { AlignedData } from 'uplot';
+import { type default as uPlot } from 'uplot';
 
 import {
-  DataFrame,
-  DataLinkPostProcessor,
-  Field,
+  type DataFrame,
+  type DataLinkPostProcessor,
+  type Field,
   FieldMatcherID,
   fieldMatchers,
   FieldType,
   getLinksSupplier,
-  InterpolateFunction,
-  TimeRange,
-  TimeZone,
+  type InterpolateFunction,
+  type TimeRange,
+  type TimeZone,
 } from '@grafana/data';
-import { DashboardCursorSync, VizLegendOptions } from '@grafana/schema';
-import { Themeable2, VizLayout, VizLayoutLegendProps } from '@grafana/ui';
-import { AxisProps, pluginLog, Renderers, ScaleProps, UPlotChart, UPlotConfigBuilder } from '@grafana/ui/internal';
+import { type DashboardCursorSync, type VizLegendOptions } from '@grafana/schema';
+import { type Themeable2, VizLayout, type VizLayoutLegendProps } from '@grafana/ui';
+import {
+  type AxisProps,
+  pluginLog,
+  type Renderers,
+  type ScaleProps,
+  UPlotChart,
+  type UPlotConfigBuilder,
+} from '@grafana/ui/internal';
 
-import { GraphNGLegendEvent, XYFieldMatchers } from './types';
+import { type GraphNGLegendEvent, type XYFieldMatchers } from './types';
 import { preparePlotFrame as defaultPreparePlotFrame } from './utils';
 
 /**
@@ -96,7 +103,7 @@ function sameProps<T extends Record<string, unknown>>(
  */
 export interface GraphNGState {
   alignedFrame: DataFrame;
-  alignedData?: AlignedData;
+  alignedData?: React.ComponentProps<typeof UPlotChart>['data'];
   config?: UPlotConfigBuilder;
 }
 
@@ -109,12 +116,12 @@ const defaultMatchers = {
  * "Time as X" core component, expects ascending x
  */
 export class GraphNG extends Component<GraphNGProps, GraphNGState> {
-  private plotInstance: React.RefObject<uPlot>;
+  private plotInstance: React.RefObject<uPlot | null>;
 
   constructor(props: GraphNGProps) {
     super(props);
     let state = this.prepState(props);
-    state.alignedData = state.config!.prepData!([state.alignedFrame]) as AlignedData;
+    state.alignedData = state.config!.prepData!([state.alignedFrame]);
     this.state = state;
     this.plotInstance = React.createRef();
   }
@@ -246,7 +253,7 @@ export class GraphNG extends Component<GraphNGProps, GraphNGState> {
           pluginLog('GraphNG', false, 'config recreated', newState.config);
         }
 
-        newState.alignedData = newState.config!.prepData!([newState.alignedFrame]) as AlignedData;
+        newState.alignedData = newState.config!.prepData!([newState.alignedFrame]);
 
         this.setState(newState);
       }
@@ -269,7 +276,7 @@ export class GraphNG extends Component<GraphNGProps, GraphNGState> {
             data={alignedData!}
             width={vizWidth}
             height={vizHeight}
-            plotRef={(u) => ((this.plotInstance as React.MutableRefObject<uPlot>).current = u)}
+            plotRef={(u) => (this.plotInstance.current = u)}
           >
             {children ? children(config, alignedFrame) : null}
           </UPlotChart>

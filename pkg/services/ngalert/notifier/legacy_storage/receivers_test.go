@@ -2,7 +2,6 @@ package legacy_storage
 
 import (
 	"encoding/json"
-	"slices"
 	"strings"
 	"testing"
 
@@ -11,19 +10,18 @@ import (
 	"github.com/grafana/alerting/notify/notifytest"
 	"github.com/grafana/alerting/receivers/schema"
 	"github.com/grafana/alerting/receivers/webhook"
-	"github.com/prometheus/alertmanager/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/grafana/grafana/pkg/services/ngalert/api/tooling/definitions"
 	"github.com/grafana/grafana/pkg/services/ngalert/models"
+	v1 "github.com/grafana/grafana/pkg/services/ngalert/notifier/legacy_storage/v1"
 )
 
 func TestReceiverInUse(t *testing.T) {
-	result := isReceiverInUse("test", []*definitions.Route{
+	result := isReceiverInUse("test", []*v1.Route{
 		{
 			Receiver: "not-test",
-			Routes: []*definitions.Route{
+			Routes: []*v1.Route{
 				{
 					Receiver: "not-test",
 				},
@@ -34,10 +32,10 @@ func TestReceiverInUse(t *testing.T) {
 		},
 	})
 	require.True(t, result)
-	result = isReceiverInUse("test", []*definitions.Route{
+	result = isReceiverInUse("test", []*v1.Route{
 		{
 			Receiver: "not-test",
-			Routes: []*definitions.Route{
+			Routes: []*v1.Route{
 				{
 					Receiver: "not-test",
 				},
@@ -60,9 +58,8 @@ func TestDeleteReceiver(t *testing.T) {
 			name:        "should remove receiver if exists",
 			receiverUID: NameToUid("receiver1"),
 			assert: func(t *testing.T, rev *ConfigRevision) {
-				require.False(t, slices.ContainsFunc(rev.Config.AlertmanagerConfig.Receivers, func(receiver *definition.PostableApiReceiver) bool {
-					return receiver.Name == "receiver1"
-				}))
+				_, exists := rev.Config.Receivers[v1.ReceiverUID("receiver1")]
+				require.False(t, exists)
 			},
 		},
 		{
@@ -73,12 +70,11 @@ func TestDeleteReceiver(t *testing.T) {
 			},
 		},
 		{
-			name:        "should remove all receivers with the same name",
+			name:        "should remove a receiver with multiple integrations",
 			receiverUID: NameToUid("dupe-receiver"),
 			assert: func(t *testing.T, rev *ConfigRevision) {
-				require.False(t, slices.ContainsFunc(rev.Config.AlertmanagerConfig.Receivers, func(receiver *definition.PostableApiReceiver) bool {
-					return receiver.Name == "dupe-receiver"
-				}))
+				_, exists := rev.Config.Receivers[v1.ReceiverUID("dupe-receiver")]
+				require.False(t, exists)
 			},
 		},
 	}
@@ -110,7 +106,7 @@ func TestCreateReceiver(t *testing.T) {
 				UID:  NameToUid("receiver1"),
 				Name: "New receiver name",
 			},
-			expectedError: ErrReceiverExists,
+			expectedError: models.ErrReceiverExists,
 		},
 		{
 			name: "should error if receiver already exists by name",
@@ -118,7 +114,7 @@ func TestCreateReceiver(t *testing.T) {
 				UID:  "some-uid",
 				Name: "receiver1",
 			},
-			expectedError: ErrReceiverInvalid,
+			expectedError: models.ErrReceiverInvalidBase,
 		},
 		{
 			name: "should fail if integration UID is not valid",
@@ -133,7 +129,7 @@ func TestCreateReceiver(t *testing.T) {
 					},
 				},
 			},
-			expectedError: ErrReceiverInvalid,
+			expectedError: models.ErrReceiverInvalidBase,
 		},
 		{
 			name: "should fail if integration UID already exists",
@@ -148,7 +144,7 @@ func TestCreateReceiver(t *testing.T) {
 					},
 				},
 			},
-			expectedError: ErrReceiverInvalid,
+			expectedError: models.ErrReceiverInvalidBase,
 		},
 		{
 			name: "should add the receiver to configuration and set integrations UID",
@@ -162,15 +158,13 @@ func TestCreateReceiver(t *testing.T) {
 						Settings: settings,
 					},
 				},
+				Origin: models.ResourceOriginGrafana,
 			},
 			expectedError: nil,
 			assertResponse: func(t *testing.T, rev *ConfigRevision, receiver *models.Receiver) {
 				t.Helper()
-				idx := slices.IndexFunc(rev.Config.AlertmanagerConfig.Receivers, func(r *definition.PostableApiReceiver) bool {
-					return r.Name == "receiver2"
-				})
-				assert.Greaterf(t, idx, -1, "receiver was not added to the configuration")
-				postable := rev.Config.AlertmanagerConfig.Receivers[idx]
+				postable, exists := rev.Config.Receivers[v1.ReceiverUID("receiver2")]
+				require.True(t, exists, "receiver was not added to the configuration")
 				require.Len(t, postable.GrafanaManagedReceivers, 1)
 				require.Equal(t, receiver.Name, postable.Name)
 				require.NotEmpty(t, postable.GrafanaManagedReceivers[0].UID)
@@ -215,7 +209,7 @@ func TestUpdateReceiver(t *testing.T) {
 				UID:  NameToUid("receiver2"),
 				Name: "receiver1",
 			},
-			expectedError: ErrReceiverNotFound,
+			expectedError: models.ErrReceiverNotFound,
 		},
 		{
 			name: "should fail if integration UID is not valid",
@@ -230,7 +224,7 @@ func TestUpdateReceiver(t *testing.T) {
 					},
 				},
 			},
-			expectedError: ErrReceiverInvalid,
+			expectedError: models.ErrReceiverInvalidBase,
 		},
 		{
 			name: "should fail if integration UID already exists",
@@ -245,7 +239,7 @@ func TestUpdateReceiver(t *testing.T) {
 					},
 				},
 			},
-			expectedError: ErrReceiverInvalid,
+			expectedError: models.ErrReceiverInvalidBase,
 		},
 		{
 			name: "should update the existing receiver",
@@ -263,14 +257,11 @@ func TestUpdateReceiver(t *testing.T) {
 			expectedError: nil,
 			assertResponse: func(t *testing.T, rev *ConfigRevision, receiver *models.Receiver) {
 				t.Helper()
-				idx := slices.IndexFunc(rev.Config.AlertmanagerConfig.Receivers, func(r *definition.PostableApiReceiver) bool {
-					return r.Name == "receiver-new"
-				})
-				assert.Greaterf(t, idx, -1, "receiver was not found to the configuration")
-				old := getConfigRevisionForTest().Config.AlertmanagerConfig.Receivers[idx]
-				require.Equalf(t, old.Name, "receiver1", "the receiver should be updated in place")
+				postable, exists := rev.Config.Receivers[v1.ReceiverUID("receiver-new")]
+				require.True(t, exists, "receiver was not found in the configuration")
+				_, oldStillExists := rev.Config.Receivers[v1.ReceiverUID("receiver1")]
+				require.False(t, oldStillExists, "the receiver should have moved from its old name-derived key")
 
-				postable := rev.Config.AlertmanagerConfig.Receivers[idx]
 				require.Len(t, postable.GrafanaManagedReceivers, 1)
 				require.Equal(t, receiver.Name, postable.Name)
 				require.NotEmpty(t, postable.GrafanaManagedReceivers[0].UID)
@@ -304,21 +295,17 @@ func TestGetReceiver(t *testing.T) {
 
 	t.Run("should return ErrReceiverNotFound if receiver does not exists", func(t *testing.T) {
 		rev := getConfigRevisionForTest()
-		_, err := rev.GetReceiver("not-found", nil)
-		require.ErrorIs(t, err, ErrReceiverNotFound)
+		_, err := rev.GetReceiver("not-found")
+		require.ErrorIs(t, err, models.ErrReceiverNotFound)
 	})
 
 	t.Run("should return receiver if exists", func(t *testing.T) {
-		prov := provenances{
-			"integration-uid-1": "test",
-		}
-
 		expected := &models.Receiver{
 			UID:        NameToUid("receiver1"),
 			Name:       "receiver1",
 			Provenance: models.Provenance("test"),
 			Origin:     models.ResourceOriginGrafana,
-			Version:    "6e2fb0f572bc90f7",
+			Version:    "665b906a0c3b3676",
 			Integrations: []*models.Integration{
 				{
 					UID:            "integration-uid-1",
@@ -329,7 +316,10 @@ func TestGetReceiver(t *testing.T) {
 			},
 		}
 		rev := getConfigRevisionForTest()
-		result, err := rev.GetReceiver(NameToUid("receiver1"), prov)
+		rev.AssignReceiverProvenances(map[string]models.Provenance{
+			"integration-uid-1": "test",
+		})
+		result, err := rev.GetReceiver(NameToUid("receiver1"))
 		require.NoError(t, err)
 		require.Equal(t, expected, result)
 	})
@@ -339,13 +329,13 @@ func TestGetReceivers(t *testing.T) {
 	rev := getConfigRevisionForTest()
 
 	t.Run("should return all receivers with correct provenance", func(t *testing.T) {
-		prov := provenances{
+		rev.AssignReceiverProvenances(map[string]models.Provenance{
 			"integration-uid-1": "test",
 			"integration-uid-2": "some",
-		}
-		receivers, err := rev.GetReceivers(nil, prov)
+		})
+		receivers, err := rev.GetReceivers(nil)
 		require.NoError(t, err)
-		require.Len(t, receivers, len(rev.Config.AlertmanagerConfig.Receivers))
+		require.Len(t, receivers, len(rev.Config.Receivers))
 		for _, r := range receivers {
 			assert.Equalf(t, NameToUid(r.Name), r.UID, "receiver UID should be function of receiver name")
 			assert.Equal(t, r.Origin, models.ResourceOriginGrafana)
@@ -359,13 +349,13 @@ func TestGetReceivers(t *testing.T) {
 		}
 	})
 	t.Run("should filter by uids", func(t *testing.T) {
-		receivers, err := rev.GetReceivers([]string{"not-found-1", "not-found-2"}, nil)
+		receivers, err := rev.GetReceivers([]string{"not-found-1", "not-found-2"})
 		require.NoError(t, err)
 		require.Empty(t, receivers)
-		receivers, err = rev.GetReceivers([]string{NameToUid("receiver1")}, nil)
+		receivers, err = rev.GetReceivers([]string{NameToUid("receiver1")})
 		require.NoError(t, err)
 		require.Len(t, receivers, 1)
-		expected, err := rev.GetReceiver(NameToUid("receiver1"), nil)
+		expected, err := rev.GetReceiver(NameToUid("receiver1"))
 		require.NoError(t, err)
 		require.Equal(t, expected, receivers[0])
 	})
@@ -378,13 +368,18 @@ func TestReceiverNameUsedByRoutes(t *testing.T) {
 		expectedResult bool
 	}{
 		{
-			name:           "should return true if receiver is used by routes",
+			name:           "should return true if receiver is used by the default route",
 			receiverName:   "receiver1",
 			expectedResult: true,
 		},
 		{
-			name:           "should return false if receiver is not used by routes",
+			name:           "should return true if receiver is used by a managed route",
 			receiverName:   "receiver2",
+			expectedResult: true,
+		},
+		{
+			name:           "should return false if receiver is not used by any route",
+			receiverName:   "nonexistent",
 			expectedResult: false,
 		},
 	}
@@ -400,8 +395,8 @@ func TestReceiverNameUsedByRoutes(t *testing.T) {
 func TestReceiverUseByName(t *testing.T) {
 	rev := getConfigRevisionForTest()
 	rev.Config.AlertmanagerConfig.Route.Routes = append(rev.Config.AlertmanagerConfig.Route.Routes,
-		&definitions.Route{
-			Routes: []*definitions.Route{
+		&v1.Route{
+			Routes: []*v1.Route{
 				{
 					Receiver: "receiver1",
 				},
@@ -413,57 +408,64 @@ func TestReceiverUseByName(t *testing.T) {
 				},
 			},
 		})
-	expected := map[string]int{
+	require.Equal(t, map[string]int{
 		"":                      1, // some routes do not have receiver set
-		"receiver1":             2,
+		"receiver1":             3,
+		"receiver2":             1,
 		"dupe-receiver":         1,
 		"some-missing-receiver": 1,
-	}
-	require.Equal(t, expected, rev.ReceiverUseByName())
+	}, rev.ReceiverUseByName())
 }
 
 func TestRenameReceiverInRoutes(t *testing.T) {
+	routeGen := func() *v1.Route {
+		return &v1.Route{
+			Receiver: "receiver1",
+			Routes: []*v1.Route{
+				{
+					Receiver: "receiver1",
+					Routes: []*v1.Route{
+						{
+							Receiver: "missing-receiver",
+						},
+					},
+				},
+				{
+					Receiver: "dupe-receiver",
+					Routes: []*v1.Route{
+						{
+							Receiver: "receiver1",
+						},
+					},
+				},
+			},
+		}
+	}
 	rev := getConfigRevisionForTest()
-	rev.Config.AlertmanagerConfig.Route.Routes = append(rev.Config.AlertmanagerConfig.Route.Routes, &definitions.Route{
-		Receiver: "receiver1",
-		Routes: []*definitions.Route{
-			{
-				Receiver: "receiver1",
-				Routes: []*definitions.Route{
-					{
-						Receiver: "missing-receiver",
-					},
-				},
-			},
-			{
-				Receiver: "dupe-receiver",
-				Routes: []*definitions.Route{
-					{
-						Receiver: "receiver1",
-					},
-				},
-			},
-		},
-	})
+	rev.Config.AlertmanagerConfig.Route.Routes = append(rev.Config.AlertmanagerConfig.Route.Routes, routeGen())
+	rev.Config.ManagedRoutes = map[string]*v1.Route{
+		"named_route": routeGen(),
+	}
 
 	t.Run("should do nothing if receiver is not used by routes ", func(t *testing.T) {
 		result := rev.RenameReceiverInRoutes("not-found", "found")
-		require.Zero(t, result)
+		require.Empty(t, result)
 		expected := map[string]int{
-			"receiver1":        4,
-			"missing-receiver": 1,
-			"dupe-receiver":    1,
+			"receiver1":        7,
+			"missing-receiver": 2,
+			"dupe-receiver":    2,
 		}
 		require.Equal(t, expected, rev.ReceiverUseByName())
 	})
 
 	t.Run("should rename all references", func(t *testing.T) {
 		result := rev.RenameReceiverInRoutes("receiver1", "found")
-		require.Equal(t, result, 4)
+		require.Equal(t, 4, result[rev.Config.AlertmanagerConfig.Route])
+		require.Equal(t, 3, result[rev.Config.ManagedRoutes["named_route"]])
 		expected := map[string]int{
-			"found":            4,
-			"missing-receiver": 1,
-			"dupe-receiver":    1,
+			"found":            7,
+			"missing-receiver": 2,
+			"dupe-receiver":    2,
 		}
 		require.Equal(t, expected, rev.ReceiverUseByName())
 	})
@@ -473,51 +475,46 @@ type opt func(*ConfigRevision)
 
 func getConfigRevisionForTest(opts ...opt) *ConfigRevision {
 	r := &ConfigRevision{
-		Config: &definitions.PostableUserConfig{
-			AlertmanagerConfig: definitions.PostableApiAlertingConfig{
-				Config: definitions.Config{
-					Route: &definitions.Route{Receiver: "receiver1"},
+		Config: &v1.AMConfigV1{
+			AlertmanagerConfig: v1.PostableApiAlertingConfig{
+				Config: v1.Config{
+					Route: &v1.Route{Receiver: "receiver1"},
 				},
-				Receivers: []*definition.PostableApiReceiver{
-					{
-						Receiver: config.Receiver{
-							Name: "receiver1",
-						},
-						PostableGrafanaReceivers: definition.PostableGrafanaReceivers{
-							GrafanaManagedReceivers: []*definition.PostableGrafanaReceiver{
-								{
-									UID:      "integration-uid-1",
-									Type:     "webhook",
-									Settings: definitions.RawMessage(notifytest.AllKnownV1ConfigsForTesting["webhook"].Config),
-								},
-							},
-						},
-					},
-					{
-						Receiver: config.Receiver{Name: "dupe-receiver"},
-						PostableGrafanaReceivers: definition.PostableGrafanaReceivers{
-							GrafanaManagedReceivers: []*definition.PostableGrafanaReceiver{
-								{
-									UID:      "integration-uid-2",
-									Type:     "webhook",
-									Settings: definitions.RawMessage(notifytest.AllKnownV1ConfigsForTesting["webhook"].Config),
-								},
-							},
-						},
-					},
-					{
-						Receiver: config.Receiver{Name: "dupe-receiver"},
-						PostableGrafanaReceivers: definition.PostableGrafanaReceivers{
-							GrafanaManagedReceivers: []*definition.PostableGrafanaReceiver{
-								{
-									UID:      "integration-uid-3",
-									Type:     "email",
-									Settings: definitions.RawMessage(notifytest.AllKnownV1ConfigsForTesting["email"].Config),
-								},
-							},
+			},
+			Receivers: v1.ReceiversFromSlice([]*v1.PostableApiReceiver{
+				{
+					Name: "receiver1",
+					GrafanaManagedReceivers: []*v1.PostableGrafanaReceiver{
+						{
+							UID:      "integration-uid-1",
+							Type:     "webhook",
+							Settings: definition.RawMessage(notifytest.AllKnownV1ConfigsForTesting["webhook"].Config),
 						},
 					},
 				},
+				{
+					Name: "dupe-receiver",
+					GrafanaManagedReceivers: []*v1.PostableGrafanaReceiver{
+						{
+							UID:      "integration-uid-2",
+							Type:     "webhook",
+							Settings: definition.RawMessage(notifytest.AllKnownV1ConfigsForTesting["webhook"].Config),
+						},
+						{
+							UID:      "integration-uid-3",
+							Type:     "email",
+							Settings: definition.RawMessage(notifytest.AllKnownV1ConfigsForTesting["email"].Config),
+						},
+					},
+				},
+			}),
+			TimeIntervals: map[v1.ResourceUID]v1.TimeInterval{
+				v1.TimeIntervalUID("time-interval-1"): {Title: "time-interval-1"},
+				v1.TimeIntervalUID("mute-interval-1"): {Title: "mute-interval-1"},
+			},
+			ManagedRoutes: map[string]*v1.Route{
+				"named_route": {Receiver: "receiver1"},
+				"other_route": {Receiver: "receiver2"},
 			},
 		},
 	}

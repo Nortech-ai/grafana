@@ -1,9 +1,9 @@
 import { systemDateFormats } from '../datetime/formats';
 import { createTheme } from '../themes/createTheme';
-import { FieldConfig, FieldType } from '../types/dataFrame';
-import { DisplayProcessor, DisplayValue } from '../types/displayValue';
+import { type FieldConfig, FieldType } from '../types/dataFrame';
+import { type DisplayProcessor, type DisplayValue } from '../types/displayValue';
 import { ThresholdsMode } from '../types/thresholds';
-import { MappingType, ValueMapping } from '../types/valueMapping';
+import { MappingType, type ValueMapping } from '../types/valueMapping';
 
 import { getDisplayProcessor, getRawDisplayProcessor } from './displayProcessor';
 
@@ -293,6 +293,19 @@ describe('Format value', () => {
   //
   // Below is current behavior but it's clearly not working great
   //
+
+  it('with a decimals count the Decimals option itself would reject', () => {
+    // Nothing between dashboard JSON and the formatter bounds field.config.decimals:
+    // numberOverrideProcessor is a bare parseFloat, so the editor's max of 15 does
+    // not apply to a value that arrives any other way.
+    const instance = getDisplayProcessorFromConfig({ decimals: 21 });
+    expect(instance(1.5).text).toEqual(`1.5${'0'.repeat(20)}`);
+
+    // 0 short-circuits to Number.prototype.toFixed, which throws outside 0 to 100.
+    const outOfRange = getDisplayProcessorFromConfig({ decimals: 101 });
+    expect(outOfRange(0).text).toEqual(`0.${'0'.repeat(100)}`);
+    expect(outOfRange(1.5).text).toEqual(`1.5${'0'.repeat(99)}`);
+  });
 
   it('with value 1000 and unit short', () => {
     const value = 1000;

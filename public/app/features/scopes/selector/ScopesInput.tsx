@@ -1,12 +1,13 @@
 import { css, cx } from '@emotion/css';
 
-import { GrafanaTheme2 } from '@grafana/data';
+import { type GrafanaTheme2 } from '@grafana/data';
 import { t, Trans } from '@grafana/i18n';
+import { useFlagGrafanaEnableScopesFirstMode } from '@grafana/runtime/internal';
 import { getInputStyles, Icon, LinkButton, Spinner, Tooltip, useStyles2, Text, Stack } from '@grafana/ui';
 import { getFocusStyles } from '@grafana/ui/internal';
 
 import { getPathOfNode } from './scopesTreeUtils';
-import { NodesMap, ScopesMap, SelectedScope } from './types';
+import { type NodesMap, type ScopesMap, type SelectedScope } from './types';
 import { useScopeNode } from './useScopeNode';
 
 export interface ScopesInputProps {
@@ -31,13 +32,33 @@ export function ScopesInput({
   onInputClick,
   onRemoveAllClick,
 }: ScopesInputProps) {
-  const scopeNodeId = appliedScopes[0]?.scopeNodeId;
+  const firstScope = appliedScopes[0];
+  const scope = scopes[firstScope?.scopeId];
   const styles = useStyles2(getStyles);
-  const parentNodeIdFromRecentScopes = appliedScopes[0]?.parentNodeId; // This is only set from recent scopes TODO: remove after recent scopes refactor
+  const scopesFirstMode = useFlagGrafanaEnableScopesFirstMode();
+
+  // Prefer scopeNodeId from defaultPath if available (most reliable source)
+  let scopeNodeId: string | undefined;
+  if (scope?.spec.defaultPath && scope.spec.defaultPath.length > 0) {
+    // Extract scopeNodeId from the last element of defaultPath
+    scopeNodeId = scope.spec.defaultPath[scope.spec.defaultPath.length - 1];
+  } else {
+    // Fallback to next in priority order: scopeNodeId from appliedScopes
+    scopeNodeId = firstScope?.scopeNodeId;
+  }
+
   const { node: scopeNode, isLoading: scopeNodeLoading } = useScopeNode(scopeNodeId);
 
-  // Get parent from scope node if available, otherwise fallback to parent
-  const parentNodeId = scopeNode?.spec.parentName ?? parentNodeIdFromRecentScopes;
+  // Prefer parentNodeId from defaultPath if available
+  let parentNodeId: string | undefined;
+  if (scope?.spec.defaultPath && scope.spec.defaultPath.length > 1) {
+    // Extract parentNodeId from the second-to-last element of defaultPath
+    parentNodeId = scope.spec.defaultPath[scope.spec.defaultPath.length - 2];
+  } else {
+    // Fallback to parent from scope node
+    parentNodeId = scopeNode?.spec.parentName;
+  }
+
   const { node: parentNode, isLoading: parentNodeLoading } = useScopeNode(parentNodeId);
 
   // Prioritize scope node subtitle over parent node title
@@ -50,7 +71,7 @@ export function ScopesInput({
       nodes={nodes}
       scopes={scopes}
       appliedScopes={appliedScopes}
-      onRemoveAllClick={onRemoveAllClick}
+      onRemoveAllClick={scopesFirstMode ? undefined : onRemoveAllClick}
       disabled={disabled}
     />
   );
@@ -99,16 +120,31 @@ export function ScopesInput({
   );
 }
 
-const getScopesPath = (appliedScopes: SelectedScope[], nodes: NodesMap) => {
+const getScopesPath = (
+  appliedScopes: SelectedScope[],
+  nodes: NodesMap,
+  defaultPath?: string[]
+): string[] | undefined => {
   let nicePath: string[] | undefined;
 
-  if (appliedScopes.length > 0 && appliedScopes[0].scopeNodeId) {
-    let path = getPathOfNode(appliedScopes[0].scopeNodeId, nodes);
-    // Get reed of empty root section and the actual scope node
-    path = path.slice(1, -1);
+  if (appliedScopes.length > 0) {
+    const firstScope = appliedScopes[0];
 
-    // We may not have all the nodes in path loaded
-    nicePath = path.map((p) => nodes[p]?.spec.title).filter((p) => p);
+    // Prefer defaultPath from scope metadata
+    if (defaultPath && defaultPath.length > 1) {
+      // Get all nodes except the last one (which is the scope itself)
+      const pathNodeIds = defaultPath.slice(0, -1);
+      nicePath = pathNodeIds.map((nodeId) => nodes[nodeId]?.spec.title).filter((title) => title);
+    }
+    // Fallback to walking the node tree
+    else if (firstScope.scopeNodeId) {
+      let path = getPathOfNode(firstScope.scopeNodeId, nodes);
+      // Get rid of empty root section and the actual scope node
+      path = path.slice(1, -1);
+
+      // We may not have all the nodes in path loaded
+      nicePath = path.map((p) => nodes[p]?.spec.title).filter((p) => p);
+    }
   }
 
   return nicePath;
@@ -122,12 +158,14 @@ export interface ScopesTooltipProps {
   onRemoveAllClick?: () => void;
 }
 
-function ScopesTooltip({ nodes, scopes, appliedScopes, onRemoveAllClick, disabled }: ScopesTooltipProps) {
+export function ScopesTooltip({ nodes, scopes, appliedScopes, onRemoveAllClick, disabled }: ScopesTooltipProps) {
   if (appliedScopes.length === 0) {
     return t('scopes.selector.input.tooltip', 'Select scope');
   }
 
-  const nicePath = getScopesPath(appliedScopes, nodes);
+  const firstScope = appliedScopes[0];
+  const scope = scopes[firstScope?.scopeId];
+  const nicePath = getScopesPath(appliedScopes, nodes, scope?.spec.defaultPath);
   const scopeNames = appliedScopes.map((s) => {
     if (s.scopeNodeId) {
       return nodes[s.scopeNodeId]?.spec.title || s.scopeNodeId;
@@ -141,7 +179,7 @@ function ScopesTooltip({ nodes, scopes, appliedScopes, onRemoveAllClick, disable
   return (
     <Stack direction="column" gap={1} justifyContent="center" alignItems={'center'}>
       <span>{parentPaths + scopeNames.join(', ')}</span>
-      {!disabled && (
+      {!disabled && onRemoveAllClick && (
         <LinkButton
           onClick={onRemoveAllClick}
           aria-label={t('scopes.selector.input.removeAll', 'Remove all scopes')}

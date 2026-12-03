@@ -1,5 +1,6 @@
-import { AdHocVariableFilter, TypedVariableModel } from '@grafana/data';
-import { config, getDataSourceSrv } from '@grafana/runtime';
+import { type AdHocVariableFilter, type TypedVariableModel } from '@grafana/data';
+import { config } from '@grafana/runtime';
+import { FlagKeys, getFeatureFlagClient } from '@grafana/runtime/internal';
 import {
   AdHocFiltersVariable,
   ConstantVariable,
@@ -8,22 +9,75 @@ import {
   GroupByVariable,
   IntervalVariable,
   QueryVariable,
-  SceneVariable,
+  sceneGraph,
+  type SceneObject,
+  type SceneVariable,
   SceneVariableSet,
   ScopesVariable,
   SwitchVariable,
   TextBoxVariable,
 } from '@grafana/scenes';
-import { DashboardModel } from 'app/features/dashboard/state/DashboardModel';
+import { type VariableKind } from '@grafana/schema/apis/dashboard.grafana.app/v2';
+import { type DashboardModel } from 'app/features/dashboard/state/DashboardModel';
 
+import { ReportInteractionBehavior } from '../scene/ReportInteractionBehavior';
 import { SnapshotVariable } from '../serialization/custom-variables/SnapshotVariable';
+import { migrateGroupByVariablesV1 } from '../serialization/groupByMigration';
+import { createSceneVariableFromVariableModel as createSceneVariableFromVariableModelV2 } from '../serialization/transformSaveModelSchemaV2ToScene';
 
+import { applySupportsMultiValueOperators } from './applySupportsMultiValueOperators';
 import { getCurrentValueForOldIntervalModel, getIntervalsFromQueryString } from './utils';
 
 const DEFAULT_DATASOURCE = 'default';
 
-export function createVariablesForDashboard(oldModel: DashboardModel) {
-  const variableObjects = oldModel.templating.list
+export const keepOnlyUserDefinedVariables = (v: SceneVariable) => !v.UNSAFE_renderAsHidden;
+
+/**
+ * Collects the user-defined variables visible from `model` by walking up the
+ * scene graph, so that both section-level (tab/row) and dashboard-level
+ * variables are returned. When the same name is defined at multiple levels the
+ * nearest definition wins, matching how `sceneGraph.lookupVariable` resolves a
+ * variable at evaluation time. Internal system variables (e.g. ScopesVariable)
+ * are excluded.
+ */
+function collectInScopeUserDefinedVariables(model: SceneObject): SceneVariable[] {
+  const byName = new Map<string, SceneVariable>();
+
+  let current: SceneObject | undefined = model;
+  while (current) {
+    const variableSet = current.state.$variables;
+
+    if (variableSet) {
+      for (const variable of variableSet.state.variables) {
+        if (keepOnlyUserDefinedVariables(variable) && !byName.has(variable.state.name)) {
+          byName.set(variable.state.name, variable);
+        }
+      }
+    }
+
+    current = current.parent;
+  }
+
+  return Array.from(byName.values());
+}
+
+/**
+ * Excludes internal system variables (e.g. ScopesVariable)
+ */
+export function getUserDefinedVariables(model: SceneObject): SceneVariable[] {
+  return collectInScopeUserDefinedVariables(model);
+}
+
+export function useUserDefinedVariables(model: SceneObject): SceneVariable[] {
+  // Subscribe to the closest variable set so the list reacts to variables being
+  // added or removed; the returned list still spans the whole parent chain.
+  sceneGraph.getVariables(model).useState();
+  return collectInScopeUserDefinedVariables(model);
+}
+
+export function createVariablesForDashboard(oldModel: DashboardModel, defaultVariables: VariableKind[] = []) {
+  const variables = migrateGroupByVariablesV1(oldModel.templating.list);
+  const variableObjects = variables
     .map((v) => {
       try {
         return createSceneVariableFromVariableModel(v);
@@ -36,13 +90,24 @@ export function createVariablesForDashboard(oldModel: DashboardModel) {
     // Added temporarily to allow skipping non-compatible variables
     .filter((v): v is SceneVariable => Boolean(v));
 
+  const defaultVariableObjects = defaultVariables
+    .map((v) => {
+      try {
+        return createSceneVariableFromVariableModelV2(v);
+      } catch (err) {
+        console.error(err);
+        return null;
+      }
+    })
+    .filter((v): v is SceneVariable => Boolean(v));
+
   // Explicitly disable scopes for public dashboards
   if (config.featureToggles.scopeFilters && !config.publicDashboardAccessToken) {
     variableObjects.push(new ScopesVariable({ enable: true }));
   }
 
   return new SceneVariableSet({
-    variables: variableObjects,
+    variables: [...defaultVariableObjects, ...variableObjects],
   });
 }
 
@@ -52,7 +117,7 @@ export function createVariablesForSnapshot(oldModel: DashboardModel) {
       try {
         // for adhoc we are using the AdHocFiltersVariable from scenes becuase of its complexity
         if (v.type === 'adhoc') {
-          return new AdHocFiltersVariable({
+          const adhocVariable = new AdHocFiltersVariable({
             name: v.name,
             label: v.label,
             readOnly: true,
@@ -65,11 +130,16 @@ export function createVariablesForSnapshot(oldModel: DashboardModel) {
             baseFilters: v.baseFilters ?? [],
             defaultKeys: v.defaultKeys,
             useQueriesAsFilterForOptions: true,
-            layout: config.featureToggles.newFiltersUI ? 'combobox' : undefined,
-            supportsMultiValueOperators: Boolean(
-              getDataSourceSrv().getInstanceSettings({ type: v.datasource?.type })?.meta.multiValueFilterOperators
+            applicabilityEnabled: getFeatureFlagClient().getBooleanValue(
+              FlagKeys.PerPanelNonApplicableDrilldowns,
+              false
             ),
+            supportsMultiValueOperators: false,
+            enableGroupBy: v.enableGroupBy ?? false,
+            $behaviors: [new ReportInteractionBehavior({})],
           });
+          applySupportsMultiValueOperators(adhocVariable, v.datasource?.type);
+          return adhocVariable;
         }
         // for other variable types we are using the SnapshotVariable
         return createSnapshotVariable(v);
@@ -88,7 +158,7 @@ export function createVariablesForSnapshot(oldModel: DashboardModel) {
 }
 
 /** Snapshots variables are read-only and should not be updated */
-export function createSnapshotVariable(variable: TypedVariableModel): SceneVariable {
+function createSnapshotVariable(variable: TypedVariableModel): SceneVariable {
   let snapshotVariable: SnapshotVariable;
   let current: { value: string | string[]; text: string | string[] };
   if (variable.type === 'interval') {
@@ -143,13 +213,14 @@ export function createSceneVariableFromVariableModel(variable: TypedVariableMode
     name: variable.name,
     label: variable.label,
     description: variable.description,
+    origin: variable.origin,
   };
   if (variable.type === 'adhoc') {
     const originFilters: AdHocVariableFilter[] = [];
     const filters: AdHocVariableFilter[] = [];
     variable.filters?.forEach((filter) => (filter.origin ? originFilters.push(filter) : filters.push(filter)));
 
-    return new AdHocFiltersVariable({
+    const adhocVariable = new AdHocFiltersVariable({
       ...commonProperties,
       description: variable.description,
       skipUrlSync: variable.skipUrlSync,
@@ -162,11 +233,15 @@ export function createSceneVariableFromVariableModel(variable: TypedVariableMode
       defaultKeys: variable.defaultKeys,
       allowCustomValue: variable.allowCustomValue,
       useQueriesAsFilterForOptions: true,
-      layout: config.featureToggles.newFiltersUI ? 'combobox' : undefined,
-      supportsMultiValueOperators: Boolean(
-        getDataSourceSrv().getInstanceSettings({ type: variable.datasource?.type })?.meta.multiValueFilterOperators
-      ),
+      applicabilityEnabled: getFeatureFlagClient().getBooleanValue(FlagKeys.PerPanelNonApplicableDrilldowns, false),
+      drilldownRecommendationsEnabled: true,
+      collapsible: true,
+      supportsMultiValueOperators: false,
+      enableGroupBy: variable.enableGroupBy ?? false,
+      $behaviors: [new ReportInteractionBehavior({})],
     });
+    applySupportsMultiValueOperators(adhocVariable, variable.datasource?.type);
+    return adhocVariable;
   }
   // Custom variable
   if (variable.type === 'custom') {
@@ -182,6 +257,7 @@ export function createSceneVariableFromVariableModel(variable: TypedVariableMode
       skipUrlSync: variable.skipUrlSync,
       hide: variable.hide,
       allowCustomValue: variable.allowCustomValue,
+      valuesFormat: variable.valuesFormat ?? 'csv',
     });
     // Query variable
   } else if (variable.type === 'query') {
@@ -189,12 +265,12 @@ export function createSceneVariableFromVariableModel(variable: TypedVariableMode
       ...commonProperties,
       value: variable.current?.value ?? '',
       text: variable.current?.text ?? '',
-
       query: variable.query ?? {},
       datasource: variable.datasource,
       sort: variable.sort,
       refresh: variable.refresh,
       regex: variable.regex,
+      ...(variable.regexApplyTo && { regexApplyTo: variable.regexApplyTo }),
       allValue: variable.allValue || undefined,
       includeAll: variable.includeAll,
       defaultToAll: Boolean(variable.includeAll),
@@ -206,6 +282,7 @@ export function createSceneVariableFromVariableModel(variable: TypedVariableMode
       staticOptions: variable.staticOptions?.map((option) => ({
         label: String(option.text),
         value: String(option.value),
+        properties: option.properties,
       })),
       staticOptionsOrder: variable.staticOptionsOrder,
     });
@@ -291,6 +368,8 @@ export function createSceneVariableFromVariableModel(variable: TypedVariableMode
       defaultOptions: variable.options,
       defaultValue: variable.defaultValue,
       allowCustomValue: variable.allowCustomValue,
+      applicabilityEnabled: getFeatureFlagClient().getBooleanValue(FlagKeys.PerPanelNonApplicableDrilldowns, false),
+      drilldownRecommendationsEnabled: true,
     });
     // Switch variable
     // In the old variable model we are storing the enabled and disabled values in the options:

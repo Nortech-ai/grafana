@@ -1,8 +1,10 @@
 import { test, expect } from '@grafana/plugin-e2e';
 
-import { setScopes } from '../utils/scope-helpers';
+import { setScopes, setupScopeRoutes } from '../utils/scope-helpers';
+import { testScopes } from '../utils/scopes';
 
 import {
+  expandAdHocFilters,
   getAdHocFilterOptionValues,
   getAdHocFilterPills,
   getAdHocFilterRestoreButton,
@@ -13,13 +15,18 @@ import {
 } from './cuj-selectors';
 import { prepareAPIMocks } from './utils';
 
+const USE_LIVE_DATA = Boolean(process.env.API_CONFIG_PATH);
 const DASHBOARD_UNDER_TEST = 'cuj-dashboard-1';
 
 test.use({
   featureToggles: {
     scopeFilters: true,
     groupByVariable: true,
-    reloadDashboardsOnParamsChange: true,
+  },
+  openFeature: {
+    flags: {
+      reloadDashboardsOnParamsChange: true,
+    },
   },
 });
 
@@ -34,6 +41,11 @@ test.describe(
       const adHocFilterPills = getAdHocFilterPills(page);
       const scopesSelectorInput = getScopesSelectorInput(page);
 
+      // Set up routes before any navigation (only for mocked mode)
+      if (!USE_LIVE_DATA) {
+        await setupScopeRoutes(page, testScopes());
+      }
+
       await test.step('1.Apply filtering to a whole dashboard', async () => {
         const dashboardPage = await gotoDashboardPage({ uid: DASHBOARD_UNDER_TEST });
 
@@ -41,10 +53,7 @@ test.describe(
 
         expect(await adHocFilterPills.count()).toBe(2);
 
-        const adHocVariable = dashboardPage
-          .getByGrafanaSelector(selectors.pages.Dashboard.SubMenu.submenuItemLabels('adHoc'))
-          .locator('..')
-          .locator('input');
+        const adHocVariable = getAdhocFiltersInput(dashboardPage, selectors);
 
         const labelsResponsePromise = page.waitForResponse(apiMocks.labels);
         await adHocVariable.click();
@@ -146,9 +155,10 @@ test.describe(
         const defaultDashboardFilter = adHocFilterPills.first();
         const pillText = await defaultDashboardFilter.textContent();
 
-        const adHocVariable = getAdhocFiltersInput(dashboardPage, selectors).first();
+        const adHocVariable = getAdhocFiltersInput(dashboardPage, selectors);
 
         await defaultDashboardFilter.click();
+        await adHocVariable.click();
         await adHocVariable.fill('new value');
         await adHocVariable.press('Enter');
 
@@ -171,14 +181,16 @@ test.describe(
 
         await expect(scopesSelectorInput).toHaveAttribute('data-value', /.+/);
 
-        expect(await adHocFilterPills.count()).toBe(3);
+        await expandAdHocFilters(page);
+        await expect(adHocFilterPills).toHaveCount(3);
 
         const defaultDashboardFilter = adHocFilterPills.first();
         const pillText = await defaultDashboardFilter.textContent();
 
-        const adHocVariable = getAdhocFiltersInput(dashboardPage, selectors).first();
+        const adHocVariable = getAdhocFiltersInput(dashboardPage, selectors);
 
         await defaultDashboardFilter.click();
+        await adHocVariable.click();
         await adHocVariable.fill('new value');
         await adHocVariable.press('Enter');
 

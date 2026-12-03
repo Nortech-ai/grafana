@@ -1,12 +1,12 @@
 package middleware
 
 import (
-	"context"
 	"errors"
 	"net/http"
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -22,13 +22,6 @@ import (
 	"github.com/grafana/grafana/pkg/services/pluginsintegration/pluginstore"
 	"github.com/grafana/grafana/pkg/setting"
 	"github.com/grafana/grafana/pkg/web"
-	"github.com/open-feature/go-sdk/openfeature"
-)
-
-var openfeatureClient = openfeature.NewDefaultClient()
-
-const (
-	pluginPageFeatureFlagPrefix = "plugin-page-visible."
 )
 
 type AuthOptions struct {
@@ -56,7 +49,7 @@ func notAuthorized(c *contextmodel.ReqContext) {
 		writeRedirectCookie(c)
 	}
 
-	if errors.Is(c.LookupTokenErr, authn.ErrTokenNeedsRotation) {
+	if _, ok := errors.AsType[authn.TokenNeedsRotationError](c.LookupTokenErr); ok {
 		if !c.UseSessionStorageRedirect {
 			c.Redirect(setting.AppSubUrl + "/user/auth-tokens/rotate")
 			return
@@ -154,12 +147,6 @@ func RoleAppPluginAuth(accessControl ac.AccessControl, ps pluginstore.Store, log
 			return
 		}
 
-		if !PageIsFeatureToggleEnabled(c.Req.Context(), c.Req.URL.Path) {
-			logger.Debug("Forbidden experimental plugin page", "plugin", pluginID, "path", c.Req.URL.Path)
-			accessForbidden(c)
-			return
-		}
-
 		permitted := true
 		path := normalizeIncludePath(c.Req.URL.Path)
 		hasAccess := ac.HasAccess(accessControl, c)
@@ -199,13 +186,7 @@ func normalizeIncludePath(p string) string {
 
 func RoleAuth(roles ...org.RoleType) web.Handler {
 	return func(c *contextmodel.ReqContext) {
-		ok := false
-		for _, role := range roles {
-			if role == c.OrgRole {
-				ok = true
-				break
-			}
-		}
+		ok := slices.Contains(roles, c.OrgRole)
 		if !ok {
 			accessForbidden(c)
 		}
@@ -229,8 +210,7 @@ func Auth(options *AuthOptions) web.Handler {
 		requireLogin := !c.AllowAnonymous || forceLogin || options.ReqNoAnonynmous
 
 		if !c.IsSignedIn && options.ReqSignedIn && requireLogin {
-			var revokedErr *auth.TokenRevokedError
-			if errors.As(c.LookupTokenErr, &revokedErr) {
+			if revokedErr, ok := errors.AsType[*auth.TokenRevokedError](c.LookupTokenErr); ok {
 				tokenRevoked(c, revokedErr)
 				return
 			}
@@ -246,9 +226,10 @@ func Auth(options *AuthOptions) web.Handler {
 	}
 }
 
-// SnapshotPublicModeOrCreate creates a middleware that allows access
-// if snapshot public mode is enabled or if user has creation permission.
-func SnapshotPublicModeOrCreate(cfg *setting.Cfg, ac2 ac.AccessControl) web.Handler {
+// snapshotPublicModeOrPermission allows access when snapshot public mode is enabled,
+// otherwise requires the user to be signed in and have the given permission.
+func snapshotPublicModeOrPermission(cfg *setting.Cfg, ac2 ac.AccessControl, action string) web.Handler {
+	evaluator := ac.EvalPermission(action)
 	return func(c *contextmodel.ReqContext) {
 		if cfg.SnapshotPublicMode {
 			return
@@ -259,25 +240,28 @@ func SnapshotPublicModeOrCreate(cfg *setting.Cfg, ac2 ac.AccessControl) web.Hand
 			return
 		}
 
-		ac.Middleware(ac2)(ac.EvalPermission(dashboards.ActionSnapshotsCreate))
+		hasAccess, err := ac2.Evaluate(c.Req.Context(), c.SignedInUser, evaluator)
+		if err != nil {
+			c.JsonApiErr(http.StatusInternalServerError, "Internal server error", err)
+			return
+		}
+		if !hasAccess {
+			c.JsonApiErr(http.StatusForbidden, "forbidden", nil)
+			return
+		}
 	}
+}
+
+// SnapshotPublicModeOrCreate creates a middleware that allows access
+// if snapshot public mode is enabled or if user has creation permission.
+func SnapshotPublicModeOrCreate(cfg *setting.Cfg, ac2 ac.AccessControl) web.Handler {
+	return snapshotPublicModeOrPermission(cfg, ac2, dashboards.ActionSnapshotsCreate)
 }
 
 // SnapshotPublicModeOrDelete creates a middleware that allows access
 // if snapshot public mode is enabled or if user has delete permission.
 func SnapshotPublicModeOrDelete(cfg *setting.Cfg, ac2 ac.AccessControl) web.Handler {
-	return func(c *contextmodel.ReqContext) {
-		if cfg.SnapshotPublicMode {
-			return
-		}
-
-		if !c.IsSignedIn {
-			notAuthorized(c)
-			return
-		}
-
-		ac.Middleware(ac2)(ac.EvalPermission(dashboards.ActionSnapshotsDelete))
-	}
+	return snapshotPublicModeOrPermission(cfg, ac2, dashboards.ActionSnapshotsDelete)
 }
 
 func ReqNotSignedIn(c *contextmodel.ReqContext) {
@@ -307,19 +291,4 @@ func shouldForceLogin(c *contextmodel.ReqContext) bool {
 	}
 
 	return forceLogin
-}
-
-// PageIsFeatureToggleEnabled checks if a page is enabled via OpenFeature feature flags.
-// It returns false if the feature flag is set and set to false.
-// The feature flag key format is: "plugin-page-visible.<path>"
-func PageIsFeatureToggleEnabled(ctx context.Context, path string) bool {
-	flagKey := pluginPageFeatureFlagPrefix + filepath.Clean(path)
-	enabled := openfeatureClient.Boolean(
-		ctx,
-		flagKey,
-		true,
-		openfeature.TransactionContext(ctx),
-	)
-
-	return enabled
 }

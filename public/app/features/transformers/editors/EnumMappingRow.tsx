@@ -1,8 +1,8 @@
 import { css } from '@emotion/css';
 import { Draggable } from '@hello-pangea/dnd';
-import { FormEvent, useState, KeyboardEvent, useRef, useEffect } from 'react';
+import { type FormEvent, useState, type KeyboardEvent, useRef, useEffect } from 'react';
 
-import { GrafanaTheme2 } from '@grafana/data';
+import { type GrafanaTheme2 } from '@grafana/data';
 import { t } from '@grafana/i18n';
 import { Icon, Input, IconButton, FieldValidationMessage, useStyles2, Stack } from '@grafana/ui';
 
@@ -83,13 +83,15 @@ const EnumMappingRow = ({
     onRemoveEnumRow(mappedIndex);
   };
 
+  const dragHandleLabel = t('transformers.enum-mapping-row.drag-handle-label', 'Reorder enum mapping row');
+
   return (
     <Draggable key={`${transformIndex}/${value}`} draggableId={`${transformIndex}/${value}`} index={index}>
       {(provided) => (
         <tr key={index} ref={provided.innerRef} {...provided.draggableProps}>
           <td>
-            <div className={styles.dragHandle} {...provided.dragHandleProps}>
-              <Icon name="draggabledots" size="lg" />
+            <div className={styles.dragHandle} {...provided.dragHandleProps} aria-label={dragHandleLabel}>
+              <Icon name="draggabledots" size="lg" title={dragHandleLabel} />
             </div>
           </td>
           {isEditing ? (

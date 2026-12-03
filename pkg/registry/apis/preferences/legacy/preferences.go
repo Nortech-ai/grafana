@@ -7,30 +7,25 @@ import (
 	"strings"
 	"time"
 
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/internalversion"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	requestK8s "k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/registry/rest"
 
-	authlib "github.com/grafana/authlib/types"
-	preferences "github.com/grafana/grafana/apps/preferences/pkg/apis/preferences/v1alpha1"
+	preferences "github.com/grafana/grafana/apps/preferences/pkg/apis/preferences/v1"
 	"github.com/grafana/grafana/pkg/apimachinery/identity"
 	utilsOrig "github.com/grafana/grafana/pkg/apimachinery/utils"
+	grafanarest "github.com/grafana/grafana/pkg/apiserver/rest"
 	"github.com/grafana/grafana/pkg/registry/apis/preferences/utils"
 	"github.com/grafana/grafana/pkg/services/apiserver/endpoints/request"
+	gapiutil "github.com/grafana/grafana/pkg/services/apiserver/utils"
 	pref "github.com/grafana/grafana/pkg/services/preference"
 )
 
 var (
-	_ rest.Scoper               = (*preferenceStorage)(nil)
-	_ rest.SingularNameProvider = (*preferenceStorage)(nil)
-	_ rest.Getter               = (*preferenceStorage)(nil)
-	_ rest.Lister               = (*preferenceStorage)(nil)
-	_ rest.Storage              = (*preferenceStorage)(nil)
-	_ rest.Creater              = (*preferenceStorage)(nil)
-	_ rest.Updater              = (*preferenceStorage)(nil)
-	_ rest.GracefulDeleter      = (*preferenceStorage)(nil)
+	_ grafanarest.Storage = (*preferenceStorage)(nil)
 )
 
 func NewPreferencesStorage(pref pref.Service, namespacer request.NamespaceMapper, sql *LegacySQL) *preferenceStorage {
@@ -72,15 +67,7 @@ func (s *preferenceStorage) ConvertToTable(ctx context.Context, object runtime.O
 }
 
 func (s *preferenceStorage) List(ctx context.Context, options *internalversion.ListOptions) (runtime.Object, error) {
-	user, err := identity.GetRequester(ctx)
-	if err != nil {
-		return nil, err
-	}
-	ns := requestK8s.NamespaceValue(ctx)
-	if user.GetIdentityType() == authlib.TypeAccessPolicy {
-		user = nil // nill user can see everything
-	}
-	return s.sql.ListPreferences(ctx, ns, user, true)
+	return nil, fmt.Errorf("list should not be called directly")
 }
 
 func (s *preferenceStorage) Get(ctx context.Context, name string, options *metav1.GetOptions) (runtime.Object, error) {
@@ -103,12 +90,11 @@ func (s *preferenceStorage) Get(ctx context.Context, name string, options *metav
 			req.TeamUID = owner.Identifier
 			return false, nil
 		case utils.NamespaceResourceOwner:
+			req.Namespace = true
 			return false, nil
 		default:
 			return false, fmt.Errorf("unsupported name")
 		}
-	}, func(p *preferenceModel) bool {
-		return true
 	})
 	if err != nil {
 		return nil, err
@@ -152,9 +138,6 @@ func (s *preferenceStorage) save(ctx context.Context, obj runtime.Object) (runti
 	if p.Spec.Language != nil {
 		cmd.Language = *p.Spec.Language
 	}
-	if p.Spec.RegionalFormat != nil {
-		cmd.RegionalFormat = *p.Spec.RegionalFormat
-	}
 	if p.Spec.QueryHistory != nil {
 		cmd.QueryHistory = &pref.QueryHistoryPreference{
 			HomeTab: *p.Spec.QueryHistory.HomeTab,
@@ -163,18 +146,6 @@ func (s *preferenceStorage) save(ctx context.Context, obj runtime.Object) (runti
 	if p.Spec.Navbar != nil {
 		cmd.Navbar = &pref.NavbarPreference{
 			BookmarkUrls: p.Spec.Navbar.BookmarkUrls,
-		}
-	}
-	if p.Spec.CookiePreferences != nil {
-		cmd.CookiePreferences = []pref.CookieType{}
-		if p.Spec.CookiePreferences.Analytics != nil {
-			cmd.CookiePreferences = append(cmd.CookiePreferences, "analytics")
-		}
-		if p.Spec.CookiePreferences.Functional != nil {
-			cmd.CookiePreferences = append(cmd.CookiePreferences, "functional")
-		}
-		if p.Spec.CookiePreferences.Performance != nil {
-			cmd.CookiePreferences = append(cmd.CookiePreferences, "performance")
 		}
 	}
 
@@ -208,6 +179,11 @@ func (s *preferenceStorage) save(ctx context.Context, obj runtime.Object) (runti
 
 // Create implements rest.Creater.
 func (s *preferenceStorage) Create(ctx context.Context, obj runtime.Object, createValidation rest.ValidateObjectFunc, options *metav1.CreateOptions) (runtime.Object, error) {
+	if createValidation != nil {
+		if err := createValidation(ctx, obj); err != nil {
+			return nil, err
+		}
+	}
 	return s.save(ctx, obj)
 }
 
@@ -215,12 +191,34 @@ func (s *preferenceStorage) Create(ctx context.Context, obj runtime.Object, crea
 func (s *preferenceStorage) Update(ctx context.Context, name string, objInfo rest.UpdatedObjectInfo, createValidation rest.ValidateObjectFunc, updateValidation rest.ValidateObjectUpdateFunc, forceAllowCreate bool, options *metav1.UpdateOptions) (runtime.Object, bool, error) {
 	old, err := s.Get(ctx, name, &metav1.GetOptions{})
 	if err != nil {
-		return nil, false, err
+		// Allows upsert with PATCH
+		if k8serrors.IsNotFound(err) {
+			p := &preferences.Preferences{
+				TypeMeta: metav1.TypeMeta{
+					Kind:       "Preferences",
+					APIVersion: preferences.GroupVersion.String(),
+				},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      name,
+					Namespace: requestK8s.NamespaceValue(ctx),
+				},
+			}
+			p.UID = gapiutil.CalculateClusterWideUID(p)
+			old = p
+		} else {
+			return nil, false, err
+		}
 	}
 
 	obj, err := objInfo.UpdatedObject(ctx, old)
 	if err != nil {
 		return nil, false, err
+	}
+
+	if updateValidation != nil {
+		if err := updateValidation(ctx, obj, old); err != nil {
+			return nil, false, err
+		}
 	}
 
 	obj, err = s.save(ctx, obj)
@@ -300,30 +298,10 @@ func asPreferencesResource(ns string, p *preferenceModel) preferences.Preference
 
 	if p.JSONData != nil {
 		obj.Spec.Language = asPointer(p.JSONData.Language)
-		obj.Spec.RegionalFormat = asPointer(p.JSONData.RegionalFormat)
 
 		if p.JSONData.QueryHistory.HomeTab != "" {
 			obj.Spec.QueryHistory = &preferences.PreferencesQueryHistoryPreference{
 				HomeTab: &p.JSONData.QueryHistory.HomeTab,
-			}
-		}
-
-		if len(p.JSONData.CookiePreferences) > 0 {
-			// Analytics   interface{} `json:"analytics,omitempty"`
-			// Performance interface{} `json:"performance,omitempty"`
-			// Functional  interface{} `json:"functional,omitempty"`
-			obj.Spec.CookiePreferences = preferences.NewPreferencesCookiePreferences()
-			v, ok := p.JSONData.CookiePreferences["analytics"]
-			if ok {
-				obj.Spec.CookiePreferences.Analytics = v
-			}
-			v, ok = p.JSONData.CookiePreferences["performance"]
-			if ok {
-				obj.Spec.CookiePreferences.Performance = v
-			}
-			v, ok = p.JSONData.CookiePreferences["functional"]
-			if ok {
-				obj.Spec.CookiePreferences.Functional = v
 			}
 		}
 
@@ -334,6 +312,7 @@ func asPreferencesResource(ns string, p *preferenceModel) preferences.Preference
 		}
 	}
 
+	obj.UID = gapiutil.CalculateClusterWideUID(&obj)
 	return obj
 }
 

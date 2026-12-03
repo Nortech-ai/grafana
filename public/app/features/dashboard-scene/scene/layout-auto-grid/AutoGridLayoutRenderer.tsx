@@ -1,47 +1,94 @@
 import { css, cx } from '@emotion/css';
 
-import { GrafanaTheme2 } from '@grafana/data';
-import { SceneComponentProps, sceneGraph } from '@grafana/scenes';
+import { type GrafanaTheme2 } from '@grafana/data';
+import { selectors } from '@grafana/e2e-selectors';
+import { useFlagGrafanaDashboardsAutoHeightPanels } from '@grafana/runtime/internal';
+import { type SceneComponentProps, sceneGraph } from '@grafana/scenes';
 import { useStyles2 } from '@grafana/ui';
+import { isFullDashboardEditing } from 'app/features/dashboard-scene/scene/types/dashboard';
 
+import { useSoloPanelContext } from '../../solo/SoloPanelContext';
 import { isRepeatCloneOrChildOf } from '../../utils/clone';
+import { getTestIdForLayout } from '../../utils/test-utils';
 import { useDashboardState } from '../../utils/utils';
-import { useSoloPanelContext } from '../SoloPanelContext';
 import { CanvasGridAddActions } from '../layouts-shared/CanvasGridAddActions';
 import { dashboardCanvasAddButtonHoverStyles } from '../layouts-shared/styles';
+import { DASHBOARD_DROP_TARGET_KEY_ATTR } from '../types/DashboardDropTarget';
 
-import { AutoGridLayout, AutoGridLayoutState } from './AutoGridLayout';
+import { type AutoGridLayout, type AutoGridLayoutState } from './AutoGridLayout';
 import { AutoGridLayoutManager } from './AutoGridLayoutManager';
 
 export function AutoGridLayoutRenderer({ model }: SceneComponentProps<AutoGridLayout>) {
-  const { children, isHidden } = model.useState();
+  const { children, isHidden, draggedChildren } = model.useState();
   const styles = useStyles2(getStyles, model.state);
-  const { layoutOrchestrator, isEditing } = useDashboardState(model);
+  const dashboardState = useDashboardState(model);
+  const {
+    layoutOrchestrator,
+
+    meta: { isEmbedded },
+  } = dashboardState;
+  const isEditing = isFullDashboardEditing(dashboardState);
   const layoutManager = sceneGraph.getAncestor(model, AutoGridLayoutManager);
-  const { fillScreen } = layoutManager.useState();
+  const { fillScreen, matchRowHeights, dropPosition } = layoutManager.useState();
   const soloPanelContext = useSoloPanelContext();
+  const autoHeightPanelsEnabled = useFlagGrafanaDashboardsAutoHeightPanels();
+  // Off => align items to the top so a tall fit panel doesn't stretch its row siblings.
+  const noStretchSiblings = autoHeightPanelsEnabled && matchRowHeights === false;
 
   if (isHidden || !layoutOrchestrator) {
     return null;
   }
 
-  const showCanvasActions = !isRepeatCloneOrChildOf(model) && isEditing;
+  const showCanvasActions = !isEmbedded && !isRepeatCloneOrChildOf(model) && isEditing;
 
   if (soloPanelContext) {
     return children.map((item) => <item.Component key={item.state.key} model={item} />);
   }
 
+  const displayChildren = draggedChildren ?? children;
+
+  // Build children with placeholder inserted at dropPosition
+  const renderChildren = () => {
+    if (dropPosition === null || dropPosition === undefined) {
+      return displayChildren.map((item) => <item.Component key={item.state.key} model={item} />);
+    }
+
+    const result: React.ReactNode[] = [];
+    const insertPosition = Math.min(dropPosition, displayChildren.length);
+
+    for (let i = 0; i <= displayChildren.length; i++) {
+      if (i === insertPosition) {
+        result.push(<DropPlaceholder key="drop-placeholder" styles={styles} />);
+      }
+      if (i < displayChildren.length) {
+        const item = displayChildren[i];
+        result.push(<item.Component key={item.state.key} model={item} />);
+      }
+    }
+
+    return result;
+  };
+
   return (
     <div
-      className={cx(styles.container, fillScreen && styles.containerFillScreen, isEditing && styles.containerEditing)}
+      data-testid={selectors.components.LayoutContainer(getTestIdForLayout(model))}
+      className={cx(
+        styles.container,
+        fillScreen && styles.containerFillScreen,
+        noStretchSiblings && styles.containerNoStretch,
+        isEditing && styles.containerEditing
+      )}
       ref={model.containerRef}
+      {...{ [DASHBOARD_DROP_TARGET_KEY_ATTR]: layoutManager.state.key }}
     >
-      {children.map((item) => (
-        <item.Component key={item.state.key} model={item} />
-      ))}
+      {renderChildren()}
       {showCanvasActions && <CanvasGridAddActions layoutManager={layoutManager} />}
     </div>
   );
+}
+
+function DropPlaceholder({ styles }: { styles: ReturnType<typeof getStyles> }) {
+  return <div className={styles.dropPlaceholder} />;
 }
 
 const getStyles = (theme: GrafanaTheme2, state: AutoGridLayoutState) => ({
@@ -71,5 +118,12 @@ const getStyles = (theme: GrafanaTheme2, state: AutoGridLayoutState) => ({
     ...dashboardCanvasAddButtonHoverStyles,
   }),
   containerFillScreen: css({ flexGrow: 1 }),
+  containerNoStretch: css({ alignItems: 'start' }),
   containerEditing: css({ paddingBottom: theme.spacing(5), position: 'relative' }),
+  dropPlaceholder: css({
+    border: `1px dashed ${theme.colors.primary.main}`,
+    borderRadius: theme.shape.radius.default,
+    backgroundColor: theme.colors.primary.transparent,
+    minHeight: '100px',
+  }),
 });

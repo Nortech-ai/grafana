@@ -2,7 +2,6 @@ package api
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"strconv"
 	"time"
@@ -18,28 +17,48 @@ import (
 	"github.com/grafana/grafana/pkg/services/dashboards"
 	"github.com/grafana/grafana/pkg/services/dashboardsnapshots"
 	"github.com/grafana/grafana/pkg/services/featuremgmt"
+	unifiedmigrations "github.com/grafana/grafana/pkg/storage/unified/migrations/contract"
 	"github.com/grafana/grafana/pkg/util"
-	"github.com/grafana/grafana/pkg/util/errhttp"
 	"github.com/grafana/grafana/pkg/web"
 )
 
 // r.Post("/api/snapshots/"
 func (hs *HTTPServer) getCreatedSnapshotHandler() web.Handler {
-	//nolint:staticcheck // not yet migrated to OpenFeature
-	if hs.Features.IsEnabledGlobally(featuremgmt.FlagKubernetesSnapshots) {
-		namespaceMapper := request.GetNamespaceMapper(hs.Cfg)
-		return func(w http.ResponseWriter, r *http.Request) {
-			user, err := identity.GetRequester(r.Context())
-			if err != nil || user == nil {
-				errhttp.Write(r.Context(), fmt.Errorf("no user"), w)
-				return
-			}
-			r.URL.Path = "/apis/dashboard.grafana.app/v0alpha1/namespaces/" +
-				namespaceMapper(user.GetOrgID()) + "/snapshots/create"
-			hs.clientConfigProvider.DirectlyServeHTTP(w, r)
+	namespaceMapper := request.GetNamespaceMapper(hs.Cfg)
+	return func(c *contextmodel.ReqContext) {
+		ctx := c.Req.Context()
+		if !snapshotAPIEnabled(ctx) {
+			hs.CreateDashboardSnapshot(c)
+			return
 		}
+
+		// Opt-in backward-compat lever for public-mode external snapshot hosts:
+		// keep accepting unauthenticated pushes on /api/snapshots so old senders
+		// (and new senders without externalSnapshotsK8SAPIPush) can still post to
+		// a migrated external instance. CreateDashboardSnapshot itself branches
+		// to CreateDashboardSnapshotPublic when SnapshotPublicMode is set. Default
+		// off rejects anonymous legacy pushes; flip on during the migration window
+		// and off again once all senders have migrated.
+		//
+		// Not compatible with snapshot dual-write Mode5: in Mode5 unified storage
+		// is the only store, the k8s create API is mandatory, and this bypass
+		// would write to legacy SQL where reads will never find it.
+		//nolint:staticcheck // not yet migrated to OpenFeature
+		if hs.Cfg.SnapshotPublicMode && hs.Features.IsEnabledGlobally(featuremgmt.FlagExternalSnapshotsSupportLegacyAPI) {
+			hs.CreateDashboardSnapshot(c)
+			return
+		}
+
+		if !c.IsSignedIn {
+			c.JsonApiErr(http.StatusUnauthorized, "Unauthorized", nil)
+			return
+		}
+		c.Req.URL.Path = "/apis/dashboard.grafana.app/v0alpha1/namespaces/" +
+			namespaceMapper(c.GetOrgID()) + "/snapshots/create"
+		// Direct dispatch bypasses the API proxy that normally installs SignedInUser as the requester.
+		req := c.Req.WithContext(identity.WithRequester(ctx, c.SignedInUser))
+		hs.clientConfigProvider.DirectlyServeHTTP(c.Resp, req)
 	}
-	return hs.CreateDashboardSnapshot
 }
 
 // swagger:route GET /snapshot/shared-options snapshots getSharingOptions
@@ -76,21 +95,28 @@ func (hs *HTTPServer) CreateDashboardSnapshot(c *contextmodel.ReqContext) {
 		return
 	}
 
-	// Do not check permissions when the instance snapshot public mode is enabled
-	if !hs.Cfg.SnapshotPublicMode {
-		evaluator := ac.EvalAll(ac.EvalPermission(dashboards.ActionSnapshotsCreate), ac.EvalPermission(dashboards.ActionDashboardsRead, dashboards.ScopeDashboardsProvider.GetResourceScopeUID(cmd.Dashboard.GetNestedString("uid"))))
-		if canSave, err := hs.AccessControl.Evaluate(c.Req.Context(), c.SignedInUser, evaluator); err != nil || !canSave {
-			c.JsonApiErr(http.StatusForbidden, "forbidden", err)
-			return
-		}
+	cfg := snapshot.SnapshotSharingOptions{
+		SnapshotsEnabled:      hs.Cfg.SnapshotEnabled,
+		ExternalEnabled:       hs.Cfg.ExternalEnabled,
+		ExternalSnapshotName:  hs.Cfg.ExternalSnapshotName,
+		ExternalSnapshotURL:   hs.Cfg.ExternalSnapshotUrl,
+		ExternalSnapshotToken: hs.Cfg.ExternalSnapshotToken,
 	}
 
-	dashboardsnapshots.CreateDashboardSnapshot(c, snapshot.SnapshotSharingOptions{
-		SnapshotsEnabled:     hs.Cfg.SnapshotEnabled,
-		ExternalEnabled:      hs.Cfg.ExternalEnabled,
-		ExternalSnapshotName: hs.Cfg.ExternalSnapshotName,
-		ExternalSnapshotURL:  hs.Cfg.ExternalSnapshotUrl,
-	}, cmd, hs.dashboardsnapshotsService)
+	if hs.Cfg.SnapshotPublicMode {
+		// Public mode: no user or dashboard validation needed
+		dashboardsnapshots.CreateDashboardSnapshotPublic(c, cfg, cmd, hs.dashboardsnapshotsService)
+		return
+	}
+
+	// Regular mode: check permissions
+	evaluator := ac.EvalAll(ac.EvalPermission(dashboards.ActionSnapshotsCreate), ac.EvalPermission(dashboards.ActionDashboardsRead, dashboards.ScopeDashboardsProvider.GetResourceScopeUID(cmd.Dashboard.GetNestedString("uid"))))
+	if canSave, err := hs.AccessControl.Evaluate(c.Req.Context(), c.SignedInUser, evaluator); err != nil || !canSave {
+		c.JsonApiErr(http.StatusForbidden, "forbidden", err)
+		return
+	}
+
+	dashboardsnapshots.CreateDashboardSnapshot(c, cfg, cmd, hs.dashboardsnapshotsService)
 }
 
 // GET /api/snapshots/:key
@@ -114,11 +140,35 @@ func (hs *HTTPServer) GetDashboardSnapshot(c *contextmodel.ReqContext) response.
 		return response.Error(http.StatusBadRequest, "Empty snapshot key", nil)
 	}
 
-	query := &dashboardsnapshots.GetDashboardSnapshotQuery{Key: key}
+	useAPI := snapshotAPIEnabled(c.Req.Context())
+	if useAPI && hs.Cfg.StackID == "" {
+		// Self-managed instances have no stack namespace for public-key lookups.
+		// Consult the resolved mode because a completed migration overrides configuration.
+		// TODO: Enable self-managed unified public reads once public keys have an indexed lookup.
+		mode, err := hs.migrationStatusReader.GetStorageMode(c.Req.Context(), snapshot.SnapshotResourceInfo.GroupResource())
+		if err != nil {
+			return response.Error(http.StatusServiceUnavailable, "Unable to determine snapshot storage mode", err)
+		}
+		if mode != unifiedmigrations.StorageModeLegacy {
+			return response.Error(http.StatusServiceUnavailable, "Self-managed public snapshot reads require legacy storage", nil)
+		}
+		// The default namespace resolves public keys via a cross-namespace LIST,
+		// including background unified reads in Mode 1. Bypass the dual writer.
+		useAPI = false
+	}
 
-	queryResult, err := hs.dashboardsnapshotsService.GetDashboardSnapshot(c.Req.Context(), query)
-	if err != nil {
-		return response.Err(err)
+	var queryResult *dashboardsnapshots.DashboardSnapshot
+	var err error
+	if useAPI {
+		queryResult, err = hs.getSnapshotFromAPI(c, key)
+		if err != nil {
+			return snapshotAPIError(err)
+		}
+	} else {
+		queryResult, err = hs.dashboardsnapshotsService.GetDashboardSnapshot(c.Req.Context(), &dashboardsnapshots.GetDashboardSnapshotQuery{Key: key})
+		if err != nil {
+			return response.Err(err)
+		}
 	}
 
 	snapshot := queryResult
@@ -166,6 +216,13 @@ func (hs *HTTPServer) DeleteDashboardSnapshotByDeleteKey(c *contextmodel.ReqCont
 		return response.Error(http.StatusNotFound, "Snapshot not found", nil)
 	}
 
+	// Preserve the explicit legacy opt-in for anonymous public-mode snapshot hosts.
+	//nolint:staticcheck // not yet migrated to OpenFeature
+	legacyPublic := hs.Cfg.SnapshotPublicMode && hs.Features.IsEnabledGlobally(featuremgmt.FlagExternalSnapshotsSupportLegacyAPI)
+	if snapshotAPIEnabled(c.Req.Context()) && !legacyPublic {
+		return hs.deleteSnapshotFromAPI(c, key, true)
+	}
+
 	err := dashboardsnapshots.DeleteWithKey(c.Req.Context(), key, hs.dashboardsnapshotsService)
 	if err != nil {
 		if errors.Is(err, dashboardsnapshots.ErrBaseNotFound) {
@@ -199,6 +256,10 @@ func (hs *HTTPServer) DeleteDashboardSnapshot(c *contextmodel.ReqContext) respon
 		return response.Error(http.StatusNotFound, "Snapshot not found", nil)
 	}
 
+	if snapshotAPIEnabled(c.Req.Context()) {
+		return hs.deleteSnapshotFromAPI(c, key, false)
+	}
+
 	query := &dashboardsnapshots.GetDashboardSnapshotQuery{Key: key}
 
 	queryResult, err := hs.dashboardsnapshotsService.GetDashboardSnapshot(c.Req.Context(), query)
@@ -213,21 +274,20 @@ func (hs *HTTPServer) DeleteDashboardSnapshot(c *contextmodel.ReqContext) respon
 		return response.Error(http.StatusUnauthorized, "OrgID mismatch", nil)
 	}
 
-	if queryResult.External {
-		err := dashboardsnapshots.DeleteExternalDashboardSnapshot(queryResult.ExternalDeleteURL)
-		if err != nil {
-			return response.Error(http.StatusInternalServerError, "Failed to delete external dashboard", err)
-		}
-	}
-
 	// Dashboard can be empty (creation error or external snapshot). This means that the mustInt here returns a 0,
 	// which before RBAC would result in a dashboard which has no ACL. A dashboard without an ACL would fallback
 	// to the user’s org role, which for editors and admins would essentially always be allowed here. With RBAC,
 	// all permissions must be explicit, so the lack of a rule for dashboard 0 means the guardian will reject.
 	dashboardID := queryResult.Dashboard.Get("id").MustInt64()
+	dashboardUID := queryResult.Dashboard.Get("uid").MustString()
 
-	if dashboardID != 0 {
-		evaluator := ac.EvalPermission(dashboards.ActionDashboardsWrite, dashboards.ScopeDashboardsProvider.GetResourceScope(strconv.FormatInt(dashboardID, 10)))
+	if dashboardID != 0 || dashboardUID != "" {
+		var evaluator ac.Evaluator
+		if dashboardID != 0 {
+			evaluator = ac.EvalPermission(dashboards.ActionDashboardsWrite, dashboards.ScopeDashboardsProvider.GetResourceScope(strconv.FormatInt(dashboardID, 10)))
+		} else {
+			evaluator = ac.EvalPermission(dashboards.ActionDashboardsWrite, dashboards.ScopeDashboardsProvider.GetResourceScopeUID(dashboardUID))
+		}
 		canEdit, err := hs.AccessControl.Evaluate(c.Req.Context(), c.SignedInUser, evaluator)
 		// check for permissions only if the dashboard is found
 		if err != nil && !errors.Is(err, dashboards.ErrDashboardNotFound) {
@@ -236,6 +296,13 @@ func (hs *HTTPServer) DeleteDashboardSnapshot(c *contextmodel.ReqContext) respon
 
 		if !canEdit && queryResult.UserID != c.UserID && !errors.Is(err, dashboards.ErrDashboardNotFound) {
 			return response.Error(http.StatusForbidden, "Access denied to this snapshot", nil)
+		}
+	}
+
+	if queryResult.External {
+		err := dashboardsnapshots.DeleteExternalDashboardSnapshot(queryResult.ExternalDeleteURL)
+		if err != nil {
+			return response.Error(http.StatusInternalServerError, "Failed to delete external dashboard", err)
 		}
 	}
 
@@ -278,9 +345,18 @@ func (hs *HTTPServer) SearchDashboardSnapshots(c *contextmodel.ReqContext) respo
 		SignedInUser: c.SignedInUser,
 	}
 
-	searchQueryResult, err := hs.dashboardsnapshotsService.SearchDashboardSnapshots(c.Req.Context(), &searchQuery)
-	if err != nil {
-		return response.Error(http.StatusInternalServerError, "Search failed", err)
+	var searchQueryResult dashboardsnapshots.DashboardSnapshotsList
+	var err error
+	if snapshotAPIEnabled(c.Req.Context()) {
+		searchQueryResult, err = hs.searchSnapshotsFromAPI(c, query, limit)
+		if err != nil {
+			return snapshotAPIError(err)
+		}
+	} else {
+		searchQueryResult, err = hs.dashboardsnapshotsService.SearchDashboardSnapshots(c.Req.Context(), &searchQuery)
+		if err != nil {
+			return response.Error(http.StatusInternalServerError, "Search failed", err)
+		}
 	}
 
 	dto := make([]*dashboardsnapshots.DashboardSnapshotDTO, len(searchQueryResult))
@@ -360,7 +436,11 @@ type SearchDashboardSnapshotsResponse struct {
 }
 
 // swagger:response getDashboardSnapshotResponse
-type GetDashboardSnapshotResponse DashboardResponse
+type GetDashboardSnapshotResponse struct {
+	// The response message
+	// in: body
+	Body dtos.DashboardFullWithMeta `json:"body"`
+}
 
 // swagger:response getSharingOptionsResponse
 type GetSharingOptionsResponse struct {

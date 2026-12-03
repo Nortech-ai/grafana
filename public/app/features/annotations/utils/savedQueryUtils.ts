@@ -1,6 +1,12 @@
-import { AnnotationQuery, CoreApp, DataSourceApi, hasQueryExportSupport, hasQueryImportSupport } from '@grafana/data';
-import { getDataSourceSrv } from '@grafana/runtime';
-import { DataQuery } from '@grafana/schema';
+import {
+  type AnnotationQuery,
+  CoreApp,
+  type DataSourceApi,
+  hasQueryExportSupport,
+  hasQueryImportSupport,
+} from '@grafana/data';
+import { getDataSourceInstance } from '@grafana/runtime';
+import { type DataQuery } from '@grafana/schema';
 
 import { standardAnnotationSupport } from '../standardAnnotationSupport';
 
@@ -56,7 +62,7 @@ export async function updateAnnotationFromSavedQuery(
 
   // Step 2: Use datasource's export/import to normalize saved query
   try {
-    const newDatasource = await getDataSourceSrv().get(replacedQuery.datasource);
+    const newDatasource = await getDataSourceInstance(replacedQuery.datasource);
 
     // Normalize saved query using export/import approach (strips context, keeps content)
     // This follows the same pattern as updateQueries.ts for datasource transitions

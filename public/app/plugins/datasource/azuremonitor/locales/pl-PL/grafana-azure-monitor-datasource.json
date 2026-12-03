@@ -4,7 +4,6 @@
       "label-advanced": "Zaawansowane"
     },
     "advanced-resource-picker": {
-      "aria-label-add": "Dodaj",
       "aria-label-remove": "Usuń",
       "button-add-resource": "Dodaj zasób",
       "button-add-resource-uri": "Dodaj identyfikator URI zasobu",
@@ -13,7 +12,7 @@
       "label-resource-group": "Grupa zasobów",
       "label-resource-name": "Nazwa zasobu",
       "label-resource-number": "Zasób {{resourceNum}}",
-      "label-resource-uri": "",
+      "label-resource-uri": "Identyfikatory URI zasobów",
       "label-subscription": "Subskrypcja",
       "placeholder-resource-name": "nazwa",
       "tooltip-region": "Kod regionu zasobu. Opcjonalny w przypadku jednego zasobu, ale wymagany przy wielu zasobach.",
@@ -34,17 +33,30 @@
     },
     "app-registration-credentials": {
       "aria-label-azure-cloud": "Chmura Azure",
+      "aria-label-client-certificate": "Certyfikat klienta",
       "aria-label-client-id": "Identyfikator klienta",
       "aria-label-client-secret": "Klucz tajny klienta",
+      "aria-label-private-key": "Klucz prywatny",
+      "aria-label-private-key-password": "Hasło do certyfikatu",
       "aria-label-symbol-client-secret": "Klucz tajny klienta",
       "aria-label-tenant-id": "Identyfikator najemcy",
+      "description-certificate-format": "Wybierz format certyfikatu (certyfikaty PEM powinny być w formacie PEM z tekstem zwykłym, a certyfikaty PFX – w formacie PFX z kodowaniem base64)",
       "label-azure-cloud": "Chmura Azure",
+      "label-certificate-format": "Formatowanie",
+      "label-client-certificate": "Certyfikat klienta",
       "label-client-id": "Identyfikator aplikacji (klienta)",
       "label-client-secret": "Klucz tajny klienta",
+      "label-private-key": "Klucz prywatny",
       "label-symbol-client-secret": "Klucz tajny klienta",
+      "label-symbol-private-key-password": "Hasło do certyfikatu",
       "label-tenant-id": "Identyfikator katalogu (najemcy)",
       "placeholder-symbol-client-secret": "skonfigurowano",
       "reset-symbol-client-secret": "Zresetuj"
+    },
+    "auxiliary-logs-toggle": {
+      "aria-label-enable-auxiliary-logs": "Logi pomocnicze",
+      "description-auxiliary-logs": "Włączenie tej funkcji wiąże się z opłatami Azure Monitor za każde zapytanie w przypadku paneli pulpitu, które wysyłają zapytania do tabel skonfigurowanych dla <2>logów pomocniczych</2>. Logi pomocnicze nie podlegają pod umowy SLA dotyczące czasu reakcji, są przeznaczone wyłącznie do zapytań ad hoc i przeglądania danych oraz nie powinny być używane w przypadku pulpitów wymagających danych w czasie rzeczywistym ani do generowania alertów.",
+      "label-enable-auxiliary-logs": "Włącz logi pomocnicze"
     },
     "azure-cheat-sheet": {
       "aria-label-raw-query": "Nieprzetworzone zapytanie {{queryDisplayName}}",
@@ -63,13 +75,18 @@
     },
     "azure-credentials-form": {
       "description-authentication": "Wybierz typ uwierzytelniania w usługach Azure",
-      "label-authentication": "Uwierzytelnienie",
+      "label-authentication": "Typ uwierzytelniania",
       "title-authentication": "Uwierzytelnienie"
     },
     "basic-logs-toggle": {
       "aria-label-enable-basic-logs": "Podstawowe dzienniki",
       "description-basic-logs": "Włączenie tej funkcji wiąże się z opłatami Azure Monitor za każde zapytanie w przypadku paneli pulpitu, które wysyłają zapytania do tabel skonfigurowanych dla <2>podstawowych dzienników</2>.",
       "label-enable-basic-logs": "Włącz podstawowe dzienniki"
+    },
+    "batch-api-toggle": {
+      "aria-label-enable-batch-api": "Interfejs API operacji zbiorczych",
+      "description-batch-api": "Przesyła zapytania do wielu zasobów w ramach jednego żądania, poprawiając wydajność w przypadku dużych pulpitów. Wymaga roli <2>Odczytujący dane monitorowania</2> w zakresie subskrypcji pod adresem <6>metrics.monitor.azure.com</6>. Poza bezpłatnym poziomem mogą <9>zostać naliczone dodatkowe koszty</9>.",
+      "label-enable-batch-api": "Włącz interfejs API operacji zbiorczych"
     },
     "config-editor": {
       "description-additional-settings": "Dodatkowe ustawienia to opcje, które można skonfigurować, aby uzyskać większą kontrolę nad źródłem danych. Obejmują one Secure Socks Proxy, limit czasu żądania i przekazywane pliki cookie.",
@@ -93,7 +110,11 @@
       "load-subscriptions": "Załaduj subskrypcje"
     },
     "dimension-fields": {
-      "aria-label-remove": "Usuń",
+      "aria-label-field": "Pole wymiaru {{position}}",
+      "aria-label-operator": "Operator wymiaru {{position}}",
+      "aria-label-remove": "Usuń wymiar {{position}}",
+      "aria-label-value": "Wartość wymiaru {{position}}",
+      "aria-label-values": "Wartości wymiaru {{position}}",
       "label-dimensions": "Wymiary",
       "placeholder-field": "Pole",
       "placeholder-operation": "Operacja",
@@ -166,25 +187,60 @@
       "tooltip-limit": "Ogranicz liczbę zwracanych wierszy (domyślnie 1000)."
     },
     "logs-management": {
+      "body-auxiliary-logs-queries": "Czy na pewno chcesz przełączyć się na logi pomocnicze?",
       "body-basic-logs-queries": "Czy na pewno chcesz przełączyć się na logi podstawowe?",
       "confirmText-confirm": "Potwierdź",
+      "description-auxiliary-logs-queries": "Zapytania dotyczące logów pomocniczych wiążą się z kosztami w zależności od ilości przeskanowanych danych. Logi pomocnicze nie podlegają pod umowy SLA dotyczące czasu reakcji i nie powinny być używane w przypadku pulpitów wymagających danych w czasie rzeczywistym ani do generowania alertów.",
       "description-basic-logs-queries": "Zapytania dotyczące podstawowych dzienników wiążą się z kosztami w zależności od ilości przeskanowanych danych.",
+      "label-analytics": "Analityka",
+      "label-auxiliary": "Pomocnicze",
+      "label-basic": "Podstawowe",
       "label-logs": "Logi",
+      "title-auxiliary-logs-queries": "Zapytania dotyczące logów pomocniczych",
       "title-basic-logs-queries": "Zapytania dotyczące podstawowych dzienników",
-      "tooltip-logs": "Określa, czy uruchomić zapytanie dotyczące dzienników podstawowych, czy analitycznych."
+      "tooltip-logs": "Określa, czy uruchomić zapytanie dotyczące dzienników podstawowych, czy analitycznych.",
+      "tooltip-logs-all": "Określa, czy uruchomić zapytanie dotyczące logów analitycznych, podstawowych, czy pomocniczych.",
+      "tooltip-logs-aux": "Określa, czy uruchomić zapytanie dotyczące logów analitycznych, czy pomocniczych."
     },
     "logs-query-builder": {
       "title-no-tables": "Zasób został załadowany, ale bez tabel"
     },
     "logs-query-editor": {
       "learn-more": "Dowiedz się więcej",
-      "view-query": "Wyświetl zapytanie w Portalu Azure"
+      "notice-auxiliary-single-resource": "Korzystając z logów pomocniczych, możesz wybrać tylko jeden zasób naraz.",
+      "notice-basic-single-resource": "Korzystając z logów podstawowych, możesz wybrać tylko jeden zasób naraz.",
+      "notice-same-resource-type": "Możesz wybrać tylko elementy z tym samym typem zasobu.",
+      "tier-switch-body-analytics": "<0>{{tableName}}</0> jest tabelą analityczną.",
+      "tier-switch-body-auxiliary": "<0>{{tableName}}</0> jest tabelą logów pomocniczych – wiąże się z kosztami za każdy przeskanowany GiB, nie podlega pod umowę SLA dotyczącą czasu reakcji i nie nadaje się do scenariuszy obsługiwanych w czasie rzeczywistym ani do generowania alertów.",
+      "tier-switch-body-basic": "<0>{{tableName}}</0> jest tabelą logów podstawowych – wiąże się z kosztami za każdy przeskanowany GiB.",
+      "tier-switch-revert": "Przywróć do {{fromTier}}",
+      "tier-switch-title": "Poziom zapytania ustawiony na {{toTier}}",
+      "view-query": "Wyświetl zapytanie w Portalu Azure",
+      "warning-auxiliary-data-ingested": "To zapytanie dotyczące logów pomocniczych przetwarza w trakcie wykonywania {{dataIngested}} GiB. Logi pomocnicze nie podlegają pod umowę SLA dotyczącą czasu reakcji i nie nadają się do scenariuszy obsługiwanych w czasie rzeczywistym ani do generowania alertów. ",
+      "warning-auxiliary-raw": "To jest zapytanie do logów pomocniczych – wykorzystuje punkt końcowy wyszukiwania, wiąże się z kosztami za każdy przeskanowany GiB, nie podlega pod umowę SLA dotyczącą czasu reakcji i nie nadaje się do scenariuszy obsługiwanych w czasie rzeczywistym ani do generowania alertów. W tym trybie nie można wysyłać zapytań do tabel planu analitycznego (w tym celu należy użyć poziomu analitycznego). ",
+      "warning-basic-raw": "To jest zapytanie do logów podstawowych – wykorzystuje punkt końcowy wyszukiwania i wiąże się z kosztami za każdy przeskanowany GiB. W tym trybie nie można wysyłać zapytań do tabel planu analitycznego (w tym celu należy użyć poziomu analitycznego). ",
+      "warning-data-ingested": "To zapytanie przetwarza w trakcie wykonywania {{dataIngested}} GiB. "
+    },
+    "logs-table-section": {
+      "description-auxiliary-disabled": "Ta tabela jest objęta planem logów pomocniczych. Aby wysyłać do niej zapytania, włącz opcję „Logi pomocnicze” w ustawieniach źródła danych.",
+      "description-auxiliary-enabled": "Wybranie tej tabeli spowoduje przełączenie trybu zapytania na logi pomocnicze",
+      "description-basic-disabled": "Ta tabela jest objęta planem logów podstawowych. Aby wysyłać do niej zapytania, włącz opcję „Logi podstawowe” w ustawieniach źródła danych.",
+      "description-basic-enabled": "Wybranie tej tabeli spowoduje przełączenie trybu zapytania na logi podstawowe",
+      "description-plan-unavailable": "Nie można wybrać tej tabeli, ponieważ nie udało się określić jej planu logów.",
+      "label-all-columns": "Wszystkie kolumny"
     },
     "metric-name-field": {
       "label-metric": "Metryka"
     },
     "metric-namespace-field": {
       "label-metric-namespace": "Przestrzeń nazw wskaźników"
+    },
+    "metrics-query-editor": {
+      "selection-notice-batch": "Możesz wybrać elementy z tym samym typem zasobu w różnych subskrypcjach i regionach. Zasoby w różnych subskrypcjach lub regionach są odpytywane w oddzielnych żądaniach i mogą niezależnie od siebie zakończyć się niepowodzeniem. Aby wybrać zasoby innego typu, najpierw usuń zaznaczenie bieżącego wyboru.",
+      "selection-notice-standard": "Możesz wybrać elementy z tym samym typem zasobu i tą samą lokalizacją. Aby wybrać zasoby innego typu lub w innej lokalizacji, najpierw usuń zaznaczenie bieżącego wyboru."
+    },
+    "monitor-config": {
+      "title-features": "Funkcje"
     },
     "nested-row": {
       "text-loading": "Ładowanie…"
@@ -198,13 +254,16 @@
       "label-order-by": "Sortuj według",
       "tooltip-order-by": "Sortuj wyniki na podstawie jednej lub kilku kolumn w kolejności rosnącej lub malejącej."
     },
+    "pagination": {
+      "results-truncated-message": "Wczytywanie zostało przerwane po {{maxPages}} stronach. Niektóre wyniki mogły zostać pominięte.",
+      "results-truncated-title": "Azure Monitor"
+    },
     "query-editor": {
       "alert-error-occurred": "Podczas wysyłania żądania metadanych do narzędzia Azure Monitor wystąpił błąd"
     },
     "query-header": {
       "aria-label-kick-start": "Przycisk Uruchom zapytanie dotyczący dzienników Azure",
       "body-switching-to-builder": "Przełączenie na tryb konstruktora spowoduje odrzucenie bieżącego zapytania KQL i usunięcie danych z edytora KQL. Czy na pewno?",
-      "body-switching-to-kql": "Przełączenie na KQL spowoduje odrzucenie bieżących ustawień konstruktora. Czy na pewno?",
       "button-kick-start-your-query": "Uruchom zapytanie",
       "button-run-query": "Uruchom zapytanie",
       "confirmText-switch-to": "Przełącz na {{newMode}}",
@@ -227,26 +286,26 @@
       "select-resource": "Wybierz zasób"
     },
     "resource-picker": {
-      "browse-tab": "",
+      "browse-tab": "Przeglądaj",
       "button-apply": "Zastosuj",
       "button-cancel": "Anuluj",
       "header-location": "Lokalizacja",
-      "header-resource-group": "",
+      "header-resource-group": "Grupa zasobów",
       "header-scope": "Zakres",
       "header-type": "Typ",
       "heading-selection": "Zaznaczenie",
-      "locations-filter": "",
-      "locations-filter-placeholder": "",
-      "recent-tab": "",
+      "locations-filter": "Lokalizacje",
+      "locations-filter-placeholder": "Wybierz lokalizację",
+      "recent-tab": "Ostatnie",
       "result-limit": "Wyświetlanie pierwszych {{numResults}} wyników",
-      "subscriptions-filter": "",
-      "subscriptions-filter-placeholder": "",
+      "subscriptions-filter": "Subskrypcje",
+      "subscriptions-filter-placeholder": "Wybierz subskrypcję",
       "text-loading": "Ładowanie…",
-      "text-no-recent-resources": "",
+      "text-no-recent-resources": "Nie znaleziono ostatnich zasobów",
       "text-no-resources": "Nie znaleziono zasobów",
       "title-error-occurred": "Podczas wysyłania żądania zasobów do narzędzia Azure Monitor wystąpił błąd",
-      "types-filter": "",
-      "types-filter-placeholder": ""
+      "types-filter": "Typy zasobów",
+      "types-filter-placeholder": "Wybierz typ zasobu"
     },
     "scope-selector": {
       "label": "Zakres"
@@ -275,7 +334,7 @@
       "label-time-column": "Kolumna czasu",
       "label-time-range": "Zakres czasu",
       "tooltip-time-column": "<0>Określa kolumnę czasu używaną do filtrowania. Domyślnie jest to pierwsza kolumna <1>timeSpan</1> w tabeli, pierwsza znaleziona kolumna <3>datetime</3> lub kolumna <5>TimeGenerated</5>.</0>",
-      "tooltip-time-range": "<0>Określa zakres czasu używany w zapytaniu. Opcja <1>Zapytanie</1> będzie używać tylko zakresów czasu określonych w zapytaniu. Na <3>pulpicie</3> będzie używany tylko zakres czasu Grafany. W trybie konstruktora dzienników będzie używany tylko czas pulpitu nawigacyjnego.</0>"
+      "tooltip-time-range": "<0>Określa zakres czasu używany w zapytaniu. Opcja <1>Zapytanie</1> będzie używać tylko zakresów czasu określonych w zapytaniu. Na <3>pulpicie</3> będzie używany tylko zakres czasu Grafany.</0>"
     },
     "top-field": {
       "label-top": "Góra"
@@ -297,6 +356,8 @@
     },
     "variable-editor": {
       "aria-label-select-custom-namespace": "Wybierz niestandardową przestrzeń nazw",
+      "aria-label-select-dimension-name": "Wybierz nazwę wymiaru",
+      "aria-label-select-metric-name": "Wybierz nazwę wskaźnika",
       "aria-label-select-namespace": "Wybierz przestrzeń nazw",
       "aria-label-select-query-type": "Wybierz typ zapytania",
       "aria-label-select-region": "Wybierz region",
@@ -304,6 +365,8 @@
       "aria-label-select-resource-group": "Wybierz grupę zasobów",
       "aria-label-select-subscription": "Wybierz subskrypcję",
       "label-custom-namespace": "Niestandardowa przestrzeń nazw",
+      "label-dimension-name": "Nazwa wymiaru",
+      "label-metric-name": "Nazwa wskaźnika",
       "label-namespace": "Przestrzeń nazw",
       "label-query-type": "Typ zapytania",
       "label-region": "Region",

@@ -1,7 +1,7 @@
 import { NullValueMode } from '../types/data';
-import { Field } from '../types/dataFrame';
-import { GraphSeriesValue } from '../types/graph';
-import { TimeRange } from '../types/time';
+import { type Field } from '../types/dataFrame';
+import { type GraphSeriesValue } from '../types/graph';
+import { type TimeRange } from '../types/time';
 
 export interface FlotPairsOptions {
   xField: Field;
@@ -20,7 +20,7 @@ export function getFlotPairs({ xField, yField, nullValueMode }: FlotPairsOptions
   const ignoreNulls = nullValueMode === NullValueMode.Ignore;
   const nullAsZero = nullValueMode === NullValueMode.AsZero;
 
-  const pairs: any[][] = [];
+  const pairs: GraphSeriesValue[][] = [];
 
   for (let i = 0; i < length; i++) {
     const x = vX[i];

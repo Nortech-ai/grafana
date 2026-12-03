@@ -10,9 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
-	"go.opentelemetry.io/otel/trace"
-	"go.opentelemetry.io/otel/trace/noop"
 	"gocloud.dev/blob"
 
 	"github.com/grafana/grafana/pkg/apimachinery/utils"
@@ -27,7 +24,6 @@ import (
 )
 
 type CDKBlobSupportOptions struct {
-	Tracer        trace.Tracer
 	Bucket        CDKBucket
 	RootFolder    string
 	URLExpiration time.Duration
@@ -47,10 +43,6 @@ func OpenBlobBucket(ctx context.Context, url string) (*blob.Bucket, error) {
 }
 
 func NewCDKBlobSupport(ctx context.Context, opts CDKBlobSupportOptions) (BlobSupport, error) {
-	if opts.Tracer == nil {
-		opts.Tracer = noop.NewTracerProvider().Tracer("cdk-blob-store")
-	}
-
 	if opts.Bucket == nil {
 		return nil, fmt.Errorf("missing bucket")
 	}
@@ -70,7 +62,6 @@ func NewCDKBlobSupport(ctx context.Context, opts CDKBlobSupportOptions) (BlobSup
 	}
 
 	return &cdkBlobSupport{
-		tracer:      opts.Tracer,
 		bucket:      opts.Bucket,
 		root:        opts.RootFolder,
 		cansignurls: false, // TODO depends on the implementation
@@ -79,7 +70,6 @@ func NewCDKBlobSupport(ctx context.Context, opts CDKBlobSupportOptions) (BlobSup
 }
 
 type cdkBlobSupport struct {
-	tracer      trace.Tracer
 	bucket      CDKBucket
 	root        string
 	cansignurls bool
@@ -90,9 +80,7 @@ func (s *cdkBlobSupport) getBlobPath(key *resourcepb.ResourceKey, info *utils.Bl
 	var buffer bytes.Buffer
 	buffer.WriteString(s.root)
 
-	if key.Namespace == "" {
-		buffer.WriteString("__cluster__/")
-	} else {
+	if key.Namespace != "" {
 		buffer.WriteString(key.Namespace)
 		buffer.WriteString("/")
 	}
@@ -132,7 +120,7 @@ func (s *cdkBlobSupport) SupportsSignedURLs() bool {
 
 func (s *cdkBlobSupport) PutResourceBlob(ctx context.Context, req *resourcepb.PutBlobRequest) (*resourcepb.PutBlobResponse, error) {
 	info := &utils.BlobInfo{
-		UID: uuid.New().String(),
+		UID: NewBlobUID(),
 	}
 	info.SetContentType(req.ContentType)
 	path, err := s.getBlobPath(req.Resource, info)

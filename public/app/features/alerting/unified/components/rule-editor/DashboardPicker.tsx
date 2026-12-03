@@ -1,13 +1,13 @@
 import { css, cx } from '@emotion/css';
 import { noop } from 'lodash';
-import { CSSProperties, useCallback, useMemo, useState } from 'react';
+import { type CSSProperties, useCallback, useMemo, useState } from 'react';
 import { useAsync, useDebounce } from 'react-use';
-import AutoSizer from 'react-virtualized-auto-sizer';
+import AutoSizer, { type Size } from 'react-virtualized-auto-sizer';
 import { FixedSizeList } from 'react-window';
 
-import { GrafanaTheme2 } from '@grafana/data';
+import { type GrafanaTheme2 } from '@grafana/data';
 import { Trans, t } from '@grafana/i18n';
-import { Spec as DashboardV2Spec } from '@grafana/schema/dist/esm/schema/dashboard/v2';
+import { type Spec as DashboardV2Spec } from '@grafana/schema/apis/dashboard.grafana.app/v2';
 import {
   Alert,
   Button,
@@ -20,12 +20,12 @@ import {
   useStyles2,
 } from '@grafana/ui';
 import { AnnoKeyFolderTitle } from 'app/features/apiserver/types';
-import { DashboardWithAccessInfo } from 'app/features/dashboard/api/types';
+import { type DashboardWithAccessInfo } from 'app/features/dashboard/api/types';
 import { isDashboardV2Resource } from 'app/features/dashboard/api/utils';
 import { getGrafanaSearcher } from 'app/features/search/service/searcher';
-import { DashboardDTO } from 'app/types/dashboard';
+import { type DashboardDTO } from 'app/types/dashboard';
 
-import { DashboardResponse, useDashboardQuery } from './useDashboardQuery';
+import { type DashboardResponse, useDashboardQuery } from './useDashboardQuery';
 
 export interface PanelDTO {
   id?: number;
@@ -257,7 +257,7 @@ export const DashboardPicker = ({ dashboardUid, panelId, isOpen, onChange, onDis
 
           {!isDashSearchFetching && (
             <AutoSizer>
-              {({ height, width }) => (
+              {({ height, width }: Size) => (
                 <FixedSizeList
                   ref={scrollToItem}
                   itemSize={50}
@@ -291,7 +291,7 @@ export const DashboardPicker = ({ dashboardUid, panelId, isOpen, onChange, onDis
 
           {selectedDashboardUid && !isDashboardFetching && (
             <AutoSizer>
-              {({ width, height }) => (
+              {({ width, height }: Size) => (
                 <FixedSizeList itemSize={32} height={height} width={width} itemCount={filteredPanels.length}>
                   {PanelRow}
                 </FixedSizeList>
@@ -357,8 +357,12 @@ export function getVisualPanels(dashboardDTO: DashboardResponse | undefined) {
   return allDashboardPanels;
 }
 
+function isLegacyDashboardDTO(dashboardDTO: DashboardResponse): dashboardDTO is DashboardDTO {
+  return 'dashboard' in dashboardDTO;
+}
+
 export function getDashboardTitle(dashboardDTO: DashboardResponse | undefined) {
-  if (!dashboardDTO || !('dashboard' in dashboardDTO)) {
+  if (!dashboardDTO) {
     return '';
   }
 
@@ -366,11 +370,15 @@ export function getDashboardTitle(dashboardDTO: DashboardResponse | undefined) {
     return dashboardDTO.spec.title;
   }
 
-  return dashboardDTO.dashboard.title;
+  if (isLegacyDashboardDTO(dashboardDTO)) {
+    return dashboardDTO.dashboard.title;
+  }
+
+  return '';
 }
 
 export function getDashboardUid(dashboardDTO: DashboardResponse | undefined) {
-  if (!dashboardDTO || !('dashboard' in dashboardDTO)) {
+  if (!dashboardDTO) {
     return '';
   }
 
@@ -378,13 +386,17 @@ export function getDashboardUid(dashboardDTO: DashboardResponse | undefined) {
     return dashboardDTO.metadata.name;
   }
 
-  return dashboardDTO.dashboard.uid;
+  if (isLegacyDashboardDTO(dashboardDTO)) {
+    return dashboardDTO.dashboard.uid;
+  }
+
+  return '';
 }
 
 export function getDashboardFolderTitle(
   dashboardDTO: DashboardDTO | DashboardWithAccessInfo<DashboardV2Spec> | undefined
 ) {
-  if (!dashboardDTO || !('dashboard' in dashboardDTO)) {
+  if (!dashboardDTO) {
     return undefined;
   }
 
@@ -392,9 +404,11 @@ export function getDashboardFolderTitle(
     return dashboardDTO.metadata.annotations?.[AnnoKeyFolderTitle];
   }
 
-  const { meta } = dashboardDTO;
+  if (isLegacyDashboardDTO(dashboardDTO)) {
+    return dashboardDTO.meta.folderTitle;
+  }
 
-  return meta.folderTitle;
+  return undefined;
 }
 
 const isValidPanel = (panel: PanelDTO): boolean => {

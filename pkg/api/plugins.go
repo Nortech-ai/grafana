@@ -13,7 +13,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/grafana/grafana/pkg/plugins/auth"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 
@@ -22,6 +21,7 @@ import (
 	"github.com/grafana/grafana/pkg/api/dtos"
 	"github.com/grafana/grafana/pkg/api/response"
 	"github.com/grafana/grafana/pkg/plugins"
+	"github.com/grafana/grafana/pkg/plugins/auth"
 	"github.com/grafana/grafana/pkg/plugins/repo"
 	ac "github.com/grafana/grafana/pkg/services/accesscontrol"
 	contextmodel "github.com/grafana/grafana/pkg/services/contexthandler/model"
@@ -32,7 +32,6 @@ import (
 	"github.com/grafana/grafana/pkg/services/pluginsintegration/pluginsettings"
 	"github.com/grafana/grafana/pkg/services/pluginsintegration/pluginstore"
 	"github.com/grafana/grafana/pkg/setting"
-	"github.com/grafana/grafana/pkg/util"
 	"github.com/grafana/grafana/pkg/web"
 )
 
@@ -78,8 +77,16 @@ func (hs *HTTPServer) GetPluginList(c *contextmodel.ReqContext) response.Respons
 	filteredPluginIDs := map[string]bool{}
 	for _, pluginDef := range pluginDefinitions {
 		// filter out app sub plugins
-		if embeddedFilter == "0" && pluginDef.IncludedInAppID != "" {
-			continue
+		if pluginDef.IncludedInAppID != "" {
+			if embeddedFilter == "0" {
+				continue
+			}
+			if after, ok := strings.CutPrefix(embeddedFilter, "include-"); ok {
+				allowedType := after
+				if string(pluginDef.Type) != allowedType {
+					continue
+				}
+			}
 		}
 
 		// filter out core plugins
@@ -210,7 +217,7 @@ func (hs *HTTPServer) GetPluginSettingByID(c *contextmodel.ReqContext) response.
 		SignatureOrg:     plugin.SignatureOrg,
 		SecureJsonFields: map[string]bool{},
 		AngularDetected:  plugin.Angular.Detected,
-		LoadingStrategy:  hs.pluginAssets.LoadingStrategy(c.Req.Context(), plugin),
+		LoadingStrategy:  plugin.LoadingStrategy,
 		Extensions:       plugin.Extensions,
 		Translations:     plugin.Translations,
 	}
@@ -227,7 +234,7 @@ func (hs *HTTPServer) GetPluginSettingByID(c *contextmodel.ReqContext) response.
 	})
 	if err != nil {
 		if !errors.Is(err, pluginsettings.ErrPluginSettingNotFound) {
-			return response.Error(http.StatusInternalServerError, "Failed to get plugin settings", nil)
+			return response.Error(http.StatusInternalServerError, "Failed to get plugin settings", err)
 		}
 	} else {
 		dto.Enabled = ps.Enabled
@@ -277,7 +284,7 @@ func (hs *HTTPServer) UpdatePluginSetting(c *contextmodel.ReqContext) response.R
 		OrgID:                   cmd.OrgId,
 		EncryptedSecureJSONData: cmd.EncryptedSecureJsonData,
 	}); err != nil {
-		return response.Error(http.StatusInternalServerError, "Failed to update plugin setting", err)
+		return response.ErrOrFallback(http.StatusInternalServerError, "Failed to update plugin setting", err)
 	}
 
 	hs.pluginContextProvider.InvalidateSettingsCache(c.Req.Context(), pluginID)
@@ -296,8 +303,7 @@ func (hs *HTTPServer) GetPluginMarkdown(c *contextmodel.ReqContext) response.Res
 
 	content, err := hs.pluginMarkdown(c.Req.Context(), pluginID, p.Info.Version, name)
 	if err != nil {
-		var notFound plugins.NotFoundError
-		if errors.As(err, &notFound) {
+		if notFound, ok := errors.AsType[plugins.NotFoundError](err); ok {
 			return response.Error(http.StatusNotFound, notFound.Error(), nil)
 		}
 
@@ -355,7 +361,7 @@ func (hs *HTTPServer) getPluginAssets(c *contextmodel.ReqContext) {
 	}
 
 	// prepend slash for cleaning relative paths
-	requestedFile, err := util.CleanRelativePath(web.Params(c.Req)["*"])
+	requestedFile, err := plugins.CleanRelativePath(web.Params(c.Req)["*"])
 	if err != nil {
 		// slash is prepended above therefore this is not expected to fail
 		c.JsonApiErr(500, "Failed to clean relative file path", err)
@@ -476,12 +482,10 @@ func (hs *HTTPServer) InstallPlugin(c *contextmodel.ReqContext) response.Respons
 	ctx := repo.WithRequestOrigin(c.Req.Context(), "api")
 	err := hs.pluginInstaller.Add(ctx, pluginID, dto.Version, compatOpts)
 	if err != nil {
-		var dupeErr plugins.DuplicateError
-		if errors.As(err, &dupeErr) {
+		if _, ok := errors.AsType[plugins.DuplicateError](err); ok {
 			return response.Error(http.StatusConflict, "Plugin already installed", err)
 		}
-		var clientError repo.ErrResponse4xx
-		if errors.As(err, &clientError) {
+		if clientError, ok := errors.AsType[repo.ErrResponse4xx](err); ok {
 			return response.Error(clientError.StatusCode(), clientError.Message(), err)
 		}
 		if errors.Is(err, plugins.ErrInstallCorePlugin) {
@@ -598,9 +602,9 @@ func mdFilepath(mdFilename string) (string, error) {
 	fileExt := filepath.Ext(mdFilename)
 	switch fileExt {
 	case "md":
-		return util.CleanRelativePath(mdFilename)
+		return plugins.CleanRelativePath(mdFilename)
 	case "":
-		return util.CleanRelativePath(fmt.Sprintf("%s.md", mdFilename))
+		return plugins.CleanRelativePath(fmt.Sprintf("%s.md", mdFilename))
 	default:
 		return "", ErrUnexpectedFileExtension
 	}

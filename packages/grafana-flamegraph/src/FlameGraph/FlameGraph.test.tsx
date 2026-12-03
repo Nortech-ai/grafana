@@ -1,9 +1,9 @@
 import { fireEvent, render, screen } from '@testing-library/react';
-import * as React from 'react';
+import { type ComponentProps, useRef } from 'react';
 
 import { createDataFrame } from '@grafana/data';
 
-import { ColorScheme, SelectedView } from '../types';
+import { ColorScheme, PaneView, ViewMode } from '../types';
 
 import FlameGraph from './FlameGraph';
 import { FlameGraphDataContainer } from './dataTransform';
@@ -16,14 +16,14 @@ jest.mock('react-use', () => {
   return {
     ...reactUse,
     useMeasure: () => {
-      const ref = React.useRef();
+      const ref = useRef(null);
       return [ref, { width: 1600 }];
     },
   };
 });
 
 describe('FlameGraph', () => {
-  function setup(props?: Partial<React.ComponentProps<typeof FlameGraph>>) {
+  function setup(props?: Partial<ComponentProps<typeof FlameGraph>>) {
     const flameGraphData = createDataFrame(data);
     const container = new FlameGraphDataContainer(flameGraphData, { collapsing: true });
 
@@ -43,11 +43,15 @@ describe('FlameGraph', () => {
         setRangeMax={setRangeMax}
         onItemFocused={onItemFocused}
         textAlign={'left'}
+        onTextAlignChange={jest.fn()}
         onSandwich={onSandwich}
         onFocusPillClick={onFocusPillClick}
         onSandwichPillClick={onSandwichPillClick}
         colorScheme={ColorScheme.ValueBased}
-        selectedView={SelectedView.FlameGraph}
+        onColorSchemeChange={jest.fn()}
+        isDiffMode={false}
+        viewMode={ViewMode.Single}
+        paneView={PaneView.FlameGraph}
         search={''}
         collapsedMap={container.getCollapsedMap()}
         setCollapsedMap={() => {}}
@@ -96,7 +100,8 @@ describe('FlameGraph', () => {
         expect(clickedItemData).toMatchObject({ posX: 0, posY: 0, label: 'total' });
         expect(data.length).toEqual(1101);
         expect(state).toEqual({
-          selectedView: SelectedView.FlameGraph,
+          viewMode: ViewMode.Single,
+          paneView: PaneView.FlameGraph,
           isDiff: false,
           search: '',
           collapseConfig: undefined,

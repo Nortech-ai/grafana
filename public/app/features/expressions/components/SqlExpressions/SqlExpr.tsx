@@ -1,61 +1,41 @@
 import { css, cx } from '@emotion/css';
-import { useMemo, useRef, useEffect, useState, lazy, Suspense, useCallback } from 'react';
-import { useMeasure } from 'react-use';
-import AutoSizer from 'react-virtualized-auto-sizer';
+import { useBooleanFlagValue } from '@openfeature/react-sdk';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef } from 'react';
+import { useLocalStorage, useMeasure } from 'react-use';
+import AutoSizer, { type Size } from 'react-virtualized-auto-sizer';
 
-import { SelectableValue, GrafanaTheme2 } from '@grafana/data';
+import { type GrafanaTheme2, type SelectableValue } from '@grafana/data';
 import { t, Trans } from '@grafana/i18n';
-import { SQLEditor, CompletionItemKind, LanguageDefinition, TableIdentifier } from '@grafana/plugin-ui';
+import { CompletionItemKind, type TableIdentifier } from '@grafana/plugin-ui';
 import { reportInteraction } from '@grafana/runtime';
-import { DataQuery } from '@grafana/schema/dist/esm/index';
-import { formatSQL } from '@grafana/sql';
-import { useStyles2, Stack, Button, Modal } from '@grafana/ui';
+import { useFlagSqlExpressionsColumnAutoComplete } from '@grafana/runtime/internal';
+import { type DataQuery } from '@grafana/schema';
+import { formatSQL, quoteIdentifierIfNecessary } from '@grafana/sql';
+import { Button, Stack, useStyles2 } from '@grafana/ui';
 
-import { ExpressionQueryEditorProps } from '../../ExpressionQueryEditor';
-import { SqlExpressionQuery } from '../../types';
-import { fetchSQLFields } from '../../utils/metaSqlExpr';
+import { type ExpressionQueryEditorProps } from '../../ExpressionQueryEditor';
+import { type SqlExpressionQuery } from '../../types';
+import { ALLOWED_FUNCTIONS, fetchSQLFields, type FetchSQLFieldsOptions } from '../../utils/metaSqlExpr';
+import { SQL_EXPRESSIONS_DIALECT } from '../../utils/sqlIdentifier';
 import { QueryToolbox } from '../QueryToolbox';
 
-import { getSqlCompletionProvider } from './CompletionProvider/sqlCompletionProvider';
-import { useSQLExplanations } from './GenAI/hooks/useSQLExplanations';
-import { useSQLSuggestions } from './GenAI/hooks/useSQLSuggestions';
+import { getSqlCompletionProvider as getLegacySqlCompletionProvider } from './CompletionProvider/sqlCompletionProvider';
 import { SchemaInspectorPanel } from './SchemaInspector/SchemaInspectorPanel';
-import { useSQLSchemas } from './hooks/useSQLSchemas';
+import { SqlEditor } from './SqlEditor/SqlEditor';
+import { type SqlCompletionProvider } from './SqlEditor/utils';
+import { SqlQueryActions } from './SqlQueryActions';
+import { useFunctionSignatures } from './hooks/useFunctionSignatures';
+import { type SQLSchemaField, type SQLSchemas, useSQLSchemas } from './hooks/useSQLSchemas';
 
-// Lazy load the GenAI components to avoid circular dependencies
-const GenAISQLSuggestionsButton = lazy(() =>
-  import('./GenAI/GenAISQLSuggestionsButton').then((module) => ({
-    default: module.GenAISQLSuggestionsButton,
+const SQLEditor = lazy(() =>
+  import('@grafana/plugin-ui').then((module) => ({
+    default: module.SQLEditor,
   }))
 );
 
-const GenAISQLExplainButton = lazy(() =>
-  import('./GenAI/GenAISQLExplainButton').then((module) => ({
-    default: module.GenAISQLExplainButton,
-  }))
-);
-
-const SuggestionsDrawerButton = lazy(() =>
-  import('./GenAI/SuggestionsDrawerButton').then((module) => ({
-    default: module.SuggestionsDrawerButton,
-  }))
-);
-
-const GenAISuggestionsDrawer = lazy(() =>
-  import('./GenAI/GenAISuggestionsDrawer').then((module) => ({
-    default: module.GenAISuggestionsDrawer,
-  }))
-);
-
-const GenAIExplanationDrawer = lazy(() =>
-  import('./GenAI/GenAIExplanationDrawer').then((module) => ({
-    default: module.GenAIExplanationDrawer,
-  }))
-);
-
-// Account for Monaco editor's border to prevent clipping
+// Account for the editor border to prevent clipping
 const EDITOR_BORDER_ADJUSTMENT = 2; // 1px border on top and bottom
-const EDITOR_HEIGHT = 300;
+const SCHEMA_INSPECTOR_OPEN_KEY = 'grafana.sql-expression.schema-inspector-open';
 
 export interface SqlExprProps {
   refIds: Array<SelectableValue<string>>;
@@ -70,48 +50,15 @@ export interface SqlExprProps {
 
 export const SqlExpr = ({ onChange, refIds, query, alerting = false, queries, metadata, onRunQuery }: SqlExprProps) => {
   const vars = useMemo(() => refIds.map((v) => v.value!), [refIds]);
-  const completionProvider = useMemo(
-    () =>
-      getSqlCompletionProvider({
-        getFields: (identifier: TableIdentifier) => fetchFields(identifier, queries || []),
-        refIds,
-      }),
-    [queries, refIds]
-  );
-
-  // Define the language definition for MySQL syntax highlighting and autocomplete
-  const EDITOR_LANGUAGE_DEFINITION: LanguageDefinition = {
-    id: 'mysql',
-    completionProvider,
-    formatter: formatSQL,
-  };
-
-  const initialQuery = `SELECT
-  *
-FROM
-  ${vars[0]}
-LIMIT
-  10`;
-
-  const [dimensions, setDimensions] = useState({ height: 0 });
-  const styles = useStyles2((theme) => getStyles(theme, dimensions.height || EDITOR_HEIGHT));
   const containerRef = useRef<HTMLDivElement>(null);
-  const [toolboxRef, toolboxMeasure] = useMeasure<HTMLDivElement>();
-  const [isExpanded, setIsExpanded] = useState(false);
-  const [isSchemaInspectorOpen, setIsSchemaInspectorOpen] = useState(true);
+  const interpolationScopedVars = metadata?.data?.request?.scopedVars;
+  const interpolationFilters = metadata?.data?.request?.filters;
+  const interpolationRange = metadata?.range;
+  const useCodeMirrorEditor = useBooleanFlagValue('sqlExpressionsCodeMirror', false);
+  const columnAutoCompleteEnabled = useFlagSqlExpressionsColumnAutoComplete();
 
-  const { handleApplySuggestion, handleHistoryUpdate, handleCloseDrawer, handleOpenDrawer, isDrawerOpen, suggestions } =
-    useSQLSuggestions();
-
-  const {
-    explanation,
-    handleCloseExplanation,
-    handleOpenExplanation,
-    handleExplain,
-    isExplanationOpen,
-    shouldShowViewExplanation,
-    updatePrevExpression,
-  } = useSQLExplanations(query.expression || '');
+  // Signature metadata is large, so it is loaded lazily only for the CodeMirror path.
+  const functionSignatures = useFunctionSignatures(useCodeMirrorEditor);
 
   const {
     schemas,
@@ -121,9 +68,107 @@ LIMIT
     refetch: refetchSchemas,
   } = useSQLSchemas({
     queries,
-    enabled: isSchemaInspectorOpen,
-    timeRange: metadata?.range,
+    enabled: true,
+    timeRange: interpolationRange,
+    scopedVars: interpolationScopedVars,
+    filters: interpolationFilters,
   });
+
+  const completionProvider = useMemo<SqlCompletionProvider>(
+    () => ({
+      tables: () =>
+        refIds.map((refId) => {
+          const name = refId.value || refId.label || '';
+
+          return {
+            label: refId.label || refId.value || '',
+            // Quote names that need it (e.g. spaces) so the inserted FROM clause parses and runs on the MySQL backend.
+            insertText: quoteIdentifierIfNecessary(name, SQL_EXPRESSIONS_DIALECT),
+            kind: 'table',
+            boost: 99,
+          };
+        }),
+      columns: async ({ table }) => {
+        if (!columnAutoCompleteEnabled) {
+          return [];
+        }
+
+        // Share Schema Inspector's source of truth: it reflects SQL-converted columns and includes hidden queries.
+        // Mirror its loading/error states too, since the hook keeps the previous schemas during a refetch.
+        if (isSchemasFeatureEnabled) {
+          if (schemasLoading || schemasError || !table || !schemas) {
+            return [];
+          }
+          const tableSchema = findTableSchema(schemas.sqlSchemas, table);
+          return tableSchema?.error ? [] : toSchemaColumnCompletions(tableSchema?.columns);
+        }
+
+        try {
+          return await fetchFields(table, queries || [], {
+            range: interpolationRange,
+            scopedVars: interpolationScopedVars,
+            filters: interpolationFilters,
+          });
+        } catch {
+          return [];
+        }
+      },
+      functions: () =>
+        ALLOWED_FUNCTIONS.map((func) => ({
+          label: func,
+          insertText: func,
+          kind: 'function',
+        })),
+    }),
+    [
+      columnAutoCompleteEnabled,
+      interpolationFilters,
+      interpolationRange,
+      interpolationScopedVars,
+      isSchemasFeatureEnabled,
+      queries,
+      refIds,
+      schemas,
+      schemasError,
+      schemasLoading,
+    ]
+  );
+
+  const legacyCompletionProvider = useMemo(
+    () =>
+      getLegacySqlCompletionProvider({
+        getFields: (identifier: TableIdentifier) =>
+          fetchLegacyFields(identifier, queries || [], {
+            range: interpolationRange,
+            scopedVars: interpolationScopedVars,
+            filters: interpolationFilters,
+          }),
+        refIds,
+        columnAutoCompleteEnabled,
+      }),
+    [columnAutoCompleteEnabled, interpolationFilters, interpolationRange, interpolationScopedVars, queries, refIds]
+  );
+
+  // Define the language definition for MySQL syntax highlighting and autocomplete
+  const EDITOR_LANGUAGE_DEFINITION = {
+    id: 'mysql',
+    completionProvider: legacyCompletionProvider,
+    formatter: formatSQL,
+  };
+
+  // Quote the seeded table name so refIds with spaces or special characters produce a runnable query.
+  const initialTable = quoteIdentifierIfNecessary(vars[0] || 'table name', SQL_EXPRESSIONS_DIALECT);
+  const initialQuery = `SELECT
+  *
+FROM
+  ${initialTable}
+LIMIT
+  10`;
+
+  const [toolboxRef, toolboxMeasure] = useMeasure<HTMLDivElement>();
+  const [isSchemaInspectorOpen = true, setIsSchemaInspectorOpen] = useLocalStorage(SCHEMA_INSPECTOR_OPEN_KEY, true);
+
+  const styles = useStyles2((theme) => getStyles(theme));
 
   const queryContext = useMemo(
     () => ({
@@ -140,7 +185,6 @@ LIMIT
         ? metadata?.data?.request?.endTime - metadata?.data?.request?.startTime
         : -1,
       numberOfQueries: metadata?.data?.request?.targets?.length ?? 0,
-      seriesData: metadata?.data?.series,
     }),
     [alerting, metadata]
   );
@@ -170,12 +214,6 @@ LIMIT
       expression,
       format: alerting ? 'alerting' : undefined,
     });
-    updatePrevExpression(expression);
-  };
-
-  const onApplySuggestion = (suggestion: string) => {
-    onEditorChange(suggestion);
-    handleApplySuggestion(suggestion);
   };
 
   const executeQuery = useCallback(() => {
@@ -189,30 +227,12 @@ LIMIT
       onRunQuery();
     }
 
-    // Refetch schemas when query is run (only if inspector is open)
-    if (isSchemaInspectorOpen) {
-      refetchSchemas();
-    }
-  }, [onRunQuery, refetchSchemas, isSchemaInspectorOpen]);
+    refetchSchemas();
+  }, [onRunQuery, refetchSchemas]);
 
-  // Set up resize observer to handle container resizing
+  // Call the onChange method once so we have access to the initial query in consuming components
+  // But only if expression is empty
   useEffect(() => {
-    if (!containerRef.current) {
-      return;
-    }
-
-    const resizeObserver = new ResizeObserver((entries) => {
-      const { height } = entries[0].contentRect;
-      setDimensions({ height });
-    });
-
-    resizeObserver.observe(containerRef.current);
-    return () => resizeObserver.disconnect();
-  }, []);
-
-  useEffect(() => {
-    // Call the onChange method once so we have access to the initial query in consuming components
-    // But only if expression is empty
     if (!query.expression) {
       onEditorChange(initialQuery);
     }
@@ -224,8 +244,12 @@ LIMIT
     const handleKeyDown = (event: KeyboardEvent) => {
       const isMac = navigator.userAgent.includes('Mac');
       const isCmdOrCtrl = isMac ? event.metaKey : event.ctrlKey;
+      const target = event.target;
 
-      if (isCmdOrCtrl && event.key === 'Enter') {
+      // Only handle the shortcut when it originates inside this editor. The listener is on document at
+      // capture phase (to win the shortcut over the inner code editor), so without this guard every mounted
+      // instance would fire and it would steal cmd/ctrl+enter from other editors on the page.
+      if (isCmdOrCtrl && event.key === 'Enter' && target instanceof Node && containerRef.current?.contains(target)) {
         event.preventDefault();
         event.stopPropagation();
         executeQuery();
@@ -236,168 +260,107 @@ LIMIT
     return () => document.removeEventListener('keydown', handleKeyDown, true);
   }, [executeQuery]);
 
-  const renderToolbox = (formatQuery: () => void) => (
-    <div ref={toolboxRef}>
-      <QueryToolbox query={query} onFormatCode={formatQuery} onExpand={setIsExpanded} isExpanded={isExpanded} />
-    </div>
-  );
-
-  const renderSQLButtons = () => (
-    <div className={styles.sqlButtons}>
-      <Stack direction="row" gap={1} alignItems="center" justifyContent="end">
-        {isSchemasFeatureEnabled && !isSchemaInspectorOpen && (
-          <Button
-            icon="table-expand-all"
-            onClick={() => setIsSchemaInspectorOpen(true)}
-            size="sm"
-            variant="secondary"
-            fill="outline"
-          >
-            <Trans i18nKey="expressions.sql-schema.inspect-button">Inspect schema</Trans>
-          </Button>
-        )}
-        <Button icon="play" onClick={executeQuery} size="sm">
-          {t('expressions.sql-expr.button-run-query', 'Run query')}
+  const renderButtons = () => (
+    <Stack direction="row" alignItems="center" justifyContent="space-between" wrap>
+      <SqlQueryActions
+        executeQuery={executeQuery}
+        currentQuery={query.expression || ''}
+        queryContext={queryContext}
+        refIds={vars}
+        initialQuery={initialQuery}
+        errorContext={errorContext}
+        schemas={schemas?.sqlSchemas ?? null}
+      />
+      {isSchemasFeatureEnabled && (
+        <Button
+          icon={isSchemaInspectorOpen ? 'eye' : 'eye-slash'}
+          onClick={() => setIsSchemaInspectorOpen(!isSchemaInspectorOpen)}
+          size="sm"
+          variant="secondary"
+          fill="outline"
+        >
+          <Trans i18nKey="expressions.sql-schema.schema-inspector">Schema inspector</Trans>
         </Button>
-        <Suspense fallback={null}>
-          {shouldShowViewExplanation ? (
-            <Button
-              fill="outline"
-              icon="gf-movepane-right"
-              onClick={handleOpenExplanation}
-              size="sm"
-              variant="secondary"
-            >
-              <Trans i18nKey="sql-expressions.view-explanation">View explanation</Trans>
-            </Button>
-          ) : (
-            <GenAISQLExplainButton
-              currentQuery={query.expression || ''}
-              onExplain={handleExplain}
-              queryContext={queryContext}
-              refIds={vars}
-              // schemas={schemas} // Will be added when schema extraction is implemented
-            />
-          )}
-        </Suspense>
-        <Suspense fallback={null}>
-          <GenAISQLSuggestionsButton
-            currentQuery={query.expression || ''}
-            initialQuery={initialQuery}
-            onGenerate={() => {}} // Noop - history is managed via onHistoryUpdate
-            onHistoryUpdate={handleHistoryUpdate}
-            queryContext={queryContext}
-            refIds={vars}
-            errorContext={errorContext} // Will be added when error tracking is implemented
-            // schemas={schemas} // Will be added when schema extraction is implemented
-          />
-        </Suspense>
-      </Stack>
-      {suggestions.length > 0 && (
-        <Suspense fallback={null}>
-          <SuggestionsDrawerButton handleOpenDrawer={handleOpenDrawer} suggestions={suggestions} />
-        </Suspense>
       )}
+    </Stack>
+  );
+
+  const renderQueryToolbox = ({ formatQuery }: { formatQuery: () => void }) => (
+    <div ref={toolboxRef}>
+      <QueryToolbox query={query} onFormatCode={formatQuery} />
     </div>
   );
 
-  const renderSQLEditor = (width?: number, height?: number) => (
-    <>
-      <div className={styles.sqlContainer}>
-        {renderSQLButtons()}
-        <div
-          className={cx(styles.contentContainer, {
-            [styles.contentContainerWithSchema]: isSchemaInspectorOpen && isSchemasFeatureEnabled,
-          })}
-        >
-          <div ref={containerRef} className={styles.editorContainer}>
-            <SQLEditor
-              query={query.expression || initialQuery}
-              onChange={onEditorChange}
-              width={width}
-              height={height ?? dimensions.height - EDITOR_BORDER_ADJUSTMENT - toolboxMeasure.height}
-              language={EDITOR_LANGUAGE_DEFINITION}
-            >
-              {({ formatQuery }) => renderToolbox(formatQuery)}
-            </SQLEditor>
-          </div>
-          {isSchemaInspectorOpen && isSchemasFeatureEnabled && (
-            <div className={`${styles.schemaInspector} ${isSchemaInspectorOpen ? styles.schemaInspectorOpen : ''}`}>
-              <SchemaInspectorPanel
-                schemas={schemas?.sqlSchemas ?? null}
-                loading={schemasLoading}
-                error={schemasError}
-                onClose={() => setIsSchemaInspectorOpen(false)}
-              />
-            </div>
-          )}
-        </div>
-      </div>
-      <Suspense fallback={null}>
-        <GenAISuggestionsDrawer
-          isOpen={isDrawerOpen}
-          onApplySuggestion={onApplySuggestion}
-          onClose={handleCloseDrawer}
-          suggestions={suggestions}
-        />
-      </Suspense>
-      <Suspense fallback={null}>
-        <GenAIExplanationDrawer isOpen={isExplanationOpen} onClose={handleCloseExplanation} explanation={explanation} />
-      </Suspense>
-    </>
-  );
+  const renderMainContent = () => (
+    <div
+      className={cx(styles.contentContainer, {
+        [styles.contentContainerWithSchema]: isSchemaInspectorOpen && isSchemasFeatureEnabled,
+      })}
+    >
+      <div className={styles.editorContainer}>
+        <AutoSizer>
+          {({ width, height }: Size) => {
+            const editorHeight = height - EDITOR_BORDER_ADJUSTMENT - toolboxMeasure.height;
 
-  const renderStandaloneEditor = () => (
-    <AutoSizer>
-      {({ width, height }) => (
-        <SQLEditor
-          query={query.expression || initialQuery}
-          onChange={onEditorChange}
-          width={width}
-          height={height ? height - EDITOR_BORDER_ADJUSTMENT - toolboxMeasure.height : undefined}
-          language={EDITOR_LANGUAGE_DEFINITION}
-        >
-          {({ formatQuery }) => renderToolbox(formatQuery)}
-        </SQLEditor>
+            return useCodeMirrorEditor ? (
+              <div style={{ width }}>
+                <SqlEditor
+                  value={query.expression ?? initialQuery}
+                  onChange={onEditorChange}
+                  completionProvider={completionProvider}
+                  functionSignatures={functionSignatures}
+                  formatter={formatSQL}
+                  height={editorHeight}
+                  ariaLabel={t('expressions.sql-expression.editor.aria-label', 'SQL expression editor')}
+                >
+                  {renderQueryToolbox}
+                </SqlEditor>
+              </div>
+            ) : (
+              <Suspense fallback={null}>
+                <SQLEditor
+                  query={query.expression ?? initialQuery}
+                  onChange={onEditorChange}
+                  language={EDITOR_LANGUAGE_DEFINITION}
+                  width={width}
+                  height={editorHeight}
+                >
+                  {renderQueryToolbox}
+                </SQLEditor>
+              </Suspense>
+            );
+          }}
+        </AutoSizer>
+      </div>
+      {isSchemaInspectorOpen && isSchemasFeatureEnabled && (
+        <div className={styles.schemaInspector}>
+          <SchemaInspectorPanel schemas={schemas?.sqlSchemas ?? null} loading={schemasLoading} error={schemasError} />
+        </div>
       )}
-    </AutoSizer>
+    </div>
   );
 
   return (
-    <>
-      {renderSQLEditor()}
-      {isExpanded && (
-        <Modal
-          title={t('expressions.sql-expr.modal-title', 'SQL Editor')}
-          closeOnBackdropClick={false}
-          closeOnEscape={false}
-          className={styles.modal}
-          contentClassName={styles.modalContent}
-          isOpen={isExpanded}
-          onDismiss={() => setIsExpanded(false)}
-        >
-          {renderStandaloneEditor()}
-        </Modal>
-      )}
-    </>
+    <div className={styles.mainContainer} data-testid="sql-expression-editor" ref={containerRef}>
+      <Stack direction="column" gap={1}>
+        {renderButtons()}
+        {renderMainContent()}
+      </Stack>
+    </div>
   );
 };
 
-const getStyles = (theme: GrafanaTheme2, editorHeight: number) => ({
-  sqlContainer: css({
-    display: 'grid',
-    gap: theme.spacing(1),
-    gridTemplateRows: 'auto 1fr',
-    gridTemplateAreas: `
-      "buttons"
-      "content"
-    `,
+const getStyles = (theme: GrafanaTheme2) => ({
+  mainContainer: css({
+    marginTop: theme.spacing(0.5),
   }),
-
   contentContainer: css({
-    gridArea: 'content',
+    minHeight: '250px',
+    height: '100%',
+    resize: 'vertical',
+    overflow: 'hidden',
+
     display: 'grid',
-    gap: theme.spacing(1),
     gridTemplateColumns: '1fr 0fr',
     gridTemplateAreas: '"editor schema"',
     [theme.transitions.handleMotion('no-preference')]: {
@@ -408,70 +371,49 @@ const getStyles = (theme: GrafanaTheme2, editorHeight: number) => ({
   }),
   contentContainerWithSchema: css({
     gridTemplateColumns: '1fr 1fr',
+    gap: theme.spacing(1),
   }),
   editorContainer: css({
     gridArea: 'editor',
-    height: editorHeight, // Use dynamic height from ResizeObserver
-    resize: 'vertical',
-    overflow: 'auto',
-    minHeight: '100px',
-  }),
-  modal: css({
-    width: '95vw',
-    height: '95vh',
-  }),
-  modalContent: css({
     height: '100%',
-    paddingTop: 0,
-  }),
-  // This is NOT ideal. The alternative is to expose SQL buttons as a separate component,
-  // Then consume them in ExpressionQueryEditor. This requires a lot of refactoring and
-  // can be prioritized later.
-  sqlButtons: css({
-    gridArea: 'buttons',
-    justifySelf: 'end',
-    transform: `translateY(${theme.spacing(-4)})`,
-    marginBottom: theme.spacing(-4), // Prevent affecting editor position
-    zIndex: 10, // Ensure buttons appear above other elements
-    position: 'relative', // Required for z-index to work
-    display: 'flex',
-    alignItems: 'center',
-    gap: theme.spacing(1),
+    width: '100%',
+    overflow: 'auto',
   }),
   schemaInspector: css({
     gridArea: 'schema',
-    height: editorHeight,
+    height: '100%',
     overflow: 'hidden',
     minWidth: 0,
-  }),
-  schemaInspectorOpen: css({
     border: `1px solid ${theme.colors.border.weak}`,
     borderRadius: theme.shape.radius.default,
-  }),
-  schemaFields: css({
-    display: 'flex',
-    flexWrap: 'wrap',
-    gap: theme.spacing(1),
-    padding: theme.spacing(1),
-    maxHeight: '120px',
-    overflowY: 'auto',
-  }),
-  fieldItem: css({
-    display: 'flex',
-    alignItems: 'center',
-    gap: theme.spacing(0.5),
-    padding: theme.spacing(1),
-    backgroundColor: theme.colors.background.secondary,
-    borderRadius: theme.shape.radius.default,
-    border: `1px solid ${theme.colors.border.weak}`,
-    fontSize: theme.typography.bodySmall.fontSize,
-  }),
-  responseContainer: css({
-    padding: theme.spacing(2),
   }),
 });
 
-async function fetchFields(identifier: TableIdentifier, queries: DataQuery[]) {
-  const fields = await fetchSQLFields({ table: identifier.table }, queries);
-  return fields.map((t) => ({ name: t.name, completion: t.value, kind: CompletionItemKind.Field }));
+// SQL expression tables resolve case-insensitively on the backend, so `FROM a` reads refId `A`.
+function findTableSchema(sqlSchemas: SQLSchemas, table: string) {
+  const refId = Object.keys(sqlSchemas).find((key) => key.toLowerCase() === table.toLowerCase());
+  return refId === undefined ? undefined : sqlSchemas[refId];
+}
+
+function toSchemaColumnCompletions(columns: SQLSchemaField[] | null | undefined) {
+  return (columns ?? []).map(({ name }) => ({
+    label: name,
+    insertText: quoteIdentifierIfNecessary(name, SQL_EXPRESSIONS_DIALECT),
+    kind: 'column' as const,
+    boost: 50,
+  }));
+}
+
+async function fetchFields(table: string | undefined, queries: DataQuery[], options: FetchSQLFieldsOptions = {}) {
+  const fields = await fetchSQLFields({ table }, queries, options);
+  return fields.map((field) => ({ label: field.name, insertText: field.value, kind: 'column' as const, boost: 50 }));
+}
+
+async function fetchLegacyFields(
+  identifier: TableIdentifier,
+  queries: DataQuery[],
+  options: FetchSQLFieldsOptions = {}
+) {
+  const fields = await fetchSQLFields({ table: identifier.table }, queries, options);
+  return fields.map((field) => ({ name: field.name, completion: field.value, kind: CompletionItemKind.Field }));
 }

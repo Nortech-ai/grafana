@@ -4,16 +4,15 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/grafana/alerting/definition"
-
-	"github.com/grafana/grafana/pkg/services/ngalert/api/tooling/definitions"
 	"github.com/grafana/grafana/pkg/services/ngalert/models"
+	v1 "github.com/grafana/grafana/pkg/services/ngalert/notifier/legacy_storage/v1"
+	"github.com/grafana/grafana/pkg/services/ngalert/notifier/merge"
 )
 
 type ImportedConfigRevision struct {
+	identifier     string
 	rev            *ConfigRevision
-	opts           definition.MergeOpts
-	importedConfig *definition.PostableApiAlertingConfig
+	importedConfig *v1.ExtraAlertmanagerConfig
 }
 
 func (rev *ConfigRevision) Imported() (ImportedConfigRevision, error) {
@@ -25,20 +24,12 @@ func (rev *ConfigRevision) Imported() (ImportedConfigRevision, error) {
 	}
 	// support only one config for now
 	mimirCfg := rev.Config.ExtraConfigs[0]
-	opts := definition.MergeOpts{
-		DedupSuffix:     mimirCfg.Identifier,
-		SubtreeMatchers: mimirCfg.MergeMatchers,
-	}
-	if err := opts.Validate(); err != nil {
-		return result, fmt.Errorf("invalid merge options: %w", err)
-	}
-
+	result.identifier = mimirCfg.Identifier
 	mcfg, err := mimirCfg.GetAlertmanagerConfig()
 	if err != nil {
 		return result, fmt.Errorf("failed to get mimir alertmanager config: %w", err)
 	}
 	result.importedConfig = &mcfg
-	result.opts = opts
 	return result, nil
 }
 
@@ -46,26 +37,66 @@ func (e ImportedConfigRevision) GetReceivers(uids []string) ([]*models.Receiver,
 	if e.importedConfig == nil {
 		return nil, nil
 	}
-	original := e.rev.Config.AlertmanagerConfig.GetReceivers()
-	merged, _ := definition.MergeReceivers(original, e.importedConfig.GetReceivers(), e.opts.DedupSuffix)
+	imported, err := e.importedConfig.ToGrafanaReceivers()
+	if err != nil {
+		return nil, err
+	}
+	merged, _, added := merge.Receivers(e.rev.Config.Receivers, imported, e.identifier)
 
 	capacity := len(uids)
 	if capacity == 0 {
-		capacity = len(e.importedConfig.Receivers)
+		capacity = len(added)
 	}
 	result := make([]*models.Receiver, 0, capacity)
-	// merged config contains all receivers from both. We only want the ones from the staged config. However, we need to rename them if necessary.
-	for _, r := range merged[len(original):] {
-		uid := NameToUid(r.Name)
-		if len(uids) > 0 && !slices.Contains(uids, uid) {
+	// added contains only the UIDs of the receivers from the staged config, renamed if necessary.
+	for _, uid := range added {
+		if len(uids) > 0 && !slices.Contains(uids, string(uid)) {
 			continue
 		}
-		recv, err := PostableApiReceiverToReceiver(r, models.ProvenanceConvertedPrometheus, models.ResourceOriginImported)
+		r, ok := merged[uid]
+		if !ok {
+			continue
+		}
+		recv, err := PostableApiReceiverToReceiver(r, models.ResourceOriginImported)
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert receiver %q: %w", r.Name, err)
 		}
+
+		recv.Provenance = models.ProvenanceConvertedPrometheus
 		result = append(result, recv)
 	}
+	return result, nil
+}
+
+func (e ImportedConfigRevision) GetTimeIntervals() ([]v1.TimeInterval, error) {
+	if e.importedConfig == nil {
+		return nil, nil
+	}
+
+	// Get original imported intervals (before deduplication)
+	imported := e.importedConfig.ToGrafanaTimeIntervals()
+	if len(imported) == 0 {
+		return nil, nil
+	}
+
+	// Merge to get the renames map (only renamed if name collision occurs)
+	timeIntervals, _, added := merge.TimeIntervals(
+		e.rev.Config.TimeIntervals,
+		imported,
+		e.identifier,
+	)
+
+	result := make([]v1.TimeInterval, 0, len(added))
+	for _, uid := range added {
+		ti, ok := timeIntervals[uid]
+		if !ok {
+			continue
+		}
+
+		ti.Provenance = models.ProvenanceConvertedPrometheus
+		result = append(result, ti)
+	}
+
 	return result, nil
 }
 
@@ -75,8 +106,8 @@ func (e ImportedConfigRevision) ReceiverUseByName() map[string]int {
 		return nil
 	}
 	m := make(map[string]int)
-	receiverUseCounts([]*definitions.Route{e.importedConfig.Route}, m)
-	_, renames := definition.MergeReceivers(e.rev.Config.AlertmanagerConfig.GetReceivers(), e.importedConfig.GetReceivers(), e.opts.DedupSuffix)
+	receiverUseCounts([]*v1.Route{e.importedConfig.ToGrafanaRoute()}, m)
+	_, renames, _ := merge.Receivers(e.rev.Config.Receivers, e.importedConfig.ReceiverNameStubs(), e.identifier)
 	for original, renamed := range renames {
 		if cnt, ok := m[original]; ok {
 			delete(m, original)
@@ -84,4 +115,48 @@ func (e ImportedConfigRevision) ReceiverUseByName() map[string]int {
 		}
 	}
 	return m
+}
+
+func (e ImportedConfigRevision) GetManagedRoute() (*v1.ManagedRoute, error) {
+	if e.importedConfig == nil {
+		return nil, nil
+	}
+
+	route := e.importedConfig.ToGrafanaRoute()
+
+	renamed := merge.DeduplicateResources(*e.rev.Config, *e.importedConfig, e.identifier)
+
+	merge.RenameResourceUsagesInRoutes([]*v1.Route{route}, renamed)
+
+	mr := v1.NewManagedRoute(e.identifier, route)
+	mr.Provenance = models.ProvenanceConvertedPrometheus
+	mr.Origin = models.ResourceOriginImported
+	return mr, nil
+}
+
+func (e ImportedConfigRevision) GetInhibitRules() (map[v1.ResourceUID]v1.InhibitionRule, error) {
+	if e.importedConfig == nil {
+		return nil, nil
+	}
+
+	importedRules := e.importedConfig.InhibitRules
+	if len(importedRules) == 0 {
+		return nil, nil
+	}
+
+	// provide the existing inhibition rules from the config so the merged resources names are stable
+	merged, addedUIOs, err := merge.MergeInhibitionRules(e.rev.Config.InhibitionRules, importedRules, e.identifier)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[v1.ResourceUID]v1.InhibitionRule, len(addedUIOs))
+	for _, uio := range addedUIOs {
+		m, ok := merged[v1.ResourceUID(uio)]
+		if !ok {
+			continue
+		}
+		m.Provenance = models.ProvenanceConvertedPrometheus
+		result[v1.ResourceUID(uio)] = m
+	}
+	return result, nil
 }

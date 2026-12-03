@@ -1,4 +1,6 @@
-#!/bin/bash -e
+#!/bin/sh
+
+set -e
 
 PERMISSIONS_OK=0
 
@@ -21,20 +23,28 @@ if [ $PERMISSIONS_OK -eq 1 ]; then
     echo "You may have issues with file permissions, more information here: http://docs.grafana.org/installation/docker/#migrate-to-v51-or-later"
 fi
 
+if [ ! -d "$GF_PATHS_PLUGINS" ]; then
+    mkdir "$GF_PATHS_PLUGINS"
+fi
+
 if [ ! -z ${GF_AWS_PROFILES+x} ]; then
-    > "$GF_PATHS_HOME/.aws/credentials"
+    :> "$GF_PATHS_HOME/.aws/credentials"
 
     for profile in ${GF_AWS_PROFILES}; do
         access_key_varname="GF_AWS_${profile}_ACCESS_KEY_ID"
         secret_key_varname="GF_AWS_${profile}_SECRET_ACCESS_KEY"
         region_varname="GF_AWS_${profile}_REGION"
 
-        if [ ! -z "${!access_key_varname}" -a ! -z "${!secret_key_varname}" ]; then
+        access_key="$(printenv "$access_key_varname")" || access_key=""
+        secret_key="$(printenv "$secret_key_varname")" || secret_key=""
+        if [ ! -z "${access_key}" ] && [ ! -z "${secret_key}" ]; then
             echo "[${profile}]" >> "$GF_PATHS_HOME/.aws/credentials"
-            echo "aws_access_key_id = ${!access_key_varname}" >> "$GF_PATHS_HOME/.aws/credentials"
-            echo "aws_secret_access_key = ${!secret_key_varname}" >> "$GF_PATHS_HOME/.aws/credentials"
-            if [ ! -z "${!region_varname}" ]; then
-                echo "region = ${!region_varname}" >> "$GF_PATHS_HOME/.aws/credentials"
+            echo "aws_access_key_id = ${access_key}" >> "$GF_PATHS_HOME/.aws/credentials"
+            echo "aws_secret_access_key = ${secret_key}" >> "$GF_PATHS_HOME/.aws/credentials"
+
+            region="$(printenv "$region_varname")" || region=""
+            if [ ! -z "${region}" ]; then
+                echo "region = ${region}" >> "$GF_PATHS_HOME/.aws/credentials"
             fi
         fi
     done
@@ -47,22 +57,20 @@ fi
 # This can be used to carry in Docker secrets.
 for VAR_NAME in $(env | grep '^GF_[^=]\+__FILE=.\+' | sed -r "s/([^=]*)__FILE=.*/\1/g"); do
     VAR_NAME_FILE="$VAR_NAME"__FILE
-    if [ "${!VAR_NAME}" ]; then
+    VAR="$(printenv "$VAR_NAME")" || VAR=""
+    if [ "${VAR}" ]; then
         echo >&2 "ERROR: Both $VAR_NAME and $VAR_NAME_FILE are set (but are exclusive)"
         exit 1
     fi
-    echo "Getting secret $VAR_NAME from ${!VAR_NAME_FILE}"
-    export "$VAR_NAME"="$(< "${!VAR_NAME_FILE}")"
+    FILE="$(printenv "$VAR_NAME_FILE")" || FILE=""
+    echo "Getting secret $VAR_NAME from ${FILE}"
+    export "$VAR_NAME"="$(cat "${FILE}")"
     unset "$VAR_NAME_FILE"
 done
 
 export HOME="$GF_PATHS_HOME"
 
-GF_PATHS_PLUGINS=${GF_PATHS_PLUGINS} \
-GF_INSTALL_PLUGINS=${GF_INSTALL_PLUGINS} \
-NORTECH_PLUGINS=${NORTECH_PLUGINS} \
-NORTECH_GITHUB_TOKEN=${NORTECH_GITHUB_TOKEN} \
-/install-plugins.sh
+/install-plugins.sh --startup
 
 exec grafana server                                         \
   --homepath="$GF_PATHS_HOME"                               \

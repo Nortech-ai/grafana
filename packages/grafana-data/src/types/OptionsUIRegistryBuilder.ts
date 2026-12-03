@@ -1,25 +1,27 @@
-import { ComponentType } from 'react';
+import { type ComponentType } from 'react';
 
 import {
-  NumberFieldConfigSettings,
-  SelectFieldConfigSettings,
-  SliderFieldConfigSettings,
-  StringFieldConfigSettings,
+  type NumberFieldConfigSettings,
+  type SelectFieldConfigSettings,
+  type SliderFieldConfigSettings,
+  type StringFieldConfigSettings,
 } from '../field/overrides/processors';
-import { RegistryItem, Registry } from '../utils/Registry';
+import { type RegistryItem, Registry } from '../utils/Registry';
 
-import { OptionEditorConfig } from './options';
+import { type OptionEditorConfig } from './options';
 
 /**
  * Option editor registry item
  */
-export interface OptionsEditorItem<TOptions, TSettings, TEditorProps, TValue>
+export interface OptionsEditorItem<TOptions, TSettings, TEditorProps, TValue, TContextOptions = unknown>
   extends RegistryItem,
-    OptionEditorConfig<TOptions, TSettings, TValue> {
+    OptionEditorConfig<TOptions, TSettings, TValue, TContextOptions> {
   /**
    * React component used to edit the options property
    */
   editor: ComponentType<TEditorProps>;
+
+  useFieldset?: boolean;
 
   /*
    * @param value
@@ -33,7 +35,8 @@ export interface OptionsEditorItem<TOptions, TSettings, TEditorProps, TValue>
 interface OptionsUIRegistryBuilderAPI<
   TOptions,
   TEditorProps,
-  T extends OptionsEditorItem<TOptions, any, TEditorProps, any>,
+  T extends OptionsEditorItem<TOptions, any, TEditorProps, any, TContextOptions>,
+  TContextOptions = unknown,
 > {
   addNumberInput?<TSettings extends NumberFieldConfigSettings = NumberFieldConfigSettings>(
     config: OptionEditorConfig<TOptions, TSettings, number>
@@ -69,7 +72,9 @@ interface OptionsUIRegistryBuilderAPI<
    * Enables custom editor definition
    * @param config
    */
-  addCustomEditor<TSettings, TValue>(config: OptionsEditorItem<TOptions, TSettings, TEditorProps, TValue>): this;
+  addCustomEditor<TSettings, TValue>(
+    config: OptionsEditorItem<TOptions, TSettings, TEditorProps, TValue, TContextOptions>
+  ): this;
 
   /**
    * Returns registry of option editors
@@ -80,12 +85,15 @@ interface OptionsUIRegistryBuilderAPI<
 export abstract class OptionsUIRegistryBuilder<
   TOptions,
   TEditorProps,
-  T extends OptionsEditorItem<TOptions, any, TEditorProps, any>,
-> implements OptionsUIRegistryBuilderAPI<TOptions, TEditorProps, T>
+  T extends OptionsEditorItem<TOptions, any, TEditorProps, any, TContextOptions>,
+  TContextOptions = unknown,
+> implements OptionsUIRegistryBuilderAPI<TOptions, TEditorProps, T, TContextOptions>
 {
   private properties: T[] = [];
 
-  addCustomEditor<TSettings, TValue>(config: T & OptionsEditorItem<TOptions, TSettings, TEditorProps, TValue>): this {
+  addCustomEditor<TSettings, TValue>(
+    config: T & OptionsEditorItem<TOptions, TSettings, TEditorProps, TValue, TContextOptions>
+  ): this {
     this.properties.push(config);
     return this;
   }

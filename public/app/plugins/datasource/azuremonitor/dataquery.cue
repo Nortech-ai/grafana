@@ -54,6 +54,10 @@ composableKinds: DataQuery: {
 					region?: string
 					// Custom namespace used in template variable queries
 					customNamespace?: string
+					// Metric name used in template variable queries
+					metricName?: string
+					// Dimension used in template variable queries
+					dimension?: string
 					// Azure Monitor query type.
 					// queryType: #AzureQueryType
 
@@ -67,7 +71,7 @@ composableKinds: DataQuery: {
 				} @cuetsy(kind="interface") @grafana(TSVeneer="type")
 
 				// Defines the supported queryTypes. GrafanaTemplateVariableFn is deprecated
-				#AzureQueryType: "Azure Monitor" | "Azure Log Analytics" | "Azure Resource Graph" | "Azure Traces" | "Azure Subscriptions" | "Azure Resource Groups" | "Azure Namespaces" | "Azure Resource Names" | "Azure Metric Names" | "Azure Workspaces" | "Azure Regions" | "Grafana Template Variable Function" | "traceql" | "Azure Custom Namespaces" | "Azure Custom Metric Names" @cuetsy(kind="enum", memberNames="AzureMonitor|LogAnalytics|AzureResourceGraph|AzureTraces|SubscriptionsQuery|ResourceGroupsQuery|NamespacesQuery|ResourceNamesQuery|MetricNamesQuery|WorkspacesQuery|LocationsQuery|GrafanaTemplateVariableFn|TraceExemplar|CustomNamespacesQuery|CustomMetricNamesQuery")
+				#AzureQueryType: "Azure Monitor" | "Azure Log Analytics" | "Azure Resource Graph" | "Azure Traces" | "Azure Subscriptions" | "Azure Resource Groups" | "Azure Namespaces" | "Azure Resource Names" | "Azure Metric Names" | "Azure Dimensions" | "Azure Dimension Values" | "Azure Workspaces" | "Azure Regions" | "Grafana Template Variable Function" | "traceql" | "Azure Custom Namespaces" | "Azure Custom Metric Names" @cuetsy(kind="enum", memberNames="AzureMonitor|LogAnalytics|AzureResourceGraph|AzureTraces|SubscriptionsQuery|ResourceGroupsQuery|NamespacesQuery|ResourceNamesQuery|MetricNamesQuery|DimensionsQuery|DimensionValuesQuery|WorkspacesQuery|LocationsQuery|GrafanaTemplateVariableFn|TraceExemplar|CustomNamespacesQuery|CustomMetricNamesQuery")
 
 				#AzureMetricQuery: {
 					// Array of resource URIs to be queried.
@@ -131,6 +135,8 @@ composableKinds: DataQuery: {
 					timeColumn?: string
 					// If set to true the query will be run as a basic logs query
 					basicLogsQuery?: bool
+					// Discriminates which Logs tier the query targets: "Basic" or "Auxiliary". Both tiers share the /search endpoint (gated by basicLogsQuery). When basicLogsQuery is true and logTier is unset, the query is treated as Basic for back-compat with dashboards saved before Auxiliary support was added.
+					logTier?: "Basic" | "Auxiliary"
 					// Workspace ID. This was removed in Grafana 8, but remains for backwards compat.
 					workspace?: string
 					// Denotes if logs query editor is in builder mode
@@ -172,10 +178,10 @@ composableKinds: DataQuery: {
 				#ResultFormat:   "table" | "time_series" | "trace" | "logs" @cuetsy(kind="enum", memberNames="Table|TimeSeries|Trace|Logs")
 				#LogsEditorMode: "builder" | "raw"                          @cuetsy(kind="enum", memberNames="Builder|Raw")
 
-				#BuilderQueryEditorExpressionType: "property" | "operator" | "reduce" | "function_parameter" | "group_by" | "or" | "and" | "order_by" @cuetsy(kind="enum", memberNames:"Property|Operator|Reduce|FunctionParameter|GroupBy|Or|And|OrderBy")
-				#BuilderQueryEditorPropertyType:   "number" | "string" | "boolean" | "datetime" | "time_span" | "function" | "interval"               @cuetsy(kind="enum", memberNames:"Number|String|Boolean|Datetime|TimeSpan|Function|Interval")
-				#BuilderQueryEditorOrderByOptions: "asc" | "desc"                                                                                     @cuetsy(kind="enum", memberNames:"Asc|Desc")
-				#BuilderQueryEditorReduceParameterTypes: "generic" | "numeric"                                                                                     @cuetsy(kind="enum", memberNames:"Asc|Desc")
+				#BuilderQueryEditorExpressionType:       "property" | "operator" | "reduce" | "function_parameter" | "group_by" | "or" | "and" | "order_by" @cuetsy(kind="enum", memberNames:"Property|Operator|Reduce|FunctionParameter|GroupBy|Or|And|OrderBy")
+				#BuilderQueryEditorPropertyType:         "number" | "string" | "boolean" | "datetime" | "time_span" | "function" | "interval"               @cuetsy(kind="enum", memberNames:"Number|String|Boolean|Datetime|TimeSpan|Function|Interval")
+				#BuilderQueryEditorOrderByOptions:       "asc" | "desc"                                                                                     @cuetsy(kind="enum", memberNames:"Asc|Desc")
+				#BuilderQueryEditorReduceParameterTypes: "generic" | "numeric"                                                                              @cuetsy(kind="enum", memberNames:"Asc|Desc")
 
 				#BuilderQueryEditorProperty: {
 					type: #BuilderQueryEditorPropertyType
@@ -276,7 +282,7 @@ composableKinds: DataQuery: {
 					timeFilter?:  #BuilderQueryEditorWhereExpressionArray
 				} @cuetsy(kind="interface")
 
-				#ARGScope:   "subscription" | "directory" @cuetsy(kind="enum", memberNames="Subscription|Directory")
+				#ARGScope: "subscription" | "directory" @cuetsy(kind="enum", memberNames="Subscription|Directory")
 				#AzureResourceGraphQuery: {
 					// Azure Resource Graph KQL query to be executed.
 					query?: string
@@ -311,28 +317,28 @@ composableKinds: DataQuery: {
 					...
 				} @cuetsy(kind="interface")
 				#UnknownQuery: #BaseGrafanaTemplateVariableQuery & {
-								kind: "UnknownQuery"
-				}                            @cuetsy(kind="interface")
+					kind: "UnknownQuery"
+				} @cuetsy(kind="interface")
 				#AppInsightsMetricNameQuery: #BaseGrafanaTemplateVariableQuery & {
-								kind: "AppInsightsMetricNameQuery"
-				}                         @cuetsy(kind="interface")
+					kind: "AppInsightsMetricNameQuery"
+				} @cuetsy(kind="interface")
 				#AppInsightsGroupByQuery: #BaseGrafanaTemplateVariableQuery & {
-							kind:       "AppInsightsGroupByQuery"
-							metricName: string
-				}                    @cuetsy(kind="interface")
+					kind:       "AppInsightsGroupByQuery"
+					metricName: string
+				} @cuetsy(kind="interface")
 				#SubscriptionsQuery: #BaseGrafanaTemplateVariableQuery & {
-							kind: "SubscriptionsQuery"
-				}                     @cuetsy(kind="interface")
+					kind: "SubscriptionsQuery"
+				} @cuetsy(kind="interface")
 				#ResourceGroupsQuery: #BaseGrafanaTemplateVariableQuery & {
-							kind:         "ResourceGroupsQuery"
-							subscription: string
-				}                    @cuetsy(kind="interface")
+					kind:         "ResourceGroupsQuery"
+					subscription: string
+				} @cuetsy(kind="interface")
 				#ResourceNamesQuery: #BaseGrafanaTemplateVariableQuery & {
-							kind:            "ResourceNamesQuery"
-							subscription:    string
-							resourceGroup:   string
-							metricNamespace: string
-				}                      @cuetsy(kind="interface")
+					kind:            "ResourceNamesQuery"
+					subscription:    string
+					resourceGroup:   string
+					metricNamespace: string
+				} @cuetsy(kind="interface")
 				#MetricNamespaceQuery: #BaseGrafanaTemplateVariableQuery & {
 					kind:             "MetricNamespaceQuery"
 					subscription:     string
@@ -343,19 +349,19 @@ composableKinds: DataQuery: {
 
 				// @deprecated Use MetricNamespaceQuery instead
 				#MetricDefinitionsQuery: #BaseGrafanaTemplateVariableQuery & {
-							kind:             "MetricDefinitionsQuery"
-							subscription:     string
-							resourceGroup:    string
-							metricNamespace?: string
-							resourceName?:    string
-				}                  @cuetsy(kind="interface")
+					kind:             "MetricDefinitionsQuery"
+					subscription:     string
+					resourceGroup:    string
+					metricNamespace?: string
+					resourceName?:    string
+				} @cuetsy(kind="interface")
 				#MetricNamesQuery: #BaseGrafanaTemplateVariableQuery & {
-							kind:            "MetricNamesQuery"
-							subscription:    string
-							resourceGroup:   string
-							resourceName:    string
-							metricNamespace: string
-				}                 @cuetsy(kind="interface")
+					kind:            "MetricNamesQuery"
+					subscription:    string
+					resourceGroup:   string
+					resourceName:    string
+					metricNamespace: string
+				} @cuetsy(kind="interface")
 				#WorkspacesQuery: #BaseGrafanaTemplateVariableQuery & {
 					kind:         "WorkspacesQuery"
 					subscription: string

@@ -6,10 +6,10 @@ import { Dropdown, ToolbarButton } from '@grafana/ui';
 import { OpenExtensionSidebarEvent } from 'app/types/events';
 
 import {
-  useExtensionSidebarContext,
-  getComponentIdFromComponentMeta,
   getInteractiveLearningPluginId,
+  useExtensionSidebarContext,
 } from '../ExtensionSidebar/ExtensionSidebarProvider';
+import { getComponentIdFromComponentMeta } from '../ExtensionSidebar/extensionSidebarUtils';
 
 import { TopNavBarMenu } from './TopNavBarMenu';
 import { useHelpNode } from './useHelpNode';
@@ -49,6 +49,7 @@ export const HelpTopBarButton = memo(function HelpTopBarButton({ isSmallScreen }
       iconOnly
       icon="question-circle"
       aria-label={t('navigation.help.aria-label', 'Help')}
+      aria-expanded={isOpen}
       variant={isOpen ? 'active' : 'default'}
       tooltip={
         isOpen

@@ -2,7 +2,7 @@ import InfiniteViewer from 'infinite-viewer';
 import Moveable from 'moveable';
 import Selecto from 'selecto';
 
-import { config } from 'app/core/config';
+import { FlagKeys, getFeatureFlagClient } from '@grafana/runtime/internal';
 import { CONNECTION_ANCHOR_DIV_ID } from 'app/plugins/panel/canvas/components/connections/ConnectionAnchors';
 import {
   CONNECTION_VERTEX_ID,
@@ -11,9 +11,9 @@ import {
 import { VerticalConstraint, HorizontalConstraint } from 'app/plugins/panel/canvas/panelcfg.gen';
 
 import { dimensionViewable, constraintViewable, settingsViewable } from './ables';
-import { ElementState } from './element';
+import { type ElementState } from './element';
 import { FrameState } from './frame';
-import { Scene } from './scene';
+import { type Scene } from './scene';
 import { findElementByTarget } from './sceneElementManagement';
 
 const ZOOM_RANGE = [0.1, 4]; // Minimum zoom 0.1x (10%), maximum zoom 4x (400%)
@@ -98,8 +98,12 @@ export const initMoveable = (destroySelecto = false, allowChanges = true, scene:
   }
 
   scene.selecto = new Selecto({
-    rootContainer: config.featureToggles.canvasPanelPanZoom ? scene.viewerDiv : scene.div,
-    dragContainer: config.featureToggles.canvasPanelPanZoom ? scene.viewerDiv : scene.div,
+    rootContainer: getFeatureFlagClient().getBooleanValue(FlagKeys.CanvasPanelPanZoom, false)
+      ? scene.viewerDiv
+      : scene.div,
+    dragContainer: getFeatureFlagClient().getBooleanValue(FlagKeys.CanvasPanelPanZoom, false)
+      ? scene.viewerDiv
+      : scene.div,
     selectableTargets: targetElements,
     toggleContinueSelect: 'shift',
     selectFromInside: false,
@@ -109,29 +113,32 @@ export const initMoveable = (destroySelecto = false, allowChanges = true, scene:
   const snapDirections = { top: true, left: true, bottom: true, right: true, center: true, middle: true };
   const elementSnapDirections = { top: true, left: true, bottom: true, right: true, center: true, middle: true };
 
-  scene.moveable = new Moveable(config.featureToggles.canvasPanelPanZoom ? scene.viewerDiv! : scene.div!, {
-    draggable: allowChanges && !scene.editModeEnabled.getValue(),
-    resizable: allowChanges,
+  scene.moveable = new Moveable(
+    getFeatureFlagClient().getBooleanValue(FlagKeys.CanvasPanelPanZoom, false) ? scene.viewerDiv! : scene.div!,
+    {
+      draggable: allowChanges && !scene.editModeEnabled.getValue(),
+      resizable: allowChanges,
 
-    // Setup rotatable
-    rotatable: allowChanges,
-    throttleRotate: 5,
-    rotationPosition: ['top', 'right'],
+      // Setup rotatable
+      rotatable: allowChanges,
+      throttleRotate: 5,
+      rotationPosition: ['top', 'right'],
 
-    // Setup snappable
-    snappable: allowChanges,
-    snapDirections: snapDirections,
-    elementSnapDirections: elementSnapDirections,
-    elementGuidelines: targetElements,
+      // Setup snappable
+      snappable: allowChanges,
+      snapDirections: snapDirections,
+      elementSnapDirections: elementSnapDirections,
+      elementGuidelines: targetElements,
 
-    ables: [dimensionViewable, constraintViewable(scene), settingsViewable(scene)],
-    props: {
-      dimensionViewable: allowChanges,
-      constraintViewable: allowChanges,
-      settingsViewable: allowChanges,
-    },
-    origin: false,
-  })
+      ables: [dimensionViewable, constraintViewable(scene), settingsViewable(scene)],
+      props: {
+        dimensionViewable: allowChanges,
+        constraintViewable: allowChanges,
+        settingsViewable: allowChanges,
+      },
+      origin: false,
+    }
+  )
     .on('rotateStart', () => {
       disableCustomables(scene.moveable!);
     })
@@ -141,7 +148,7 @@ export const initMoveable = (destroySelecto = false, allowChanges = true, scene:
       if (targetedElement) {
         targetedElement.applyRotate(event);
 
-        if (config.featureToggles.canvasPanelPanZoom) {
+        if (getFeatureFlagClient().getBooleanValue(FlagKeys.CanvasPanelPanZoom, false)) {
           if (scene.connections.connectionsNeedUpdate(targetedElement) && scene.moveableActionCallback) {
             scene.moveableActionCallback(true);
           }
@@ -158,6 +165,21 @@ export const initMoveable = (destroySelecto = false, allowChanges = true, scene:
     })
     .on('rotateEnd', () => {
       enableCustomables(scene.moveable!);
+
+      // Update connection coordinates for elements that have connections
+      // Since rotation affects positioning, update all connection endpoints
+      const elementsToUpdate = new Set<ElementState>();
+
+      scene.connections.state.forEach((connectionState) => {
+        elementsToUpdate.add(connectionState.source);
+        elementsToUpdate.add(connectionState.target);
+      });
+
+      elementsToUpdate.forEach((element) => {
+        scene.connections.updateConnectionsAfterIndividualMove?.(element);
+      });
+      scene.connections.updateState();
+
       // Update the editor with the new rotation
       scene.moved.next(Date.now());
     })
@@ -212,21 +234,40 @@ export const initMoveable = (destroySelecto = false, allowChanges = true, scene:
     })
     .on('dragGroup', (e) => {
       let needsUpdate = false;
+      const movedElements: ElementState[] = [];
+
       for (let event of e.events) {
         const targetedElement = findElementByTarget(event.target, scene.root.elements);
         if (targetedElement) {
           targetedElement.applyDrag(event);
+          movedElements.push(targetedElement);
           if (!needsUpdate) {
             needsUpdate = scene.connections.connectionsNeedUpdate(targetedElement);
           }
         }
       }
 
-      if (needsUpdate && scene.moveableActionCallback) {
-        scene.moveableActionCallback(true);
+      if (needsUpdate) {
+        // Update connection coordinates during group drag for real-time visual feedback
+        scene.connections.updateConnectionsAfterGroupMove?.(movedElements, scene.selecto?.getSelectedTargets() || []);
+        scene.connections.updateState();
+
+        if (scene.moveableActionCallback) {
+          scene.moveableActionCallback(true);
+        }
       }
     })
     .on('dragGroupEnd', (e) => {
+      // Get all moved elements in the group
+      const movedElements = e.events
+        .map((event) => findElementByTarget(event.target, scene.root.elements))
+        .filter((el): el is ElementState => el !== undefined);
+
+      // Update connection original coordinates when both source and target are moved together
+      scene.connections.updateConnectionsAfterGroupMove?.(movedElements, scene.selecto?.getSelectedTargets() || []);
+      scene.connections.updateState();
+      scene.save();
+
       e.events.forEach((event) => {
         const targetedElement = findElementByTarget(event.target, scene.root.elements);
         if (targetedElement) {
@@ -246,6 +287,10 @@ export const initMoveable = (destroySelecto = false, allowChanges = true, scene:
       const targetedElement = findElementByTarget(event.target, scene.root.elements);
       if (targetedElement) {
         targetedElement.setPlacementFromConstraint(undefined, undefined, scene.scale);
+
+        // Update connection coordinates when an individual element is moved
+        scene.connections.updateConnectionsAfterIndividualMove?.(targetedElement);
+        scene.connections.updateState();
       }
 
       scene.moved.next(Date.now());
@@ -340,6 +385,10 @@ export const initMoveable = (destroySelecto = false, allowChanges = true, scene:
         }
         targetedElement.setPlacementFromConstraint(undefined, undefined, scene.scale);
 
+        // Update connection coordinates when an element is resized
+        scene.connections.updateConnectionsAfterIndividualMove?.(targetedElement);
+        scene.connections.updateState();
+
         // re-add the selected element to the snappable guidelines
         if (scene.moveable && scene.moveable.elementGuidelines) {
           scene.moveable.elementGuidelines.push(event.target);
@@ -428,7 +477,7 @@ export const initMoveable = (destroySelecto = false, allowChanges = true, scene:
       clearTimeout(event.data.timer);
     });
 
-  if (config.featureToggles.canvasPanelPanZoom) {
+  if (getFeatureFlagClient().getBooleanValue(FlagKeys.CanvasPanelPanZoom, false)) {
     /******************/
     /* infiniteViewer */
     /******************/

@@ -4,27 +4,115 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	dashboardV0 "github.com/grafana/grafana/apps/dashboard/pkg/apis/dashboard/v0alpha1"
-	dashboardV1 "github.com/grafana/grafana/apps/dashboard/pkg/apis/dashboard/v1beta1"
 	common "github.com/grafana/grafana/pkg/apimachinery/apis/common/v0alpha1"
-	"github.com/grafana/grafana/pkg/apimachinery/identity"
 	"github.com/grafana/grafana/pkg/apimachinery/utils"
 	"github.com/grafana/grafana/pkg/infra/log"
-	"github.com/grafana/grafana/pkg/services/dashboards"
 	"github.com/grafana/grafana/pkg/services/provisioning"
-	"github.com/grafana/grafana/pkg/services/user"
 	"github.com/grafana/grafana/pkg/storage/legacysql"
+	"github.com/grafana/grafana/pkg/storage/unified/migrations"
+	"github.com/grafana/grafana/pkg/storage/unified/resourcepb"
 	"github.com/grafana/grafana/pkg/storage/unified/sql/sqltemplate"
 	"github.com/grafana/grafana/pkg/storage/unified/sql/sqltemplate/mocks"
 )
+
+type recordingLibraryPanelStream struct {
+	grpc.ClientStream
+	requests []*resourcepb.BulkRequest
+}
+
+func (s *recordingLibraryPanelStream) Send(req *resourcepb.BulkRequest) error {
+	s.requests = append(s.requests, req)
+	return nil
+}
+
+func (s *recordingLibraryPanelStream) CloseAndRecv() (*resourcepb.BulkResponse, error) {
+	return &resourcepb.BulkResponse{}, nil
+}
+
+func TestMigrateLibraryPanelPages(t *testing.T) {
+	stream := &recordingLibraryPanelStream{}
+	var queries []LibraryPanelQuery
+	getPanels := func(_ context.Context, query LibraryPanelQuery) (*dashboardV0.LibraryPanelList, error) {
+		queries = append(queries, query)
+		switch query.LastID {
+		case 0:
+			return &dashboardV0.LibraryPanelList{
+				ListMeta: metav1.ListMeta{Continue: "10"},
+				Items: []dashboardV0.LibraryPanel{
+					{ObjectMeta: metav1.ObjectMeta{Name: "first"}},
+					{ObjectMeta: metav1.ObjectMeta{Name: "second", Generation: 2}},
+				},
+			}, nil
+		case 10:
+			return &dashboardV0.LibraryPanelList{
+				Items: []dashboardV0.LibraryPanel{{ObjectMeta: metav1.ObjectMeta{Name: "third"}}},
+			}, nil
+		default:
+			t.Fatalf("unexpected cursor: %d", query.LastID)
+			return nil, nil
+		}
+	}
+
+	err := migrateLibraryPanelPages(t.Context(), 7, migrations.MigrateOptions{
+		Namespace: "org-7",
+		Progress:  func(int, string) {},
+	}, stream, getPanels, 2)
+	require.NoError(t, err)
+	require.Equal(t, []LibraryPanelQuery{
+		{OrgID: 7, Limit: 2},
+		{OrgID: 7, Limit: 2, LastID: 10},
+	}, queries)
+	require.Len(t, stream.requests, 3)
+	require.Equal(t, []string{"first", "second", "third"}, []string{
+		stream.requests[0].Key.Name,
+		stream.requests[1].Key.Name,
+		stream.requests[2].Key.Name,
+	})
+	for _, req := range stream.requests {
+		require.Equal(t, "org-7", req.Key.Namespace)
+		var panel dashboardV0.LibraryPanel
+		require.NoError(t, json.Unmarshal(req.Value, &panel))
+		require.Equal(t, "org-7", panel.Namespace)
+	}
+	require.Equal(t, resourcepb.BulkRequest_MODIFIED, stream.requests[1].Action)
+}
+
+func TestMigrateLibraryPanelPagesRejectsInvalidCursor(t *testing.T) {
+	getPanels := func(_ context.Context, _ LibraryPanelQuery) (*dashboardV0.LibraryPanelList, error) {
+		return &dashboardV0.LibraryPanelList{ListMeta: metav1.ListMeta{Continue: "invalid"}}, nil
+	}
+	err := migrateLibraryPanelPages(t.Context(), 7, migrations.MigrateOptions{
+		Namespace: "org-7",
+		Progress:  func(int, string) {},
+	}, &recordingLibraryPanelStream{}, getPanels, 2)
+	require.ErrorContains(t, err, "invalid library panel continuation token")
+}
+
+func TestMigrateLibraryPanelPagesEmpty(t *testing.T) {
+	stream := &recordingLibraryPanelStream{}
+	queries := 0
+	err := migrateLibraryPanelPages(t.Context(), 7, migrations.MigrateOptions{
+		Namespace: "org-7",
+		Progress:  func(int, string) {},
+	}, stream, func(_ context.Context, query LibraryPanelQuery) (*dashboardV0.LibraryPanelList, error) {
+		queries++
+		require.Equal(t, LibraryPanelQuery{OrgID: 7, Limit: 1000}, query)
+		return &dashboardV0.LibraryPanelList{}, nil
+	}, 1000)
+	require.NoError(t, err)
+	require.Equal(t, 1, queries)
+	require.Empty(t, stream.requests)
+}
 
 func TestScanRow(t *testing.T) {
 	mockDB, mock, err := sqlmock.New()
@@ -246,136 +334,6 @@ func TestScanRow(t *testing.T) {
 	})
 }
 
-func TestBuildSaveDashboardCommand(t *testing.T) {
-	testCases := []struct {
-		name          string
-		schemaVersion int
-		expectedAPI   string
-	}{
-		{
-			name:          "with schema version 36 should save as v0",
-			schemaVersion: 36,
-			expectedAPI:   dashboardV0.VERSION,
-		},
-		// {
-		// 	name:          "with schema version 41 should save as v1",
-		// 	schemaVersion: 41,
-		// 	expectedAPI:   dashboardV1.VERSION,
-		// },
-		// {
-		// 	name:          "with empty schema version should save as v0",
-		// 	schemaVersion: 0,
-		// 	expectedAPI:   dashboardV0.VERSION,
-		// },
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			mockStore := &dashboards.FakeDashboardStore{}
-			access := &dashboardSqlAccess{
-				dashStore: mockStore,
-				log:       log.New("test"),
-			}
-
-			dashSpec := map[string]interface{}{
-				"title": "Test Dashboard",
-				"id":    123,
-			}
-
-			if tc.schemaVersion > 0 {
-				dashSpec["schemaVersion"] = tc.schemaVersion
-			}
-
-			dash := &dashboardV1.Dashboard{
-				TypeMeta: metav1.TypeMeta{
-					APIVersion: dashboardV1.APIVERSION,
-				},
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-dash",
-				},
-				Spec: common.Unstructured{
-					Object: dashSpec,
-				},
-			}
-
-			// fail if no user in context
-			_, _, err := access.buildSaveDashboardCommand(context.Background(), 1, dash)
-			require.Error(t, err)
-
-			ctx := identity.WithRequester(context.Background(), &user.SignedInUser{
-				OrgID:   1,
-				OrgRole: "Admin",
-			})
-			// create new dashboard
-			mockStore.On("GetDashboard", mock.Anything, mock.Anything).Return(nil, nil).Once()
-			cmd, created, err := access.buildSaveDashboardCommand(ctx, 1, dash)
-			require.NoError(t, err)
-			require.Equal(t, true, created)
-			require.NotNil(t, cmd)
-			require.Equal(t, "test-dash", cmd.Dashboard.Get("uid").MustString())
-			_, exists := cmd.Dashboard.CheckGet("id")
-			require.False(t, exists) // id should be removed
-			require.Equal(t, cmd.OrgID, int64(1))
-			require.True(t, cmd.Overwrite)
-			require.Equal(t, tc.expectedAPI, cmd.APIVersion) // verify expected API version
-
-			// now update existing dashboard
-			mockStore.On("GetDashboard", mock.Anything, mock.Anything).Return(
-				&dashboards.Dashboard{
-					ID:         1234,
-					Version:    2,
-					APIVersion: dashboardV1.VERSION,
-				}, nil).Once()
-			cmd, created, err = access.buildSaveDashboardCommand(ctx, 1, dash)
-			require.NoError(t, err)
-			require.Equal(t, false, created)
-			require.NotNil(t, cmd)
-			require.Equal(t, "test-dash", cmd.Dashboard.Get("uid").MustString())
-			require.Equal(t, cmd.Dashboard.Get("id").MustInt64(), int64(1234))       // should set to existing ID
-			require.Equal(t, cmd.Dashboard.Get("version").MustFloat64(), float64(2)) // version must be set - otherwise seen as a new dashboard in NewDashboardFromJson
-			require.Equal(t, tc.expectedAPI, cmd.APIVersion)                         // verify expected API version
-			require.Equal(t, cmd.OrgID, int64(1))
-			require.True(t, cmd.Overwrite)
-		})
-	}
-
-	t.Run("service account should have userID set", func(t *testing.T) {
-		mockStore := &dashboards.FakeDashboardStore{}
-		access := &dashboardSqlAccess{
-			dashStore: mockStore,
-			log:       log.New("test"),
-		}
-
-		dash := &dashboardV1.Dashboard{
-			TypeMeta: metav1.TypeMeta{
-				APIVersion: dashboardV1.APIVERSION,
-			},
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "test-dash",
-			},
-			Spec: common.Unstructured{
-				Object: map[string]interface{}{
-					"title": "Test Dashboard",
-				},
-			},
-		}
-
-		ctx := identity.WithRequester(context.Background(), &user.SignedInUser{
-			UserID:           123,
-			OrgID:            1,
-			OrgRole:          "Editor",
-			IsServiceAccount: true,
-		})
-
-		mockStore.On("GetDashboard", mock.Anything, mock.Anything).Return(nil, nil).Once()
-		cmd, created, err := access.buildSaveDashboardCommand(ctx, 1, dash)
-		require.NoError(t, err)
-		require.True(t, created)
-		require.NotNil(t, cmd)
-		require.Equal(t, int64(123), cmd.UserID, "service account user ID should be set correctly")
-	})
-}
-
 func TestParseLibraryPanelRow(t *testing.T) {
 	basePanel := panel{
 		ID:          1,
@@ -455,6 +413,25 @@ func TestParseLibraryPanelRow(t *testing.T) {
 		require.Equal(t, "Database Name", item.Spec.Title)
 	})
 
+	t.Run("typed fields are not retained in status missing", func(t *testing.T) {
+		p := basePanel
+		p.Name = "Test Panel"
+		modelBytes, err := json.Marshal(map[string]interface{}{
+			"title":       "Panel title",
+			"type":        "graph",
+			"description": "desc from db",
+			"links":       []interface{}{map[string]interface{}{"title": "Link"}},
+			"transparent": true,
+		})
+		require.NoError(t, err)
+		p.Model = modelBytes
+
+		item, err := parseLibraryPanelRow(p)
+		require.NoError(t, err)
+		require.NotContains(t, item.Status.Missing.Object, "links")
+		require.NotContains(t, item.Status.Missing.Object, "transparent")
+	})
+
 	t.Run("handles NULL created_by and updated_by fields", func(t *testing.T) {
 		p := basePanel
 		p.Name = "Test Panel"
@@ -515,6 +492,165 @@ func TestParseLibraryPanelRow(t *testing.T) {
 		updatedTimestamp, err := meta.GetUpdatedTimestamp()
 		require.NoError(t, err)
 		require.Nil(t, updatedTimestamp)
+	})
+}
+
+func TestCollectLibraryPanelPagePaginatesReadableItems(t *testing.T) {
+	mockDB, mockDBController, err := sqlmock.New()
+	require.NoError(t, err)
+	defer mockDB.Close() // nolint:errcheck
+
+	columns := []string{
+		"id", "uid", "folder_uid", "created", "created_by", "updated", "updated_by",
+		"name", "type", "description", "model", "version",
+	}
+	now := time.Now()
+	model := []byte(`{"type":"text","title":"Panel","options":{},"fieldConfig":{}}`)
+	rows := sqlmock.NewRows(columns).
+		AddRow(3, "denied", "", now, nil, now, nil, "Denied", "text", "", model, 1).
+		AddRow(2, "first-readable", "", now, nil, now, nil, "First", "text", "", model, 1).
+		AddRow(1, "second-readable", "", now, nil, now, nil, "Second", "text", "", model, 1)
+	mockDBController.ExpectQuery("SELECT").WillReturnRows(rows)
+
+	sqlRows, err := mockDB.Query("SELECT")
+	require.NoError(t, err)
+	defer sqlRows.Close() // nolint:errcheck
+
+	page, err := collectLibraryPanelPage(sqlRows, 1, func(item dashboardV0.LibraryPanel) (bool, error) {
+		return item.Name != "denied", nil
+	})
+
+	require.NoError(t, err)
+	require.Len(t, page.Items, 1)
+	require.Equal(t, "first-readable", page.Items[0].Name)
+	require.Equal(t, "2", page.Continue)
+	require.NoError(t, mockDBController.ExpectationsWereMet())
+}
+
+func TestCollectLibraryPanelPageRejectsMalformedModel(t *testing.T) {
+	mockDB, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer mockDB.Close() // nolint:errcheck
+
+	rows := sqlmock.NewRows([]string{
+		"id", "uid", "folder_uid", "created", "created_by", "updated", "updated_by",
+		"name", "type", "description", "model", "version",
+	}).AddRow(1, "bad-model", "", time.Now(), nil, time.Now(), nil, "Bad model", "text", "", []byte(`{"type":`), 1)
+	mock.ExpectQuery("SELECT").WillReturnRows(rows)
+
+	sqlRows, err := mockDB.Query("SELECT")
+	require.NoError(t, err)
+	defer sqlRows.Close() // nolint:errcheck
+
+	page, err := collectLibraryPanelPage(sqlRows, 1000, func(dashboardV0.LibraryPanel) (bool, error) {
+		return true, nil
+	})
+	require.Error(t, err)
+	require.Empty(t, page.Items)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestRowsWrapper_PropagatesRowsErr(t *testing.T) {
+	mockDB, smock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() {
+		_ = mockDB.Close()
+	}()
+
+	provisioner := provisioning.NewProvisioningServiceMock(context.Background())
+	provisioner.GetDashboardProvisionerResolvedPathFunc = func(name string) string { return "provisioner" }
+	store := &dashboardSqlAccess{
+		namespacer:   func(_ int64) string { return "default" },
+		provisioning: provisioner,
+		log:          log.New("test"),
+	}
+
+	columns := []string{"orgId", "dashboard_id", "name", "title", "folder_uid", "deleted", "plugin_id", "origin_name", "origin_path", "origin_hash", "origin_ts", "created", "createdBy", "createdByID", "updated", "updatedBy", "updatedByID", "version", "message", "data", "api_version"}
+	timestamp := time.Now()
+
+	t.Run("rows.Err after partial iteration is surfaced via Error()", func(t *testing.T) {
+		// Simulate: first row succeeds, second row triggers a rows.Err()
+		simulatedErr := fmt.Errorf("connection reset by peer")
+		rows := sqlmock.NewRows(columns).
+			AddRow(1, int64(1), "uid1", "Dashboard 1", "folder1", nil, "", "", "", "", 0, timestamp, "creator", 0, timestamp, "updater", 0, int64(1), "msg", []byte(`{"key":"value"}`), "v0alpha1").
+			RowError(1, simulatedErr). // error on second row
+			AddRow(1, int64(2), "uid2", "Dashboard 2", "folder1", nil, "", "", "", "", 0, timestamp, "creator", 0, timestamp, "updater", 0, int64(1), "msg", []byte(`{"key":"value"}`), "v0alpha1")
+
+		smock.ExpectQuery("SELECT").WillReturnRows(rows)
+		sqlRows, err := mockDB.Query("SELECT")
+		require.NoError(t, err)
+
+		wrapper := &rowsWrapper{
+			rows:    sqlRows,
+			a:       store,
+			history: false,
+		}
+		defer func() {
+			_ = wrapper.Close()
+		}()
+
+		// First call should succeed
+		require.True(t, wrapper.Next())
+		require.NoError(t, wrapper.Error())
+		require.Equal(t, "uid1", wrapper.Name())
+
+		// Second call should return false and surface the rows.Err()
+		require.False(t, wrapper.Next())
+		require.Error(t, wrapper.Error())
+		require.ErrorContains(t, wrapper.Error(), "connection reset by peer")
+	})
+
+	t.Run("rows.Err on first row surfaces error and returns no rows", func(t *testing.T) {
+		// Simulate: error on the very first row — migration would see 0 rows
+		simulatedErr := fmt.Errorf("database is locked")
+		rows := sqlmock.NewRows(columns).
+			RowError(0, simulatedErr).
+			AddRow(1, int64(1), "uid1", "Dashboard 1", "folder1", nil, "", "", "", "", 0, timestamp, "creator", 0, timestamp, "updater", 0, int64(1), "msg", []byte(`{"key":"value"}`), "v0alpha1")
+
+		smock.ExpectQuery("SELECT").WillReturnRows(rows)
+		sqlRows, err := mockDB.Query("SELECT")
+		require.NoError(t, err)
+
+		wrapper := &rowsWrapper{
+			rows:    sqlRows,
+			a:       store,
+			history: false,
+		}
+		defer func() {
+			_ = wrapper.Close()
+		}()
+
+		// First call should return false (error on first row)
+		require.False(t, wrapper.Next())
+		// The error from rows.Err() must be surfaced
+		require.Error(t, wrapper.Error(), "rows.Err() must be propagated to wrapper.Error()")
+		require.ErrorContains(t, wrapper.Error(), "database is locked")
+	})
+
+	t.Run("no error when all rows are consumed successfully", func(t *testing.T) {
+		rows := sqlmock.NewRows(columns).
+			AddRow(1, int64(1), "uid1", "Dashboard 1", "folder1", nil, "", "", "", "", 0, timestamp, "creator", 0, timestamp, "updater", 0, int64(1), "msg", []byte(`{"key":"value"}`), "v0alpha1").
+			AddRow(1, int64(2), "uid2", "Dashboard 2", "folder1", nil, "", "", "", "", 0, timestamp, "creator", 0, timestamp, "updater", 0, int64(1), "msg", []byte(`{"key":"value"}`), "v0alpha1")
+
+		smock.ExpectQuery("SELECT").WillReturnRows(rows)
+		sqlRows, err := mockDB.Query("SELECT")
+		require.NoError(t, err)
+
+		wrapper := &rowsWrapper{
+			rows:    sqlRows,
+			a:       store,
+			history: false,
+		}
+		defer func() {
+			_ = wrapper.Close()
+		}()
+
+		require.True(t, wrapper.Next())
+		require.NoError(t, wrapper.Error())
+		require.True(t, wrapper.Next())
+		require.NoError(t, wrapper.Error())
+		require.False(t, wrapper.Next())
+		require.NoError(t, wrapper.Error(), "no error expected when all rows consumed successfully")
 	})
 }
 
@@ -637,7 +773,7 @@ func TestMigrateDashboardsConfiguration(t *testing.T) {
 
 	t.Run("Migration options should configure query correctly", func(t *testing.T) {
 		// Test the migration configuration as used in real migration
-		opts := MigrateOptions{
+		opts := migrations.MigrateOptions{
 			WithHistory: true, // Migration includes history
 		}
 

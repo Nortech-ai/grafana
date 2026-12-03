@@ -1,10 +1,10 @@
-import { createSlice, PayloadAction } from '@reduxjs/toolkit';
+import { createSlice, type PayloadAction } from '@reduxjs/toolkit';
 
-import { CustomVariableModel, VariableOption } from '@grafana/data';
+import { type CustomVariableModel } from '@grafana/data';
 
 import { ALL_VARIABLE_TEXT, ALL_VARIABLE_VALUE } from '../constants';
-import { getInstanceState } from '../state/selectors';
-import { initialVariablesState, VariablePayload, VariablesState } from '../state/types';
+import { getInstanceState } from '../state/getInstanceState';
+import { initialVariablesState, type VariablePayload, type VariablesState } from '../state/types';
 import { initialVariableModelState } from '../types';
 
 export const initialCustomVariableModelState: CustomVariableModel = {
@@ -15,10 +15,10 @@ export const initialCustomVariableModelState: CustomVariableModel = {
   allValue: null,
   query: '',
   options: [],
-  current: {} as VariableOption,
+  current: {},
 };
 
-export const customVariableSlice = createSlice({
+const customVariableSlice = createSlice({
   name: 'templating/custom',
   initialState: initialVariablesState,
   reducers: {

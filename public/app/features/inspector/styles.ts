@@ -1,13 +1,6 @@
 import { css } from '@emotion/css';
 
-import { GrafanaTheme2 } from '@grafana/data';
-import { stylesFactory } from '@grafana/ui';
-import { config } from 'app/core/config';
-
-/** @deprecated */
-export const getPanelInspectorStyles = stylesFactory(() => {
-  return getPanelInspectorStyles2(config.theme2);
-});
+import { type GrafanaTheme2 } from '@grafana/data';
 
 export const getPanelInspectorStyles2 = (theme: GrafanaTheme2) => {
   return {
@@ -27,7 +20,7 @@ export const getPanelInspectorStyles2 = (theme: GrafanaTheme2) => {
       display: 'flex',
       width: '100%',
       flexGrow: 0,
-      alignItems: 'center',
+      alignItems: 'flex-end',
       justifyContent: 'flex-end',
       marginBottom: theme.v1.spacing.sm,
     }),

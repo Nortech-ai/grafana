@@ -1,6 +1,14 @@
+import { type RepositoryView } from 'app/api/clients/provisioning/v0alpha1';
 import { AnnoKeySourcePath } from 'app/features/apiserver/types';
 
-import { getTargetFolderPathInRepo, getNestedFolderPath } from './utils';
+import {
+  getBulkActionInitialValues,
+  getTargetFolderPathInRepo,
+  getNestedFolderPath,
+  getResourceTargetPath,
+  isResourceAlreadyInTarget,
+  isSelectionAlreadyInFolder,
+} from './utils';
 
 const MOCK_FOLDER = {
   metadata: { annotations: { [AnnoKeySourcePath]: 'path/to/folder' } },
@@ -55,5 +63,93 @@ describe('getNestedFolderPath', () => {
     // @ts-expect-error
     const result = getNestedFolderPath({});
     expect(result).toBe('/');
+  });
+
+  it('should not produce double slashes when sourcePath has trailing slash', () => {
+    const result = getNestedFolderPath({
+      metadata: { annotations: { [AnnoKeySourcePath]: 'path/to/folder/' } },
+      spec: { title: 'folder title' },
+    });
+    expect(result).toBe('path/to/folder/');
+  });
+
+  it('should normalize path without trailing slash', () => {
+    const result = getNestedFolderPath({
+      metadata: { annotations: { [AnnoKeySourcePath]: 'path/to/folder' } },
+      spec: { title: 'folder title' },
+    });
+    expect(result).toBe('path/to/folder/');
+  });
+});
+
+describe('getResourceTargetPath', () => {
+  it('should not produce double slashes when targetFolderPath has trailing slash', () => {
+    const result = getResourceTargetPath('old/path/dashboard.json', 'new/path/');
+    expect(result).toBe('new/path/dashboard.json');
+  });
+
+  it('should handle folder paths', () => {
+    const result = getResourceTargetPath('old/path/folder/', 'new/path/');
+    expect(result).toBe('new/path/folder/');
+  });
+
+  it('should handle targetFolderPath without trailing slash', () => {
+    const result = getResourceTargetPath('old/path/dashboard.json', 'new/path');
+    expect(result).toBe('new/path/dashboard.json');
+  });
+
+  it('should throw for invalid path', () => {
+    expect(() => getResourceTargetPath('/', 'new/path')).toThrow('Invalid path');
+  });
+});
+
+describe('isResourceAlreadyInTarget', () => {
+  it('returns true when the computed target path matches the current resource path', () => {
+    expect(isResourceAlreadyInTarget('test/dashboard.json', 'test/')).toBe(true);
+  });
+
+  it('returns false when the resource would move to a different path', () => {
+    expect(isResourceAlreadyInTarget('test/dashboard.json', 'test2/')).toBe(false);
+  });
+});
+
+describe('isSelectionAlreadyInFolder', () => {
+  it('returns true when every selected item is directly under the target folder', () => {
+    expect(isSelectionAlreadyInFolder(['parent', 'parent'], 'parent')).toBe(true);
+  });
+
+  it('returns false for a nested item when the target is its grandparent', () => {
+    expect(isSelectionAlreadyInFolder(['parent'], 'my-repo')).toBe(false);
+  });
+
+  it('returns false when only some selected items are already under the target', () => {
+    expect(isSelectionAlreadyInFolder(['my-repo', 'parent'], 'my-repo')).toBe(false);
+  });
+
+  it('returns false when a selected item is not in the loaded tree', () => {
+    expect(isSelectionAlreadyInFolder([undefined], 'parent')).toBe(false);
+  });
+
+  it('matches root items against the empty root UID', () => {
+    expect(isSelectionAlreadyInFolder([''], '')).toBe(true);
+  });
+
+  it('returns false for an empty selection', () => {
+    expect(isSelectionAlreadyInFolder([], 'parent')).toBe(false);
+  });
+});
+
+describe('getBulkActionInitialValues', () => {
+  it('starts with an empty comment on the default ref for the repository', () => {
+    const repository: RepositoryView = {
+      name: 'repo',
+      type: 'github',
+      title: 'Test Repository',
+      target: 'folder',
+      branch: 'main',
+      workflows: ['write', 'branch'],
+    };
+
+    expect(getBulkActionInitialValues(repository, 'bulk-x')).toEqual({ comment: '', ref: 'main' });
   });
 });

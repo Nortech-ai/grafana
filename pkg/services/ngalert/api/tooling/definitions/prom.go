@@ -146,7 +146,7 @@ func (s RuleGroupsSorter) Less(i, j int) bool { return s.by(&s.groups[i], &s.gro
 // adapted from cortex
 // swagger:model
 type AlertingRule struct {
-	// State can be "pending", "firing", "inactive".
+	// State can be "pending", "firing", "inactive", or "recovering"
 	// required: true
 	State string `json:"state,omitempty"`
 	// required: true
@@ -157,7 +157,7 @@ type AlertingRule struct {
 	Duration              float64  `json:"duration,omitempty"`
 	KeepFiringFor         float64  `json:"keepFiringFor,omitempty"`
 	// required: true
-	Annotations promlabels.Labels `json:"annotations,omitempty"`
+	Annotations promlabels.Labels `json:"annotations,omitzero"`
 	// required: true
 	ActiveAt       *time.Time       `json:"activeAt,omitempty"`
 	Alerts         []Alert          `json:"alerts,omitempty"`
@@ -175,7 +175,8 @@ type Rule struct {
 	FolderUID string `json:"folderUid,omitempty"`
 	// required: true
 	Query  string            `json:"query"`
-	Labels promlabels.Labels `json:"labels,omitempty"`
+	Labels promlabels.Labels `json:"labels,omitzero"`
+	// Health can be "unknown", "error", "ok", or "nodata"
 	// required: true
 	Health    string `json:"health"`
 	LastError string `json:"lastError,omitempty"`
@@ -280,7 +281,7 @@ func (by AlertsBy) TopK(alerts []Alert, k int) []Alert {
 	// Go version of this algorithm taken from Prometheus (promql/engine.go)
 
 	heap.Init(&h)
-	for i := 0; i < len(alerts); i++ {
+	for i := range alerts {
 		a := alerts[i]
 
 		// We build a heap of up to k elements, with the smallest element at heap[0].
@@ -462,4 +463,10 @@ type GetGrafanaRuleStatusesParams struct {
 	// in: query
 	// required: false
 	Matchers []string `json:"matcher"`
+
+	// Filter rules by their static labels (not alert instance labels). Each value is a JSON-encoded Prometheus-like matcher (for example, {"type":0,"name":"severity","value":"critical"}).
+	// For equality matchers with empty string values (e.g., name=""), rules that have the label with an empty value OR rules without the label will match (standard Prometheus behavior).
+	// in: query
+	// required: false
+	RuleLabelMatchers []string `json:"rule_matcher"`
 }

@@ -1,170 +1,157 @@
-import { useEffect, useRef } from 'react';
+import { createElement } from 'react';
 
 import { AppEvents } from '@grafana/data';
 import { t } from '@grafana/i18n';
 import { getAppEvents } from '@grafana/runtime';
-import {
-  DeleteRepositoryFilesWithPathApiResponse,
-  GetRepositoryFilesWithPathApiResponse,
-  RepositoryView,
-} from 'app/api/clients/provisioning/v0alpha1';
-import { Resource } from 'app/features/apiserver/types';
-import { PAGE_SIZE } from 'app/features/browse-dashboards/api/services';
+import { type RepositoryView, type ResourceWrapper } from 'app/api/clients/provisioning/v0alpha1';
+import { createSuccessNotification } from 'app/core/copy/appNotification';
+import { notifyApp } from 'app/core/reducers/appNotification';
+import { type Resource } from 'app/features/apiserver/types';
+import { PAGE_SIZE } from 'app/features/browse-dashboards/api/constants';
 import { refetchChildren } from 'app/features/browse-dashboards/state/actions';
-import { RepoType } from 'app/features/provisioning/Wizard/types';
+import { type RepoType } from 'app/features/provisioning/Wizard/types';
+import { type AppDispatch } from 'app/store/configureStore';
 import { useDispatch } from 'app/types/store';
 
+import { ensureFolderPathTrailingSlash } from '../components/utils/path';
+import { getRepoFileUrl } from '../utils/git';
+import { type ResourceKindKey } from '../utils/resourceKinds';
+
+import { PushSuccessMessage } from './PushSuccessMessage';
 import { useLastBranch } from './useLastBranch';
 
-type ResourceType = 'dashboard' | 'folder'; // Add more as needed, e.g., 'alert', etc.
+type ResourceType = ResourceKindKey;
 
 // Information object that gets passed to all handlers
 interface ProvisionedOperationInfo {
   repoType: RepoType;
   resourceType?: ResourceType;
-  workflow?: string;
 }
 
+/**
+ * `onBranchSuccess` runs when the commit landed on a branch other than the configured one (new or
+ * existing); `onWriteSuccess` when it landed on the configured branch.
+ */
 interface RequestHandlers<T> {
   onBranchSuccess?: (
     data: { ref: string; path: string; urls?: Record<string, string> },
     info: ProvisionedOperationInfo,
-    resource: Resource<T>
+    resource: Resource<T>,
+    wrapper: ResourceWrapper
   ) => void;
-  onWriteSuccess?: (resource: Resource<T>) => void;
-  onError?: (error: unknown, info: ProvisionedOperationInfo) => void;
+  onWriteSuccess?: (resource: Resource<T>, wrapper: ResourceWrapper) => void;
   onDismiss?: () => void;
 }
 
-interface ProvisionedRequest {
-  isError: boolean;
-  isSuccess: boolean;
-  isLoading?: boolean;
-  error?: unknown;
-  data?: DeleteRepositoryFilesWithPathApiResponse | GetRepositoryFilesWithPathApiResponse;
-}
-
-// Resource-specific configuration for different resource types
-interface ResourceConfig {
-  defaultSuccessMessage: string;
-  supportedWorkflows: string[];
-}
-
-interface Props<T> {
-  request: ProvisionedRequest;
-  folderUID?: string | undefined; // this is used to refetch folder items
-  workflow?: string;
-  handlers: RequestHandlers<T>;
-  successMessage?: string;
+interface ProvisionedHandlerOptions<T> {
+  folderUID?: string; // this is used to refetch folder items
   repository?: RepositoryView;
   resourceType?: ResourceType;
-  selectedBranch?: string; // The branch selected by the user in the form
+  /** The commit created the branch: the destination page shows the PR banner, so no toast. */
+  isNewBranch?: boolean;
+  successMessage?: string;
+  handlers?: RequestHandlers<T>;
 }
 
-/**
- * Generic hook for handling provisioned resource operations across any resource type and repository provider.
- *
- * This hook is intentionally decoupled from specific components (like DashboardScene) to promote reusability.
- * Components are responsible for their own state management through specific workflow handlers.
- */
-export function useProvisionedRequestHandler<T>({
-  folderUID,
-  request,
-  workflow,
-  handlers,
-  successMessage,
-  repository,
-  resourceType,
-  selectedBranch,
-}: Props<T>) {
-  const dispatch = useDispatch();
-  // useRef to ensure handlers are only called once per request
-  const hasHandled = useRef(false);
-  const { setLastBranch } = useLastBranch();
-
-  useEffect(() => {
-    const repoType = repository?.type || 'git';
-    const info: ProvisionedOperationInfo = {
-      repoType,
-      resourceType,
-      workflow,
-    };
-
-    // Reset handler guard when a new request starts loading
-    if (request.isLoading) {
-      hasHandled.current = false;
-    }
-
-    if (request.isError) {
-      hasHandled.current = true;
-      handlers.onError?.(request.error, info);
-      return;
-    }
-
-    if (request.isSuccess && request.data && !hasHandled.current) {
-      hasHandled.current = true;
-      const { ref, path, urls, resource } = request.data;
-      // eslint-disable-next-line @typescript-eslint/consistent-type-assertions
-      const resourceData = resource.upsert as Resource<T>;
-
-      // Save the last used branch to local storage
-      if (workflow === 'branch' && ref) {
-        // For branch workflow, save the ref from the response
-        setLastBranch(repository?.name, ref);
-      } else if (workflow === 'write') {
-        // For write workflow, save the selectedBranch or fall back to repository branch
-        setLastBranch(repository?.name, selectedBranch || repository?.branch);
-      }
-
-      // Success message
-      const message = successMessage || getContextualSuccessMessage(info);
-      getAppEvents().publish({
-        type: AppEvents.alertSuccess.name,
-        payload: [message],
-      });
-
-      // Branch workflow
-      if (workflow === 'branch' && handlers.onBranchSuccess && ref && path) {
-        const branchData = { ref, path, urls };
-        handlers.onBranchSuccess?.(branchData, info, resourceData);
-      }
-
-      // Write workflow
-      if (workflow === 'write' && handlers.onWriteSuccess) {
-        if (folderUID) {
-          // refetch folder items after success if folderUID is passed in
-          dispatch(refetchChildren({ parentUID: folderUID || repository?.name, pageSize: PAGE_SIZE }));
-        }
-        handlers.onWriteSuccess(resourceData);
-      }
-
-      handlers.onDismiss?.();
-    }
-  }, [
-    request,
-    workflow,
-    handlers,
-    successMessage,
+function notifySaveSuccess(
+  {
+    ref,
     repository,
-    resourceType,
-    folderUID,
-    dispatch,
-    selectedBranch,
-    setLastBranch,
-  ]);
-}
+    urls,
+    successMessage,
+  }: {
+    ref?: string; // ref returned in the response data
+    repository?: RepositoryView;
+    urls?: Record<string, string>;
+    successMessage?: string;
+  },
+  dispatch: AppDispatch
+) {
+  const branch = ref || repository?.branch;
+  // Link to the configured path (e.g. /tree/main/dashboards) so users
+  // land where their resources live, not the repo root.
+  const repoFileUrl = repository?.path
+    ? getRepoFileUrl({
+        repoType: repository.type,
+        url: repository.url,
+        branch,
+        filePath: ensureFolderPathTrailingSlash(repository.path),
+      })
+    : undefined;
+  const linkUrl = repoFileUrl || urls?.repositoryURL || repository?.url;
 
-function getContextualSuccessMessage(info: ProvisionedOperationInfo): string {
-  const { resourceType } = info;
-
-  switch (resourceType) {
-    case 'dashboard':
-      return t('provisioned-resource-request-handler-dashboard', 'Dashboard saved successfully');
-    case 'folder':
-      return t('provisioned-resource-request-handler-folder', 'Folder created successfully');
-    default:
-      return t('provisioned-resource-request-handler', 'Resource saved successfully');
+  if (branch) {
+    // Uses dispatch(notifyApp(...)) instead of getAppEvents().publish() because AlertPayload only accepts strings
+    // and notifyApp supports a React component for rendering the branch name as a clickable link.
+    const component = createElement(PushSuccessMessage, { branch, url: linkUrl });
+    dispatch(notifyApp(createSuccessNotification('', '', undefined, component)));
+  } else {
+    const message = successMessage || t('provisioned-request.saved-success', 'Changes saved successfully');
+    getAppEvents().publish({
+      type: AppEvents.alertSuccess.name,
+      payload: [message],
+    });
   }
 }
 
-export type { ResourceType, ProvisionedOperationInfo, RequestHandlers, ResourceConfig };
+/**
+ * Generic handler for the result of provisioned resource mutations, across any
+ * resource type and repository provider.
+ *
+ * Call the returned function from the submit path; handle failures in the caller's catch:
+ *
+ *   const { handleSuccess } = useProvisionedRequestHandler({ repository, isNewBranch, handlers });
+ *   try {
+ *     const data = await mutation(args).unwrap();
+ *     handleSuccess(data);
+ *   } catch (error) {
+ *     showError(error);
+ *   }
+ *
+ * Per-call `overrides` shallow-merge over the hook options, for values only
+ * known at submit time (e.g. the folder a new resource was saved into).
+ */
+export function useProvisionedRequestHandler<T>(options: ProvisionedHandlerOptions<T> = {}) {
+  const dispatch = useDispatch();
+  const { setLastBranch } = useLastBranch();
+
+  const handleSuccess = (data: ResourceWrapper, overrides?: Partial<ProvisionedHandlerOptions<T>>) => {
+    const { folderUID, repository, resourceType, isNewBranch, successMessage, handlers } = {
+      ...options,
+      ...overrides,
+    };
+    const info: ProvisionedOperationInfo = { repoType: repository?.type || 'git', resourceType };
+
+    const { ref, path, urls, resource } = data;
+    // eslint-disable-next-line @typescript-eslint/consistent-type-assertions
+    const resourceData = resource.upsert as Resource<T>;
+
+    // The request only carries a ref for a branch commit, and the response echoes it; a direct
+    // write comes back without one.
+    const lastBranch = ref || repository?.branch;
+    if (lastBranch) {
+      setLastBranch(repository?.name, lastBranch);
+    }
+
+    // A new branch lands on a page with its own PR banner, so the toast would be noise.
+    if (!isNewBranch) {
+      notifySaveSuccess({ ref, repository, urls, successMessage }, dispatch);
+    }
+
+    if (ref && path && handlers?.onBranchSuccess) {
+      handlers.onBranchSuccess({ ref, path, urls }, info, resourceData, data);
+    }
+    if (!ref && handlers?.onWriteSuccess) {
+      if (folderUID) {
+        dispatch(refetchChildren({ parentUID: folderUID, pageSize: PAGE_SIZE }));
+      }
+      handlers.onWriteSuccess(resourceData, data);
+    }
+
+    handlers?.onDismiss?.();
+  };
+
+  return { handleSuccess };
+}
+
+export type { ProvisionedOperationInfo, RequestHandlers };

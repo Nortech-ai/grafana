@@ -1,30 +1,56 @@
 import { css, cx } from '@emotion/css';
-import { Draggable } from '@hello-pangea/dnd';
-import { useCallback, useState } from 'react';
+import { useCallback, useId, useState } from 'react';
 
-import { GrafanaTheme2 } from '@grafana/data';
+import { type GrafanaTheme2 } from '@grafana/data';
 import { selectors } from '@grafana/e2e-selectors';
 import { t } from '@grafana/i18n';
-import { SceneComponentProps } from '@grafana/scenes';
-import { clearButtonStyles, Icon, Tooltip, useElementSelection, usePointerDistance, useStyles2 } from '@grafana/ui';
+import { type SceneComponentProps } from '@grafana/scenes';
+import {
+  clearButtonStyles,
+  ClipboardButton,
+  Icon,
+  Tooltip,
+  useElementSelection,
+  usePointerDistance,
+  useStyles2,
+} from '@grafana/ui';
+import { useDragAndDrop } from '@grafana/ui/internal';
+import { isFullDashboardEditing } from 'app/features/dashboard-scene/scene/types/dashboard';
 
 import { useIsConditionallyHidden } from '../../conditional-rendering/hooks/useIsConditionallyHidden';
+import { useSoloPanelContext } from '../../solo/SoloPanelContext';
 import { isRepeatCloneOrChildOf } from '../../utils/clone';
 import { useDashboardState, useInterpolatedTitle } from '../../utils/utils';
 import { DashboardScene } from '../DashboardScene';
-import { useSoloPanelContext } from '../SoloPanelContext';
+import { SectionVariableControls } from '../VariableControls';
+import { LayoutModeIndicator } from '../layouts-shared/LayoutModeIndicator';
+import { mapIdToGridLayoutType } from '../layouts-shared/utils';
+import { DASHBOARD_DROP_TARGET_KEY_ATTR } from '../types/DashboardDropTarget';
 import { isDashboardLayoutGrid } from '../types/DashboardLayoutGrid';
 
-import { RowItem } from './RowItem';
+import { type RowItem } from './RowItem';
 
 export function RowItemRenderer({ model }: SceneComponentProps<RowItem>) {
-  const { layout, collapse: isCollapsed, fillScreen, hideHeader: isHeaderHidden, isDropTarget, key } = model.useState();
+  const {
+    layout,
+    collapse,
+    fillScreen,
+    hideHeader: isHeaderHidden,
+    isDropTarget,
+    key,
+    repeatSourceKey,
+  } = model.useState();
+  const contentId = useId();
+  const isCollapsed = collapse && !isHeaderHidden; // never allow a row without a header to be collapsed
   const isClone = isRepeatCloneOrChildOf(model);
-  const { isEditing } = useDashboardState(model);
+  const dashboardState = useDashboardState(model);
+  const isEditing = isFullDashboardEditing(dashboardState);
+  const { planning } = dashboardState;
   const [isConditionallyHidden, conditionalRenderingClass, conditionalRenderingOverlay] = useIsConditionallyHidden(
     model.state.conditionalRendering
   );
-  const { isSelected, onSelect, isSelectable } = useElementSelection(key);
+  const { isSelected, onSelect, isSelectable, onClear: onClearSelection } = useElementSelection(key);
+  const { isSelected: isSourceSelected } = useElementSelection(repeatSourceKey);
   const title = useInterpolatedTitle(model);
   const { rows } = model.getParentLayout().useState();
   const styles = useStyles2(getStyles);
@@ -32,6 +58,7 @@ export function RowItemRenderer({ model }: SceneComponentProps<RowItem>) {
   const isTopLevel = model.parent?.parent instanceof DashboardScene;
   const pointerDistance = usePointerDistance();
   const soloPanelContext = useSoloPanelContext();
+  const rowVariablesSet = model.state.$variables;
 
   const myIndex = rows.findIndex((row) => row === model);
 
@@ -42,8 +69,10 @@ export function RowItemRenderer({ model }: SceneComponentProps<RowItem>) {
   const [selectableHighlight, setSelectableHighlight] = useState(false);
   const onHeaderEnter = useCallback(() => setSelectableHighlight(true), []);
   const onHeaderLeave = useCallback(() => setSelectableHighlight(false), []);
+  const layoutType = mapIdToGridLayoutType(layout.descriptor.id);
 
   const isDraggable = !isClone && isEditing;
+  const { Draggable } = useDragAndDrop(isDraggable);
 
   if (isHidden) {
     return null;
@@ -61,6 +90,7 @@ export function RowItemRenderer({ model }: SceneComponentProps<RowItem>) {
         !isTopLevel && styles.rowTitleNested,
         isCollapsed && styles.rowTitleCollapsed
       )}
+      data-testid={selectors.components.DashboardRow.title(title)}
     >
       {!model.hasUniqueTitle() && (
         <Tooltip content={t('dashboard.rows-layout.row-warning.title-not-unique', 'This title is not unique')}>
@@ -84,16 +114,17 @@ export function RowItemRenderer({ model }: SceneComponentProps<RowItem>) {
             dragProvided.innerRef(ref);
             model.containerRef.current = ref;
           }}
-          data-dashboard-drop-target-key={isDashboardLayoutGrid(layout) ? model.state.key : undefined}
+          {...{ [DASHBOARD_DROP_TARGET_KEY_ATTR]: isDashboardLayoutGrid(layout) ? model.state.key : undefined }}
           className={cx(
             styles.wrapper,
+            'dashboard-row-wrapper',
             !isCollapsed && styles.wrapperNotCollapsed,
             dragSnapshot.isDragging && styles.dragging,
             isCollapsed && styles.wrapperCollapsed,
             shouldGrow && styles.wrapperGrow,
             conditionalRenderingClass,
-            !isClone && isSelected && 'dashboard-selected-element',
-            !isClone && !isSelected && selectableHighlight && 'dashboard-selectable-element',
+            !isSelected && !isSourceSelected && selectableHighlight && 'dashboard-selectable-element',
+            (isSelected || isSourceSelected) && 'dashboard-selected-element',
             isDropTarget && 'dashboard-drop-target'
           )}
           onPointerDown={(evt) => {
@@ -102,7 +133,7 @@ export function RowItemRenderer({ model }: SceneComponentProps<RowItem>) {
           }}
           onPointerUp={(evt) => {
             // If we selected and are clicking a button inside row header then don't de-select row
-            if (isSelected && evt.target instanceof Element && evt.target.closest('button')) {
+            if (evt.target instanceof Element && evt.target.closest('button')) {
               // Stop propagation otherwise dashboaed level onPointerDown will de-select row
               evt.stopPropagation();
               return;
@@ -122,26 +153,51 @@ export function RowItemRenderer({ model }: SceneComponentProps<RowItem>) {
               className={cx(styles.rowHeader, 'dashboard-row-header')}
               onMouseEnter={isSelectable ? onHeaderEnter : undefined}
               onMouseLeave={isSelectable ? onHeaderLeave : undefined}
+              data-dashboard-element-key={key}
+              data-dashboard-element-type="row"
               {...dragProvided.dragHandleProps}
             >
               <button
-                onClick={() => model.onCollapseToggle()}
+                onClick={(evt) => {
+                  model.onCollapseToggle();
+                  onClearSelection?.();
+                }}
                 className={cx(clearStyles, styles.rowTitleButton)}
+                aria-expanded={!isCollapsed}
+                aria-controls={contentId}
                 aria-label={
                   isCollapsed
-                    ? t('dashboard.rows-layout.row.expand', 'Expand row')
-                    : t('dashboard.rows-layout.row.collapse', 'Collapse row')
+                    ? t('dashboard.rows-layout.row.expand', 'Expand row {{title}}', { title })
+                    : t('dashboard.rows-layout.row.collapse', 'Collapse row {{title}}', { title })
                 }
-                data-testid={selectors.components.DashboardRow.title(title!)}
+                data-testid={selectors.components.DashboardRow.toggle(title)}
               >
                 <Icon name={isCollapsed ? 'angle-right' : 'angle-down'} />
                 {!isEditing && titleElement}
               </button>
               {isEditing && titleElement}
+              {!isEditing && !planning && (
+                <ClipboardButton
+                  icon="link"
+                  size="sm"
+                  fill="text"
+                  variant="secondary"
+                  className={cx(styles.copyLinkButton, 'dashboard-row-header-copy-link')}
+                  aria-label={t('dashboard.rows-layout.row.copy-link', 'Copy link to row')}
+                  tooltip={t('dashboard.rows-layout.row.copy-link', 'Copy link to row')}
+                  getText={() => model.getUrl()}
+                />
+              )}
+              {isEditing && layoutType && <LayoutModeIndicator layoutType={layoutType} className="layout-indicator" />}
               {isDraggable && <Icon name="draggabledots" className="dashboard-row-header-drag-handle" />}
             </div>
           )}
-          {!isCollapsed && <layout.Component model={layout} />}
+          {!isCollapsed && (
+            <div className={styles.rowLayoutWrapper} id={contentId}>
+              {rowVariablesSet && <SectionVariableControls variableSet={rowVariablesSet} />}
+              <layout.Component model={layout} />
+            </div>
+          )}
           {conditionalRenderingOverlay}
         </div>
       )}
@@ -156,15 +212,20 @@ function getStyles(theme: GrafanaTheme2) {
       gap: theme.spacing(1),
       padding: theme.spacing(0.5, 0.5, 0.5, 0),
       alignItems: 'center',
-      justifyContent: 'space-between',
+      justifyContent: 'flex-start',
       marginBottom: theme.spacing(1),
 
       '& .dashboard-row-header-drag-handle': css({
         opacity: 0,
+        // Keep the drag handle at the far right now that the header is left-aligned.
+        marginLeft: 'auto',
 
         [theme.transitions.handleMotion('no-preference', 'reduce')]: {
           transition: 'opacity 0.25s',
         },
+      }),
+      '& .layout-indicator': css({
+        display: 'none',
       }),
 
       '&:hover': css({
@@ -182,6 +243,17 @@ function getStyles(theme: GrafanaTheme2) {
       minWidth: 0,
       gap: theme.spacing(1),
     }),
+    copyLinkButton: css({
+      opacity: 0,
+
+      [theme.transitions.handleMotion('no-preference', 'reduce')]: {
+        transition: 'opacity 0.25s',
+      },
+
+      '&:focus-visible': {
+        opacity: 1,
+      },
+    }),
     rowTitle: css({
       display: 'flex',
       alignItems: 'center',
@@ -192,7 +264,8 @@ function getStyles(theme: GrafanaTheme2) {
       overflow: 'hidden',
       textOverflow: 'ellipsis',
       maxWidth: '100%',
-      flexGrow: 1,
+      flexGrow: 0,
+      flexShrink: 1,
       minWidth: 0,
     }),
     rowTitleHidden: css({
@@ -213,10 +286,32 @@ function getStyles(theme: GrafanaTheme2) {
     wrapper: css({
       display: 'flex',
       flexDirection: 'column',
-      // Without this min height, the custom grid (SceneGridLayout) wont render
+      // Without this min height, the custom grid (SceneGridLayout) wont render
       // should be 1px more than row header + padding + margin
       // consist of lineHeight + paddingBlock + margin + 0.125 = 39px
       minHeight: theme.spacing(2.75 + 1 + 1 + 0.125),
+
+      // Show grid controls when hovering anywhere on the row
+      '&:hover .dashboard-canvas-controls': {
+        opacity: 1,
+      },
+      // But hide controls inside nested rows (they'll show when that row is hovered)
+      '&:hover .dashboard-row-wrapper .dashboard-canvas-controls': {
+        opacity: 0,
+      },
+      // Re-enable for the specific nested row being hovered
+      '&:hover .dashboard-row-wrapper:hover .dashboard-canvas-controls': {
+        opacity: 1,
+      },
+      // Reveal this row's layout indicator when hovering or focusing anywhere on the row
+      '&:hover > .dashboard-row-header .layout-indicator, &:focus-within > .dashboard-row-header .layout-indicator': {
+        display: 'inline-block',
+      },
+      // Reveal this row's copy link button when hovering anywhere on the row
+      // (child selector so hovering an outer row does not reveal nested rows' buttons)
+      '&:hover > .dashboard-row-header .dashboard-row-header-copy-link': {
+        opacity: 1,
+      },
     }),
     wrapperNotCollapsed: css({
       '> div:nth-child(2)': {
@@ -237,6 +332,7 @@ function getStyles(theme: GrafanaTheme2) {
     }),
     dragging: css({
       cursor: 'move',
+      backgroundColor: theme.colors.background.canvas,
     }),
     wrapperGrow: css({
       flexGrow: 1,
@@ -258,6 +354,13 @@ function getStyles(theme: GrafanaTheme2) {
       display: 'flex',
       alignItems: 'center',
       paddingLeft: theme.spacing(1),
+    }),
+    rowLayoutWrapper: css({
+      display: 'flex',
+      flexDirection: 'column',
+      flex: 1,
+      minHeight: 0,
+      height: '100%',
     }),
   };
 }

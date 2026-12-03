@@ -8,33 +8,33 @@ import (
 	restclient "k8s.io/client-go/rest"
 
 	"github.com/grafana/grafana-app-sdk/app"
-	appsdkapiserver "github.com/grafana/grafana-app-sdk/k8s/apiserver"
 	"github.com/grafana/grafana-app-sdk/simple"
-	"github.com/grafana/grafana/apps/example/pkg/apis"
 	"github.com/grafana/grafana/apps/example/pkg/apis/example/v1alpha1"
+	"github.com/grafana/grafana/apps/example/pkg/apis/manifestdata"
 	exampleapp "github.com/grafana/grafana/apps/example/pkg/app"
+	appsdkapiserver "github.com/grafana/grafana/pkg/apiserver/appsdk"
 	"github.com/grafana/grafana/pkg/services/featuremgmt"
 	"github.com/grafana/grafana/pkg/setting"
 )
 
 var (
-	_ appsdkapiserver.AppInstaller = (*ExampleAppInstaller)(nil)
+	_ appsdkapiserver.AppInstaller = (*AppInstaller)(nil)
 )
 
-type ExampleAppInstaller struct {
+type AppInstaller struct {
 	appsdkapiserver.AppInstaller
 	cfg *setting.Cfg
 }
 
-func (e ExampleAppInstaller) GetAuthorizer() authorizer.Authorizer {
+func (e AppInstaller) GetAuthorizer() authorizer.Authorizer {
 	return exampleapp.GetAuthorizer()
 }
 
 func RegisterAppInstaller(
 	cfg *setting.Cfg,
 	features featuremgmt.FeatureToggles,
-) (*ExampleAppInstaller, error) {
-	installer := &ExampleAppInstaller{
+) (*AppInstaller, error) {
+	installer := &AppInstaller{
 		cfg: cfg,
 	}
 	// Config specific to the app. This can pull from feature flags or setting.Cfg.
@@ -45,7 +45,7 @@ func RegisterAppInstaller(
 	// Set specificConfig.EnableReconciler to true IFF the v1alpha1 API is enabled in the runtime config.
 	// This is example-app-specific, as the version the reconciler uses is not served by default and must be enabled via an override.
 	apiserverRuntimeCfg := cfg.SectionWithEnvOverrides("grafana-apiserver").Key("runtime_config").String()
-	for _, s := range strings.Split(apiserverRuntimeCfg, ",") {
+	for s := range strings.SplitSeq(apiserverRuntimeCfg, ",") {
 		if len(s) == 0 {
 			continue
 		}
@@ -59,18 +59,18 @@ func RegisterAppInstaller(
 	}
 
 	// Provider is the app provider, which contains the AppManifest, app-specific-config, and the New function for the app
-	provider := simple.NewAppProvider(apis.LocalManifest(), specificConfig, exampleapp.New)
+	provider := simple.NewAppProvider(manifestdata.LocalManifest(), specificConfig, exampleapp.New)
 
 	// appConfig is used alongside the provider for registrion.
 	// Most of the data is redunant, this may be more optimized in the future.
 	appConfig := app.Config{
 		KubeConfig:     restclient.Config{}, // this will be overridden by the installer's InitializeApp method
-		ManifestData:   *apis.LocalManifest().ManifestData,
+		ManifestData:   *manifestdata.LocalManifest().ManifestData,
 		SpecificConfig: specificConfig,
 	}
-	// NewDefaultInstaller gets us the installer we need to underly the ExampleAppInstaller type.
+	// NewDefaultInstaller gets us the installer we need to underly the AppInstaller type.
 	// It does all the hard work of installing our app to the grafana API server
-	i, err := appsdkapiserver.NewDefaultAppInstaller(provider, appConfig, apis.NewGoTypeAssociator())
+	i, err := appsdkapiserver.NewDefaultAppInstaller(provider, appConfig, manifestdata.NewGoTypeAssociator())
 	if err != nil {
 		return nil, err
 	}

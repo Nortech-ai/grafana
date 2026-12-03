@@ -1,6 +1,6 @@
 import { css, cx } from '@emotion/css';
 
-import { GrafanaTheme2 } from '@grafana/data';
+import { type GrafanaTheme2 } from '@grafana/data';
 
 import { getFocusStyles } from '../../themes/mixins';
 import { getInputStyles } from '../Input/Input';
@@ -43,13 +43,23 @@ export const getMultiComboboxStyles = (
         },
       })
     ),
+    prefixIcon: css({
+      alignItems: 'center',
+      color: theme.colors.text.secondary,
+      display: 'flex',
+      marginLeft: theme.spacing(0.5),
+      height: `calc(${theme.spacing(theme.components.height.md)} - (2 * ${theme.spacing(0.5)}) - 2px)`,
+      lineHeight: `calc(${theme.spacing(theme.components.height.md)} - (2 * ${theme.spacing(0.5)}) - 2px)`,
+    }),
     input: css({
       border: 'none',
       outline: 'none',
       background: 'transparent',
       flexGrow: 1,
+      height: `calc(${theme.spacing(theme.components.height.md)} - (2 * ${theme.spacing(0.5)}) - 2px)`,
+      lineHeight: `calc(${theme.spacing(theme.components.height.md)} - (2 * ${theme.spacing(0.5)}) - 2px)`,
       maxWidth: '100%',
-      minWidth: 40, // This is a bit arbitrary, but is used to leave some space for clicking. This will override the minWidth property
+      minWidth: 20, // This is a bit arbitrary, but is used to leave some space for clicking. This will override the minWidth property
       '&::placeholder': {
         color: theme.colors.text.disabled,
       },
@@ -59,9 +69,17 @@ export const getMultiComboboxStyles = (
       },
       cursor: 'pointer',
     }),
-
+    overflowWrapper: css({
+      display: 'flex',
+      flexDirection: 'row',
+      gap: theme.spacing(1),
+      height: `calc(${theme.spacing(theme.components.height.md)} - (2 * ${theme.spacing(0.5)}) - 2px)`,
+      lineHeight: `calc(${theme.spacing(theme.components.height.md)} - (2 * ${theme.spacing(0.5)}) - 2px)`,
+      marginLeft: theme.spacing(0.5),
+    }),
     pillWrapper: css({
       display: 'inline-flex',
+      alignItems: 'center',
       flexWrap: isOpen ? 'wrap' : 'nowrap',
       flexGrow: 1,
       minWidth: '50px',

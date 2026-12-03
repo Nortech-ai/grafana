@@ -1,12 +1,13 @@
 import { css } from '@emotion/css';
 import { take, takeRight, uniqueId } from 'lodash';
-import { FC } from 'react';
+import { type FC } from 'react';
 
-import { GrafanaTheme2 } from '@grafana/data';
-import { Stack, getTagColorsFromName, useStyles2 } from '@grafana/ui';
-import { ObjectMatcher } from 'app/plugins/datasource/alertmanager/types';
+import { MatcherBadge as MatcherBadgeView } from '@grafana/alerting/unstable';
+import { type GrafanaTheme2 } from '@grafana/data';
+import { Stack, useStyles2 } from '@grafana/ui';
+import { type ObjectMatcher } from 'app/plugins/datasource/alertmanager/types';
 
-import { MatcherFormatter, matcherFormatter } from '../../utils/matchers';
+import { type MatcherFormatter, matcherPartsFormatter } from '../../utils/matchers';
 import { PopupCard } from '../HoverCard';
 
 type MatchersProps = { matchers: ObjectMatcher[]; formatter?: MatcherFormatter };
@@ -22,31 +23,28 @@ const Matchers: FC<MatchersProps> = ({ matchers, formatter = 'default' }) => {
   const hasMoreMatchers = rest.length > 0;
 
   return (
-    <span data-testid="label-matchers">
-      <Stack direction="row" gap={1} alignItems="center" wrap={'wrap'}>
-        {firstFew.map((matcher) => (
-          <MatcherBadge key={uniqueId()} matcher={matcher} formatter={formatter} />
-        ))}
-        {/* TODO hover state to show all matchers we're not showing */}
-        {hasMoreMatchers && (
-          <PopupCard
-            arrow
-            placement="top"
-            content={
-              <>
-                {rest.map((matcher) => (
-                  <MatcherBadge key={uniqueId()} matcher={matcher} />
-                ))}
-              </>
-            }
-          >
-            <span>
-              <div className={styles.metadata}>{`and ${rest.length} more`}</div>
-            </span>
-          </PopupCard>
-        )}
-      </Stack>
-    </span>
+    <Stack direction="row" gap={1} alignItems="center" wrap="wrap" data-testid="label-matchers">
+      {firstFew.map((matcher) => (
+        <MatcherBadge key={uniqueId()} matcher={matcher} formatter={formatter} />
+      ))}
+      {hasMoreMatchers && (
+        <PopupCard
+          arrow
+          placement="top"
+          content={
+            <Stack direction="column" gap={1} alignItems="start" justifyContent="start">
+              {rest.map((matcher) => (
+                <MatcherBadge key={uniqueId()} matcher={matcher} />
+              ))}
+            </Stack>
+          }
+        >
+          <span>
+            <div className={styles.metadata}>{`and ${rest.length} more`}</div>
+          </span>
+        </PopupCard>
+      )}
+    </Stack>
   );
 };
 
@@ -56,37 +54,13 @@ interface MatcherBadgeProps {
 }
 
 export const MatcherBadge: FC<MatcherBadgeProps> = ({ matcher, formatter = 'default' }) => {
-  const styles = useStyles2(getStyles);
+  const [name, operator, value] = matcherPartsFormatter[formatter](matcher);
 
-  return (
-    <div className={styles.matcher(matcher[0]).wrapper}>
-      <Stack direction="row" gap={0} alignItems="baseline">
-        {matcherFormatter[formatter](matcher)}
-      </Stack>
-    </div>
-  );
+  // color by the raw label name so the color doesn't change between formatters
+  return <MatcherBadgeView name={name} operator={operator} value={value} color={matcher[0]} />;
 };
 
 const getStyles = (theme: GrafanaTheme2) => ({
-  matcher: (label: string) => {
-    const { color, borderColor } = getTagColorsFromName(label);
-
-    return {
-      wrapper: css({
-        color: '#fff',
-        background: color,
-        padding: `${theme.spacing(0.33)} ${theme.spacing(0.66)}`,
-        fontSize: theme.typography.bodySmall.fontSize,
-
-        border: `solid 1px ${borderColor}`,
-        borderRadius: theme.shape.borderRadius(2),
-
-        // Ensure we preserve whitespace, as otherwise it's not noticeable _at all_
-        // when rendering the matcher, and is only noticeable when editing
-        whiteSpace: 'pre',
-      }),
-    };
-  },
   metadata: css({
     color: theme.colors.text.secondary,
 

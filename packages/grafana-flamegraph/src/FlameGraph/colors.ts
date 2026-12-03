@@ -1,7 +1,7 @@
-import { scaleLinear } from 'd3';
+import { scaleLinear } from 'd3-scale';
 import color from 'tinycolor2';
 
-import { GrafanaTheme2 } from '@grafana/data';
+import { type GrafanaTheme2 } from '@grafana/data';
 
 import { ColorSchemeDiff } from '../types';
 
@@ -35,6 +35,12 @@ const packageColors = [
   color({ r: 214, g: 131, b: 206 }),
   color({ r: 128, g: 110, b: 183 }),
 ];
+
+// Painted on top of the bar palettes, which are light in both themes (light mode brightens them further).
+// These can't come from the app theme: a theme token follows the app surface, not the bar, so in dark mode
+// it resolves light and disappears against the bar it sits on.
+export const BAR_TEXT_COLOR = '#222222';
+export const BAR_GROUP_STRIP_COLOR = '#666666';
 
 const byValueMinColor = getBarColorByValue(1, 100, 0, 1);
 const byValueMaxColor = getBarColorByValue(100, 100, 0, 1);

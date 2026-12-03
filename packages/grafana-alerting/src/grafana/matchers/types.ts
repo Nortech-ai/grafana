@@ -1,4 +1,4 @@
-import { RoutingTreeMatcher } from '../api/notifications/v0alpha1/notifications.api.gen';
+import { type RoutingTreeMatcher } from '../api/notifications';
 
 export type Label = [string, string];
 

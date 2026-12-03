@@ -1,39 +1,44 @@
 import {
-  ConstantVariableModel,
-  CustomVariableModel,
-  DataSourceVariableModel,
-  GroupByVariableModel,
-  IntervalVariableModel,
+  type ConstantVariableModel,
+  type CustomVariableModel,
+  type DataSourceVariableModel,
+  type GroupByVariableModel,
+  type IntervalVariableModel,
   LoadingState,
-  QueryVariableModel,
-  SwitchVariableModel,
-  TextBoxVariableModel,
-  TypedVariableModel,
+  type QueryVariableModel,
+  type SwitchVariableModel,
+  type TextBoxVariableModel,
+  type TypedVariableModel,
 } from '@grafana/data';
 import { config } from '@grafana/runtime';
 import {
   AdHocFiltersVariable,
   CustomVariable,
   DataSourceVariable,
+  EmbeddedScene,
   GroupByVariable,
   QueryVariable,
+  SceneFlexLayout,
   SceneVariableSet,
+  ScopesVariable,
   SwitchVariable,
+  TestVariable,
 } from '@grafana/scenes';
-import { defaultDashboard, defaultTimePickerConfig, VariableType } from '@grafana/schema';
+import { defaultDashboard, defaultTimePickerConfig, type VariableType } from '@grafana/schema';
+import { setTestFlags } from '@grafana/test-utils/unstable';
 import { DashboardModel } from 'app/features/dashboard/state/DashboardModel';
+import { adHocBuilder } from 'app/features/variables/shared/testing/builders';
 
+import { ReportInteractionBehavior } from '../scene/ReportInteractionBehavior';
 import { SnapshotVariable } from '../serialization/custom-variables/SnapshotVariable';
 import { NEW_LINK } from '../settings/links/utils';
 
-import { createSceneVariableFromVariableModel, createVariablesForSnapshot } from './variables';
+import { createSceneVariableFromVariableModel, createVariablesForSnapshot, getUserDefinedVariables } from './variables';
 
-// mock getDataSourceSrv.getInstanceSettings()
+// mock getDataSourceInstanceSettings()
 jest.mock('@grafana/runtime', () => ({
   ...jest.requireActual('@grafana/runtime'),
-  getDataSourceSrv: () => ({
-    getInstanceSettings: jest.fn(),
-  }),
+  getDataSourceInstanceSettings: jest.fn().mockResolvedValue(undefined),
 }));
 
 describe('when creating variables objects', () => {
@@ -104,6 +109,7 @@ describe('when creating variables objects', () => {
       type: 'custom',
       value: 'a',
       hide: 0,
+      valuesFormat: 'csv',
     });
   });
 
@@ -184,6 +190,7 @@ describe('when creating variables objects', () => {
       query: 'SHOW TAG VALUES  WITH KEY = "datacenter" ',
       refresh: 1,
       regex: '',
+      regexApplyTo: 'value',
       skipUrlSync: false,
       sort: 0,
       text: 'America',
@@ -439,6 +446,8 @@ describe('when creating variables objects', () => {
       key: expect.any(String),
       description: 'Adhoc Description',
       allowCustomValue: false,
+      applicabilityEnabled: false,
+      $behaviors: [expect.any(ReportInteractionBehavior), migrated.getRecommendations()],
       hide: 0,
       label: 'Adhoc Label',
       name: 'adhoc',
@@ -459,6 +468,10 @@ describe('when creating variables objects', () => {
       applyMode: 'auto',
       useQueriesAsFilterForOptions: true,
       supportsMultiValueOperators: false,
+      enableGroupBy: false,
+      drilldownRecommendationsEnabled: true,
+      collapsible: true,
+      layout: 'combobox',
     });
   });
 
@@ -517,6 +530,8 @@ describe('when creating variables objects', () => {
     expect(filterVarState).toEqual({
       key: expect.any(String),
       description: 'Adhoc Description',
+      applicabilityEnabled: false,
+      $behaviors: [expect.any(ReportInteractionBehavior), migrated.getRecommendations()],
       hide: 0,
       label: 'Adhoc Label',
       name: 'adhoc',
@@ -544,6 +559,31 @@ describe('when creating variables objects', () => {
       ],
       useQueriesAsFilterForOptions: true,
       supportsMultiValueOperators: false,
+      enableGroupBy: false,
+      drilldownRecommendationsEnabled: true,
+      collapsible: true,
+      layout: 'combobox',
+    });
+  });
+
+  describe('when the perPanelNonApplicableDrilldowns flag is on', () => {
+    beforeEach(() => {
+      setTestFlags({ perPanelNonApplicableDrilldowns: true });
+    });
+
+    afterEach(() => {
+      setTestFlags({});
+    });
+
+    it('should enable applicability on adhoc variables', () => {
+      const variable = adHocBuilder()
+        .withName('adhoc')
+        .withDatasource({ uid: 'gdev-prometheus', type: 'prometheus' })
+        .build();
+
+      const migrated = createSceneVariableFromVariableModel(variable) as AdHocFiltersVariable;
+
+      expect(migrated.state.applicabilityEnabled).toBe(true);
     });
   });
 
@@ -598,7 +638,9 @@ describe('when creating variables objects', () => {
       expect(migrated).toBeInstanceOf(GroupByVariable);
       expect(groupbyVarState).toEqual({
         key: expect.any(String),
+        $behaviors: [migrated.getRecommendations()],
         description: 'GroupBy Description',
+        applicabilityEnabled: false,
         hide: 0,
         defaultOptions: [
           {
@@ -626,6 +668,7 @@ describe('when creating variables objects', () => {
         datasource: { uid: 'gdev-prometheus', type: 'prometheus' },
         applyMode: 'auto',
         allowCustomValue: true,
+        drilldownRecommendationsEnabled: true,
       });
     });
   });
@@ -1012,5 +1055,60 @@ describe('when creating snapshot variables from dashboard model', () => {
     expect(intervalSnapshot.state.value).toBe('10s');
     expect(intervalSnapshot.state.text).toBe('10s');
     expect(intervalSnapshot.state.isReadOnly).toBe(true);
+  });
+});
+
+describe('getUserDefinedVariables', () => {
+  it('should exclude ScopesVariable and return only user-defined variables', () => {
+    const userVar = new TestVariable({ name: 'myVar' });
+    const scopesVar = new ScopesVariable({ enable: true });
+    const scene = new EmbeddedScene({
+      $variables: new SceneVariableSet({ variables: [scopesVar, userVar] }),
+      body: new SceneFlexLayout({ children: [] }),
+    });
+
+    const result = getUserDefinedVariables(scene);
+
+    expect(result).toHaveLength(1);
+    expect(result[0]).toBe(userVar);
+  });
+
+  it('includes dashboard-level variables when called from a section with its own variables', () => {
+    const dashboardVar = new TestVariable({ name: 'instance' });
+    const tabVar = new TestVariable({ name: 'detected_app' });
+
+    const section = new SceneFlexLayout({
+      $variables: new SceneVariableSet({ variables: [tabVar] }),
+      children: [],
+    });
+
+    new EmbeddedScene({
+      $variables: new SceneVariableSet({ variables: [dashboardVar] }),
+      body: section,
+    });
+
+    const result = getUserDefinedVariables(section);
+
+    expect(result.map((v) => v.state.name)).toEqual(['detected_app', 'instance']);
+  });
+
+  it('lets the nearest variable shadow a dashboard-level variable with the same name', () => {
+    const dashboardVar = new TestVariable({ name: 'instance' });
+    const sectionVar = new TestVariable({ name: 'instance' });
+
+    const section = new SceneFlexLayout({
+      $variables: new SceneVariableSet({ variables: [sectionVar] }),
+      children: [],
+    });
+
+    new EmbeddedScene({
+      $variables: new SceneVariableSet({ variables: [dashboardVar] }),
+      body: section,
+    });
+
+    const result = getUserDefinedVariables(section);
+
+    expect(result).toHaveLength(1);
+    expect(result[0]).toBe(sectionVar);
   });
 });

@@ -1,7 +1,7 @@
-import * as React from 'react';
+import type * as React from 'react';
 
 import { LoadingIndicator } from './LoadingIndicator';
-import { PanelChrome as PanelChromeComponent, PanelChromeProps } from './PanelChrome';
+import { PanelChrome as PanelChromeComponent, type PanelChromeProps } from './PanelChrome';
 import { TitleItem } from './TitleItem';
 
 /**
@@ -33,8 +33,14 @@ export {
   type LoadingIndicatorProps as PanelChromeLoadingIndicatorProps,
 } from './LoadingIndicator';
 
-export { PanelDescription } from './PanelDescription';
-
-export { usePanelContext, PanelContextProvider, type PanelContext, PanelContextRoot } from './PanelContext';
+export {
+  usePanelContext,
+  PanelContextProvider,
+  type PanelContext,
+  type PanelRuntimeTransformations,
+  type AdHocTransformationsState,
+  PanelContextRoot,
+} from './PanelContext';
+export { useAdHocTransformations } from './useAdHocTransformations';
 
 export * from './types';

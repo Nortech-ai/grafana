@@ -2,94 +2,143 @@ package user
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"net/url"
+	"strconv"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apiserver/pkg/registry/rest"
 
+	iamv0alpha1 "github.com/grafana/grafana/apps/iam/pkg/apis/iam/v0alpha1"
+	"github.com/grafana/grafana/pkg/apimachinery/identity"
 	legacyiamv0 "github.com/grafana/grafana/pkg/apis/iam/v0alpha1"
 	"github.com/grafana/grafana/pkg/registry/apis/iam/common"
-	"github.com/grafana/grafana/pkg/registry/apis/iam/legacy"
-	"github.com/grafana/grafana/pkg/services/apiserver/endpoints/request"
+	"github.com/grafana/grafana/pkg/storage/legacysql/dualwrite"
+	"github.com/grafana/grafana/pkg/storage/unified/resource"
 )
 
 var (
-	_ rest.Storage         = (*LegacyUserTeamREST)(nil)
-	_ rest.StorageMetadata = (*LegacyUserTeamREST)(nil)
-	_ rest.Connecter       = (*LegacyUserTeamREST)(nil)
+	_ rest.Storage         = (*UserTeamREST)(nil)
+	_ rest.StorageMetadata = (*UserTeamREST)(nil)
+	_ rest.Connecter       = (*UserTeamREST)(nil)
 )
 
-func NewLegacyTeamMemberREST(store legacy.LegacyIdentityStore) *LegacyUserTeamREST {
-	return &LegacyUserTeamREST{store}
+type UserTeamREST struct {
+	backends *dualwrite.Selector[UserTeamsBackend]
+	tracer   trace.Tracer
 }
 
-type LegacyUserTeamREST struct {
-	store legacy.LegacyIdentityStore
+func NewUserTeamREST(backends *dualwrite.Selector[UserTeamsBackend], tracer trace.Tracer) *UserTeamREST {
+	return &UserTeamREST{backends: backends, tracer: tracer}
 }
 
 // New implements rest.Storage.
-func (s *LegacyUserTeamREST) New() runtime.Object {
+func (s *UserTeamREST) New() runtime.Object {
 	return &legacyiamv0.UserTeamList{}
 }
 
 // Destroy implements rest.Storage.
-func (s *LegacyUserTeamREST) Destroy() {}
+func (s *UserTeamREST) Destroy() {}
 
 // ProducesMIMETypes implements rest.StorageMetadata.
-func (s *LegacyUserTeamREST) ProducesMIMETypes(verb string) []string {
+func (s *UserTeamREST) ProducesMIMETypes(verb string) []string {
 	return []string{"application/json"}
 }
 
 // ProducesObject implements rest.StorageMetadata.
-func (s *LegacyUserTeamREST) ProducesObject(verb string) interface{} {
+func (s *UserTeamREST) ProducesObject(verb string) interface{} {
 	return s.New()
 }
 
 // Connect implements rest.Connecter.
-func (s *LegacyUserTeamREST) Connect(ctx context.Context, name string, options runtime.Object, responder rest.Responder) (http.Handler, error) {
-	ns, err := request.NamespaceInfoFrom(ctx, true)
-	if err != nil {
-		return nil, err
-	}
-
+func (s *UserTeamREST) Connect(ctx context.Context, name string, _ runtime.Object, responder rest.Responder) (http.Handler, error) {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		res, err := s.store.ListUserTeams(ctx, ns, legacy.ListUserTeamsQuery{
-			UserUID:    name,
-			Pagination: common.PaginationFromListQuery(r.URL.Query()),
-		})
+		ctx, span := s.tracer.Start(r.Context(), "user.teams")
+		defer span.End()
+
+		queryParams, err := url.ParseQuery(r.URL.RawQuery)
 		if err != nil {
 			responder.Error(err)
 			return
 		}
 
-		list := &legacyiamv0.UserTeamList{Items: make([]legacyiamv0.UserTeam, 0, len(res.Items))}
-
-		for _, m := range res.Items {
-			list.Items = append(list.Items, mapToUserTeam(m))
+		requester, err := identity.GetRequester(ctx)
+		if err != nil {
+			responder.Error(apierrors.NewUnauthorized("no identity found"))
+			return
 		}
 
-		list.Continue = common.OptionalFormatInt(res.Continue)
+		limit := common.DefaultListLimit
+		if queryParams.Has("limit") {
+			limit, _ = strconv.Atoi(queryParams.Get("limit"))
+		}
+		if limit > common.MaxListLimit {
+			http.Error(w, fmt.Sprintf("limit parameter exceeds maximum of %d", common.MaxListLimit), http.StatusBadRequest)
+			return
+		}
+		if limit < 1 {
+			limit = common.DefaultListLimit
+		}
 
-		responder.Object(http.StatusOK, list)
+		// Keep existing tokens valid across backend changes and rolling upgrades.
+		var after []string
+		if cont := queryParams.Get("continue"); cont != "" {
+			token, err := resource.GetContinueToken(cont)
+			if err != nil {
+				span.SetStatus(codes.Error, "invalid continue token")
+				span.RecordError(err)
+				http.Error(w, fmt.Sprintf("invalid continue token: %v", err), http.StatusBadRequest)
+				return
+			}
+			after = token.SearchAfter
+		}
+
+		span.SetAttributes(attribute.Int("limit", limit),
+			attribute.String("name", name),
+			attribute.StringSlice("search_after", after))
+
+		backend, err := s.backends.Resolve(ctx)
+		if err != nil {
+			responder.Error(apierrors.NewInternalError(err))
+			return
+		}
+		page, err := backend.ListUserTeams(ctx, UserTeamsQuery{
+			Namespace: requester.GetNamespace(),
+			UserUID:   name,
+			Limit:     int64(limit),
+			After:     after,
+			Explain:   queryParams.Has("explain") && queryParams.Get("explain") != "false",
+		})
+		if err != nil {
+			responder.Error(err)
+			return
+		}
+		response := &iamv0alpha1.GetUserTeamsResponse{
+			GetUserTeamsBody: iamv0alpha1.GetUserTeamsBody{Items: page.Items},
+		}
+		if len(page.Next) > 0 {
+			token, err := resource.NewSearchContinueToken(page.Next, page.ResourceVersion)
+			if err != nil {
+				responder.Error(apierrors.NewInternalError(err))
+				return
+			}
+			response.Continue = token
+		}
+		responder.Object(http.StatusOK, response)
 	}), nil
 }
 
 // NewConnectOptions implements rest.Connecter.
-func (s *LegacyUserTeamREST) NewConnectOptions() (runtime.Object, bool, string) {
+func (s *UserTeamREST) NewConnectOptions() (runtime.Object, bool, string) {
 	return nil, false, ""
 }
 
 // ConnectMethods implements rest.Connecter.
-func (s *LegacyUserTeamREST) ConnectMethods() []string {
+func (s *UserTeamREST) ConnectMethods() []string {
 	return []string{http.MethodGet}
-}
-
-func mapToUserTeam(t legacy.UserTeam) legacyiamv0.UserTeam {
-	return legacyiamv0.UserTeam{
-		Title: t.Name,
-		TeamRef: legacyiamv0.TeamRef{
-			Name: t.UID,
-		},
-		Permission: common.MapUserTeamPermission(t.Permission),
-	}
 }

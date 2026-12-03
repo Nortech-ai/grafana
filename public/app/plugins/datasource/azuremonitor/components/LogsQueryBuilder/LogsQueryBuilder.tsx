@@ -1,6 +1,6 @@
 import React, { useMemo, useState, useCallback } from 'react';
 
-import { SelectableValue, TimeRange } from '@grafana/data';
+import { type SelectableValue, type TimeRange } from '@grafana/data';
 import { t } from '@grafana/i18n';
 import { EditorRows } from '@grafana/plugin-ui';
 import { Alert } from '@grafana/ui';
@@ -8,18 +8,22 @@ import { Alert } from '@grafana/ui';
 import {
   BuilderQueryEditorExpressionType,
   BuilderQueryEditorPropertyType,
-  BuilderQueryEditorReduceExpression,
-  BuilderQueryEditorWhereExpression,
-  BuilderQueryEditorGroupByExpression,
-  BuilderQueryEditorOrderByExpression,
-  BuilderQueryEditorPropertyExpression,
-  BuilderQueryExpression,
+  type BuilderQueryEditorReduceExpression,
+  type BuilderQueryEditorWhereExpression,
+  type BuilderQueryEditorGroupByExpression,
+  type BuilderQueryEditorOrderByExpression,
+  type BuilderQueryEditorPropertyExpression,
+  type BuilderQueryExpression,
 } from '../../dataquery.gen';
-import Datasource from '../../datasource';
+import type Datasource from '../../datasource';
 import { selectors } from '../../e2e/selectors';
-import { AzureLogAnalyticsMetadataTable, AzureLogAnalyticsMetadataColumn } from '../../types/logAnalyticsMetadata';
-import { AzureMonitorQuery } from '../../types/query';
-import { EngineSchema } from '../../types/types';
+import {
+  type AzureLogAnalyticsMetadataTable,
+  type AzureLogAnalyticsMetadataColumn,
+} from '../../types/logAnalyticsMetadata';
+import { type AzureMonitorQuery } from '../../types/query';
+import { type EngineSchema } from '../../types/types';
+import { type LogTier } from '../LogsQueryEditor/utils';
 
 import { AggregateSection } from './AggregationSection';
 import { AzureMonitorKustoQueryBuilder } from './AzureMonitorKustoQueryBuilder';
@@ -29,18 +33,20 @@ import { GroupBySection } from './GroupBySection';
 import KQLPreview from './KQLPreview';
 import { LimitSection } from './LimitSection';
 import { OrderBySection } from './OrderBySection';
-import { TableSection } from './TableSection';
+import { TableSection, type TierAutoSwitchInfo } from './TableSection';
 import { DEFAULT_LOGS_BUILDER_QUERY } from './utils';
 
 interface LogsQueryBuilderProps {
   query: AzureMonitorQuery;
   basicLogsEnabled: boolean;
+  auxiliaryLogsEnabled?: boolean;
   onQueryChange: (newQuery: AzureMonitorQuery) => void;
   schema?: EngineSchema;
   templateVariableOptions: SelectableValue<string>;
   datasource: Datasource;
   timeRange?: TimeRange;
   isLoadingSchema: boolean;
+  onTierAutoSwitch?: (info: TierAutoSwitchInfo) => void;
 }
 
 export const LogsQueryBuilder: React.FC<LogsQueryBuilderProps> = (props) => {
@@ -70,6 +76,7 @@ export const LogsQueryBuilder: React.FC<LogsQueryBuilderProps> = (props) => {
       columns,
       from,
       basicLogsQuery,
+      logTier,
     }: {
       limit?: number;
       reduce?: BuilderQueryEditorReduceExpression[];
@@ -80,6 +87,7 @@ export const LogsQueryBuilder: React.FC<LogsQueryBuilderProps> = (props) => {
       columns?: string[];
       from?: BuilderQueryEditorPropertyExpression;
       basicLogsQuery?: boolean;
+      logTier?: LogTier;
     }) => {
       const datetimeColumn = allColumns.find((col) => col.type === 'datetime')?.name || 'TimeGenerated';
 
@@ -124,6 +132,7 @@ export const LogsQueryBuilder: React.FC<LogsQueryBuilderProps> = (props) => {
           builderQuery: updatedBuilderQuery,
           query: updatedQueryString,
           basicLogsQuery: from ? basicLogsQuery : query.azureLogAnalytics?.basicLogsQuery,
+          logTier: from ? logTier : query.azureLogAnalytics?.logTier,
         },
       });
     },

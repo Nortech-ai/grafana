@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	authzv1 "github.com/grafana/authlib/authz/proto/v1"
 	authlib "github.com/grafana/authlib/types"
 	openfgav1 "github.com/openfga/api/proto/openfga/v1"
 	"github.com/stretchr/testify/assert"
@@ -15,6 +16,7 @@ import (
 	"github.com/grafana/grafana/pkg/infra/db"
 	"github.com/grafana/grafana/pkg/infra/localcache"
 	"github.com/grafana/grafana/pkg/infra/tracing"
+	"github.com/grafana/grafana/pkg/registry/apis/iam"
 	authzextv1 "github.com/grafana/grafana/pkg/services/authz/proto/v1"
 	"github.com/grafana/grafana/pkg/services/authz/zanzana"
 	"github.com/grafana/grafana/pkg/services/folder"
@@ -29,6 +31,7 @@ import (
 	"github.com/grafana/grafana/pkg/services/user"
 	"github.com/grafana/grafana/pkg/services/user/userimpl"
 	"github.com/grafana/grafana/pkg/setting"
+	"github.com/grafana/grafana/pkg/storage/legacysql"
 	"github.com/grafana/grafana/pkg/tests/testsuite"
 	"github.com/grafana/grafana/pkg/util/testutil"
 )
@@ -51,20 +54,20 @@ type testEnv struct {
 func setupTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 
-	sql, cfg := db.InitTestDBWithCfg(t)
+	sql, cfg := db.InitTestDBWithCfg(t) //nolint:staticcheck // legacy shared-DB test setup; migrate to NewTestStore
 	cfg.AutoAssignOrg = true
 	cfg.AutoAssignOrgRole = "Viewer"
 	cfg.AutoAssignOrgId = 1
 
-	teamService, err := teamimpl.ProvideService(sql, cfg, tracing.InitializeTracerForTest())
+	teamService, err := teamimpl.ProvideService(legacysql.NewDatabaseProvider(sql), cfg, tracing.InitializeTracerForTest(), nil, iam.Features{})
 	require.NoError(t, err)
 
-	orgService, err := orgimpl.ProvideService(sql, cfg, quotatest.New(false, nil))
+	orgService, err := orgimpl.ProvideService(legacysql.NewDatabaseProvider(sql), cfg, quotatest.New(false, nil))
 	require.NoError(t, err)
 
 	userService, err := userimpl.ProvideService(
-		sql, orgService, cfg, teamService, localcache.ProvideService(), tracing.InitializeTracerForTest(),
-		quotatest.New(false, nil), supportbundlestest.NewFakeBundleService(),
+		legacysql.NewDatabaseProvider(sql), orgService, cfg, teamService, localcache.ProvideService(), tracing.InitializeTracerForTest(),
+		quotatest.New(false, nil), supportbundlestest.NewFakeBundleService(), nil,
 	)
 	require.NoError(t, err)
 
@@ -220,12 +223,8 @@ func (m *mockZanzanaClient) Write(ctx context.Context, req *authzextv1.WriteRequ
 	return args.Error(0)
 }
 
-func (m *mockZanzanaClient) BatchCheck(ctx context.Context, req *authzextv1.BatchCheckRequest) (*authzextv1.BatchCheckResponse, error) {
-	args := m.Called(ctx, req)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
-	}
-	return args.Get(0).(*authzextv1.BatchCheckResponse), args.Error(1)
+func (m *mockZanzanaClient) List(ctx context.Context, req *authzv1.ListRequest) (*authzv1.ListResponse, error) {
+	return &authzv1.ListResponse{}, nil
 }
 
 // authlib.AccessClient methods
@@ -240,6 +239,10 @@ func (m *mockZanzanaClient) Compile(ctx context.Context, id authlib.AuthInfo, re
 		return nil, nil, args.Error(2)
 	}
 	return args.Get(0).(authlib.ItemChecker), args.Get(1).(authlib.Zookie), args.Error(2)
+}
+
+func (m *mockZanzanaClient) BatchCheck(ctx context.Context, id authlib.AuthInfo, req authlib.BatchCheckRequest) (authlib.BatchCheckResponse, error) {
+	return authlib.BatchCheckResponse{}, nil
 }
 
 func (m *mockZanzanaClient) Mutate(ctx context.Context, req *authzextv1.MutateRequest) error {
@@ -951,7 +954,7 @@ func TestZanzanaCollector(t *testing.T) {
 			ContinuationToken: "",
 		}, nil)
 
-		collector := zanzanaCollector([]string{"member"})
+		collector := zanzanaCollector([]string{"member"}, 100)
 		result, err := collector(context.Background(), mockClient, "team:team1", "org:1")
 
 		require.NoError(t, err)
@@ -997,7 +1000,7 @@ func TestZanzanaCollector(t *testing.T) {
 			ContinuationToken: "",
 		}, nil)
 
-		collector := zanzanaCollector([]string{"member", "admin"})
+		collector := zanzanaCollector([]string{"member", "admin"}, 100)
 		result, err := collector(context.Background(), mockClient, "team:team1", "org:1")
 
 		require.NoError(t, err)
@@ -1045,7 +1048,7 @@ func TestZanzanaCollector(t *testing.T) {
 			ContinuationToken: "",
 		}, nil).Once()
 
-		collector := zanzanaCollector([]string{"member"})
+		collector := zanzanaCollector([]string{"member"}, 100)
 		result, err := collector(context.Background(), mockClient, "team:team1", "org:1")
 
 		require.NoError(t, err)
@@ -1062,7 +1065,7 @@ func TestZanzanaCollector(t *testing.T) {
 			ContinuationToken: "",
 		}, nil)
 
-		collector := zanzanaCollector([]string{"member"})
+		collector := zanzanaCollector([]string{"member"}, 100)
 		result, err := collector(context.Background(), mockClient, "team:team1", "org:1")
 
 		require.NoError(t, err)
@@ -1076,10 +1079,39 @@ func TestZanzanaCollector(t *testing.T) {
 
 		mockClient.On("Read", mock.Anything, mock.Anything).Return(nil, fmt.Errorf("client error"))
 
-		collector := zanzanaCollector([]string{"member"})
+		collector := zanzanaCollector([]string{"member"}, 100)
 		_, err := collector(context.Background(), mockClient, "team:team1", "org:1")
 
 		require.Error(t, err)
+
+		mockClient.AssertExpectations(t)
+	})
+
+	t.Run("should pass correct page size to read request", func(t *testing.T) {
+		mockClient := new(mockZanzanaClient)
+
+		var capturedPageSize int32
+
+		mockClient.On("Read", mock.Anything, mock.MatchedBy(func(req *authzextv1.ReadRequest) bool {
+			if req.PageSize != nil {
+				val := req.PageSize.GetValue()
+				capturedPageSize = val
+			}
+			return true
+		})).Return(
+			&authzextv1.ReadResponse{
+				Tuples:            []*authzextv1.Tuple{},
+				ContinuationToken: "",
+			}, nil,
+		)
+
+		customPageSize := int32(250)
+		collector := zanzanaCollector([]string{"member"}, customPageSize)
+		_, err := collector(context.Background(), mockClient, "team:team1", "org:1")
+		require.NoError(t, err)
+
+		require.NotNil(t, capturedPageSize, "PageSize should be set in ReadRequest")
+		assert.Equal(t, customPageSize, capturedPageSize, "PageSize should match configured value")
 
 		mockClient.AssertExpectations(t)
 	})

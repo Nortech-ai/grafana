@@ -1,6 +1,6 @@
-import { SliderMarks } from '@grafana/data';
+import { type SliderMarks } from '@grafana/data';
 
-import { Orientation } from '../../types/orientation';
+import { type Orientation } from '../../types/orientation';
 
 interface CommonSliderProps {
   min: number;
@@ -23,12 +23,23 @@ export interface SliderProps extends CommonSliderProps {
   onAfterChange?: (value?: number) => void;
   formatTooltipResult?: (value: number) => number;
   ariaLabelForHandle?: string;
-  inputId: string;
+  inputId?: string;
 }
 
-export interface RangeSliderProps extends CommonSliderProps {
+export interface RangeSliderG14Props extends CommonSliderProps {
+  /** Initial handle positions for an uncontrolled slider. */
+  defaultValue?: number[];
+  ariaLabelForHandle?: string[];
+  /** Controlled handle positions. Update through onChange to allow interaction. */
   value?: number[];
   onChange?: (value: number[]) => void;
   onAfterChange?: (value?: number[]) => void;
   formatTooltipResult?: (value: number) => number | string;
+}
+
+export interface RangeSliderProps extends Omit<RangeSliderG14Props, 'value'> {
+  /**
+   * @deprecated `value` is now `defaultValue`. A controlled version of `RangeSlider` will release as a breaking change in Grafana 14. It can be used temporarily until then via the unstable API (`import { RangeSliderG14 as RangeSlider } from '@grafana/ui/unstable';`)
+   */
+  value?: number[];
 }

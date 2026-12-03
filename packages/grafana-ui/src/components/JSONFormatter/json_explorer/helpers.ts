@@ -77,22 +77,6 @@ export function getValuePreview(object: object, value: string): string {
 }
 
 /*
- * Generates inline preview for a JavaScript object
- */
-let value = '';
-export function getPreview(obj: object): string {
-  if (isObject(obj)) {
-    value = getObjectName(obj);
-    if (Array.isArray(obj)) {
-      value += '[' + obj.length + ']';
-    }
-  } else {
-    value = getValuePreview(obj, obj.toString());
-  }
-  return value;
-}
-
-/*
  * Generates a prefixed CSS class name
  */
 export function cssClass(className: string): string {
@@ -103,11 +87,7 @@ export function cssClass(className: string): string {
  * Creates a new DOM element with given type and class
  * TODO: move me to helpers
  */
-export function createElement<T extends keyof HTMLElementTagNameMap>(
-  type: T,
-  className?: string,
-  content?: Element | string
-) {
+export function createElement<T extends keyof HTMLElementTagNameMap>(type: T, className?: string, content?: unknown) {
   const el = document.createElement(type);
   if (className) {
     el.classList.add(cssClass(className));

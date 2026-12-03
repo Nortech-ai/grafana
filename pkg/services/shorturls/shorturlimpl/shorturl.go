@@ -2,8 +2,6 @@ package shorturlimpl
 
 import (
 	"context"
-	"fmt"
-	"path"
 	"strings"
 	"time"
 
@@ -43,11 +41,8 @@ func (s ShortURLService) List(ctx context.Context, orgID int64) ([]*shorturls.Sh
 func (s ShortURLService) CreateShortURL(ctx context.Context, user identity.Requester, cmd *dtos.CreateShortURLCmd) (*shorturls.ShortUrl, error) {
 	relPath := strings.TrimSpace(cmd.Path)
 
-	if path.IsAbs(relPath) {
-		return nil, shorturls.ErrShortURLAbsolutePath.Errorf("expected relative path: %s", relPath)
-	}
-	if strings.Contains(relPath, "../") {
-		return nil, shorturls.ErrShortURLInvalidPath.Errorf("path cannot contain '../': %s", relPath)
+	if err := shorturls.ValidateRelativePath(relPath); err != nil {
+		return nil, err
 	}
 
 	uid := cmd.UID
@@ -90,13 +85,4 @@ func (s ShortURLService) CreateShortURL(ctx context.Context, user identity.Reque
 
 func (s ShortURLService) DeleteStaleShortURLs(ctx context.Context, cmd *shorturls.DeleteShortUrlCommand) error {
 	return s.SQLStore.Delete(ctx, cmd)
-}
-
-func (s ShortURLService) ConvertShortURLToDTO(shortURL *shorturls.ShortUrl, appURL string) *dtos.ShortURL {
-	url := fmt.Sprintf("%s/goto/%s?orgId=%d", strings.TrimSuffix(appURL, "/"), shortURL.Uid, shortURL.OrgId)
-
-	return &dtos.ShortURL{
-		UID: shortURL.Uid,
-		URL: url,
-	}
 }

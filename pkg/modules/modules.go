@@ -3,6 +3,8 @@ package modules
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 
 	"github.com/grafana/dskit/modules"
 	"github.com/grafana/dskit/services"
@@ -20,6 +22,8 @@ type Engine interface {
 type Registry interface {
 	RegisterModule(name string, fn func() (services.Service, error))
 	RegisterInvisibleModule(name string, fn func() (services.Service, error))
+	// AddDependency declares that module name depends on the given modules.
+	AddDependency(name string, dependsOn ...string)
 }
 
 type Manager interface {
@@ -51,7 +55,7 @@ func New(
 	s := &service{
 		log:           logger,
 		targets:       targets,
-		dependencyMap: dependencyMap,
+		dependencyMap: maps.Clone(dependencyMap),
 		moduleManager: tracing.WrapModuleManager(modules.NewManager(logger)),
 		serviceMap:    map[string]services.Service{},
 	}
@@ -112,7 +116,18 @@ func (m *service) starting(ctx context.Context) error {
 	if err := m.serviceManager.StartAsync(ctx); err != nil {
 		return err
 	}
-	return m.serviceManager.AwaitHealthy(ctx)
+	if err := m.serviceManager.AwaitHealthy(ctx); err != nil {
+		m.serviceManager.StopAsync()
+		stopErr := m.serviceManager.AwaitStopped(context.Background())
+		if failure := m.firstServiceManagerFailure(); failure != nil {
+			return failure
+		}
+		if stopErr != nil {
+			return errors.Join(err, stopErr)
+		}
+		return err
+	}
+	return nil
 }
 
 func (m *service) running(ctx context.Context) error {
@@ -145,13 +160,19 @@ func (m *service) stopping(failureReason error) error {
 		return err
 	}
 
+	return m.firstServiceManagerFailure()
+}
+
+func (m *service) firstServiceManagerFailure() error {
 	failed := m.serviceManager.ServicesByState()[services.Failed]
 	for _, f := range failed {
-		// the service listener will log error details for all modules that failed,
-		// so here we return the first error that is not ErrStopProcess
-		if !errors.Is(f.FailureCase(), modules.ErrStopProcess) {
-			return f.FailureCase()
+		// The service listener logs error details for all failed modules, so here we return
+		// the first error that is not an expected shutdown signal.
+		cause := f.FailureCase()
+		if errors.Is(cause, modules.ErrStopProcess) || errors.Is(cause, context.Canceled) {
+			continue
 		}
+		return cause
 	}
 
 	return nil
@@ -185,6 +206,14 @@ func (m *service) RegisterModule(name string, fn func() (services.Service, error
 // Invisible modules are not visible to the user, and are intended to be used as dependencies.
 func (m *service) RegisterInvisibleModule(name string, fn func() (services.Service, error)) {
 	m.moduleManager.RegisterInvisibleModule(name, fn)
+}
+
+// AddDependency declares that module name depends on the given modules. It
+// must be called before the service starts.
+func (m *service) AddDependency(name string, dependsOn ...string) {
+	// Concat rather than append, so the slice in the package-level map is never
+	// written through.
+	m.dependencyMap[name] = slices.Concat(m.dependencyMap[name], dependsOn)
 }
 
 func (m *service) IsModuleEnabled(name string) bool {

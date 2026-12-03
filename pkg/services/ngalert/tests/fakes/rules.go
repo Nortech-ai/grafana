@@ -2,12 +2,12 @@ package fakes
 
 import (
 	"context"
+	"maps"
 	"math/rand"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/grafana/grafana/pkg/apimachinery/identity"
 	"github.com/grafana/grafana/pkg/infra/metrics"
@@ -129,13 +129,7 @@ func (f *RuleStore) DeleteAlertRulesByUID(ctx context.Context, orgID int64, user
 	var result = make([]*models.AlertRule, 0, len(rules))
 
 	for _, rule := range rules {
-		add := true
-		for _, UID := range UIDs {
-			if rule.UID == UID {
-				add = false
-				break
-			}
-		}
+		add := !slices.Contains(UIDs, rule.UID)
 		if add {
 			result = append(result, rule)
 		}
@@ -167,6 +161,54 @@ func (f *RuleStore) GetAlertRuleByUID(_ context.Context, q *models.GetAlertRuleB
 		}
 	}
 	return nil, models.ErrAlertRuleNotFound
+}
+
+func (f *RuleStore) GetRuleByID(_ context.Context, q models.GetAlertRuleByIDQuery) (*models.AlertRule, error) {
+	f.mtx.Lock()
+	defer f.mtx.Unlock()
+	f.RecordedOps = append(f.RecordedOps, q)
+	if err := f.Hook(q); err != nil {
+		return nil, err
+	}
+	for _, rule := range f.Rules[q.OrgID] {
+		if rule.ID == q.ID {
+			return rule, nil
+		}
+	}
+	return nil, models.ErrAlertRuleNotFound
+}
+
+func (f *RuleStore) Count(_ context.Context, orgID int64) (int64, error) {
+	f.mtx.Lock()
+	defer f.mtx.Unlock()
+	if orgID != 0 {
+		return int64(len(f.Rules[orgID])), nil
+	}
+	var total int64
+	for _, rules := range f.Rules {
+		total += int64(len(rules))
+	}
+	return total, nil
+}
+
+func (f *RuleStore) CountRuleGroups(_ context.Context, orgID int64) (int64, error) {
+	f.mtx.Lock()
+	defer f.mtx.Unlock()
+	query := GenericRecordedQuery{Name: "CountRuleGroups", Params: []any{orgID}}
+	f.RecordedOps = append(f.RecordedOps, query)
+	if err := f.Hook(query); err != nil {
+		return 0, err
+	}
+	groups := make(map[string]struct{})
+	for id, rules := range f.Rules {
+		if orgID != 0 && id != orgID {
+			continue
+		}
+		for _, rule := range rules {
+			groups[rule.RuleGroup] = struct{}{}
+		}
+	}
+	return int64(len(groups)), nil
 }
 
 func (f *RuleStore) GetAlertRulesGroupByRuleUID(_ context.Context, q *models.GetAlertRulesGroupByRuleUIDQuery) ([]*models.AlertRule, error) {
@@ -219,12 +261,16 @@ func (f *RuleStore) ListAlertRulesByGroup(_ context.Context, q *models.ListAlert
 		RuleUIDs:                    q.RuleUIDs,
 		ReceiverName:                q.ReceiverName,
 		HasPrometheusRuleDefinition: q.HasPrometheusRuleDefinition,
+		LabelMatchers:               q.LabelMatchers,
 	}
 
 	ruleList, err := f.listAlertRules(query)
 	if err != nil {
 		return nil, "", err
 	}
+
+	// Filter by PluginOriginFilter if specified
+	ruleList = applyPluginOriginFilter(ruleList, q.PluginOriginFilter)
 
 	// < group limit logic >
 
@@ -302,6 +348,10 @@ func (f *RuleStore) ListAlertRulesPaginated(_ context.Context, q *models.ListAle
 	if err != nil {
 		return nil, "", err
 	}
+
+	// Filter by PluginOriginFilter if specified
+	rules = applyPluginOriginFilter(rules, q.PluginOriginFilter)
+
 	return rules, "", nil
 }
 
@@ -317,24 +367,37 @@ func (f *RuleStore) ListAlertRules(_ context.Context, q *models.ListAlertRulesQu
 	return f.listAlertRules(q)
 }
 
+//nolint:gocyclo // this function is intentionally not split to keep the logic in one place, making it easier to maintain the filtering logic in tests
 func (f *RuleStore) listAlertRules(q *models.ListAlertRulesQuery) (models.RulesGroup, error) {
-	hasDashboard := func(r *models.AlertRule, dashboardUID string, panelID int64) bool {
-		if dashboardUID != "" {
-			if r.DashboardUID == nil || *r.DashboardUID != dashboardUID {
-				return false
-			}
-			if panelID > 0 {
-				if r.PanelID == nil || *r.PanelID != panelID {
-					return false
-				}
-			}
-		}
-		return true
-	}
-
 	ruleList := models.RulesGroup{}
 	for _, r := range f.Rules[q.OrgID] {
-		if !hasDashboard(r, q.DashboardUID, q.PanelID) {
+		ruleDashUID := ""
+		if r.DashboardUID != nil {
+			ruleDashUID = *r.DashboardUID
+		}
+		if q.DashboardUID != "" && ruleDashUID != q.DashboardUID {
+			continue
+		}
+		if q.ExcludeDashboardUID != "" && ruleDashUID == q.ExcludeDashboardUID {
+			continue
+		}
+		var rulePanelID int64
+		if r.PanelID != nil {
+			rulePanelID = *r.PanelID
+		}
+		if q.PanelID != 0 && rulePanelID != q.PanelID {
+			continue
+		}
+		if q.ExcludePanelID != 0 && rulePanelID == q.ExcludePanelID {
+			continue
+		}
+		if q.IsPaused != nil && r.IsPaused != *q.IsPaused {
+			continue
+		}
+		if q.TitleExact != "" && r.Title != q.TitleExact {
+			continue
+		}
+		if q.ExcludeTitle != "" && r.Title == q.ExcludeTitle {
 			continue
 		}
 		if len(q.NamespaceUIDs) > 0 && !slices.Contains(q.NamespaceUIDs, r.NamespaceUID) {
@@ -352,9 +415,86 @@ func (f *RuleStore) listAlertRules(q *models.ListAlertRulesQuery) (models.RulesG
 			}
 		}
 
-		if q.ReceiverName != "" && (len(r.NotificationSettings) < 1 || r.NotificationSettings[0].Receiver != q.ReceiverName) {
+		ruleReceiver := ""
+		if cpr := r.ContactPointRouting(); cpr != nil {
+			ruleReceiver = cpr.Receiver
+		}
+		if q.ReceiverName != "" && ruleReceiver != q.ReceiverName {
 			continue
 		}
+		if q.ExcludeReceiverName != "" && ruleReceiver == q.ExcludeReceiverName {
+			continue
+		}
+
+		var ruleNotifType models.NotificationSettingsType
+		switch {
+		case r.ContactPointRouting() != nil:
+			ruleNotifType = models.NotificationSettingsTypeSimplifiedRouting
+		case r.PolicyRouting() != nil:
+			ruleNotifType = models.NotificationSettingsTypeNamedRoutingTree
+		}
+		if q.NotificationSettingsType != "" && ruleNotifType != q.NotificationSettingsType {
+			continue
+		}
+		if q.ExcludeNotificationSettingsType != "" && ruleNotifType == q.ExcludeNotificationSettingsType {
+			continue
+		}
+
+		rulePolicy := ""
+		if pr := r.PolicyRouting(); pr != nil {
+			rulePolicy = pr.Policy
+		}
+		if q.RoutingPolicyExact != "" && rulePolicy != q.RoutingPolicyExact {
+			continue
+		}
+		if q.ExcludeRoutingPolicy != "" && rulePolicy == q.ExcludeRoutingPolicy {
+			continue
+		}
+
+		ruleMetric, ruleTargetUID := "", ""
+		if r.Record != nil {
+			ruleMetric = r.Record.Metric
+			ruleTargetUID = r.Record.TargetDatasourceUID
+		}
+		if q.RecordMetricExact != "" && ruleMetric != q.RecordMetricExact {
+			continue
+		}
+		if q.ExcludeRecordMetric != "" && ruleMetric == q.ExcludeRecordMetric {
+			continue
+		}
+		if q.RecordTargetDatasourceUIDExact != "" && ruleTargetUID != q.RecordTargetDatasourceUIDExact {
+			continue
+		}
+		if q.ExcludeRecordTargetDatasourceUID != "" && ruleTargetUID == q.ExcludeRecordTargetDatasourceUID {
+			continue
+		}
+
+		if len(q.LabelMatchers) > 0 {
+			matches := true
+			for _, m := range q.LabelMatchers {
+				if !m.Matches(r.Labels[m.Name]) {
+					matches = false
+					break
+				}
+			}
+			if !matches {
+				continue
+			}
+		}
+
+		if len(q.ExcludeNamespaceUIDs) > 0 && slices.Contains(q.ExcludeNamespaceUIDs, r.NamespaceUID) {
+			continue
+		}
+		if len(q.ExcludeRuleGroups) > 0 && slices.Contains(q.ExcludeRuleGroups, r.RuleGroup) {
+			continue
+		}
+		if q.RuleGroupExists != nil {
+			hasGroup := r.RuleGroup != ""
+			if *q.RuleGroupExists != hasGroup {
+				continue
+			}
+		}
+
 		copyR := models.CopyRule(r)
 		ruleList = append(ruleList, copyR)
 	}
@@ -520,33 +660,34 @@ func (f *RuleStore) UpdateRuleGroup(ctx context.Context, orgID int64, namespaceU
 	return nil
 }
 
-func (f *RuleStore) IncreaseVersionForAllRulesInNamespaces(_ context.Context, orgID int64, namespaceUIDs []string) ([]models.AlertRuleKeyWithVersion, error) {
+func (f *RuleStore) UpdateFolderFullpathsForFolders(_ context.Context, orgID int64, folderUIDs []string) error {
 	f.mtx.Lock()
 	defer f.mtx.Unlock()
 
 	f.RecordedOps = append(f.RecordedOps, GenericRecordedQuery{
-		Name:   "IncreaseVersionForAllRulesInNamespaces",
-		Params: []any{orgID, namespaceUIDs},
+		Name:   "UpdateFolderFullpathsForFolders",
+		Params: []any{orgID, folderUIDs},
 	})
 
-	var result []models.AlertRuleKeyWithVersion
-
-	namespaceUIDsMap := make(map[string]struct{}, len(namespaceUIDs))
-	for _, namespaceUID := range namespaceUIDs {
-		namespaceUIDsMap[namespaceUID] = struct{}{}
-	}
-
-	for _, rule := range f.Rules[orgID] {
-		if _, ok := namespaceUIDsMap[rule.NamespaceUID]; ok && rule.OrgID == orgID {
-			rule.Version++
-			rule.Updated = time.Now()
-			result = append(result, models.AlertRuleKeyWithVersion{
-				Version:      rule.Version,
-				AlertRuleKey: rule.GetKey(),
-			})
+	// Build map of folder UID -> fullpath from fake folders
+	folderPaths := make(map[string]string)
+	for _, folder := range f.Folders[orgID] {
+		for _, uid := range folderUIDs {
+			if folder.UID == uid {
+				folderPaths[uid] = folder.Fullpath
+				break
+			}
 		}
 	}
-	return result, nil
+
+	// Update folder_fullpath for all rules in these folders
+	for _, rule := range f.Rules[orgID] {
+		if fullpath, ok := folderPaths[rule.NamespaceUID]; ok {
+			rule.FolderFullpath = fullpath
+		}
+	}
+
+	return nil
 }
 
 func (f *RuleStore) CountInFolders(ctx context.Context, orgID int64, folderUIDs []string, u identity.Requester) (int64, error) {
@@ -597,6 +738,30 @@ func (f *RuleStore) GetAlertRuleVersions(_ context.Context, orgID int64, guid st
 	return f.History[guid], nil
 }
 
+func (f *RuleStore) GetAlertRuleVersionFolders(_ context.Context, orgID int64, guid string) ([]string, error) {
+	f.mtx.Lock()
+	defer f.mtx.Unlock()
+
+	q := GenericRecordedQuery{
+		Name:   "GetAlertRuleVersionFolders",
+		Params: []any{orgID, guid},
+	}
+	defer func() {
+		f.RecordedOps = append(f.RecordedOps, q)
+	}()
+
+	if err := f.Hook(q); err != nil {
+		return nil, err
+	}
+
+	folderSet := make(map[string]struct{})
+	for _, rule := range f.History[guid] {
+		folderSet[rule.NamespaceUID] = struct{}{}
+	}
+
+	return slices.Collect(maps.Keys(folderSet)), nil
+}
+
 func (f *RuleStore) ListDeletedRules(_ context.Context, orgID int64) ([]*models.AlertRule, error) {
 	f.mtx.Lock()
 	defer f.mtx.Unlock()
@@ -607,4 +772,51 @@ func (f *RuleStore) ListDeletedRules(_ context.Context, orgID int64) ([]*models.
 		return nil, err
 	}
 	return f.Deleted[orgID], nil
+}
+
+// applyPluginOriginFilter filters rules based on the presence of the __grafana_origin label.
+func applyPluginOriginFilter(rules []*models.AlertRule, filter models.PluginOriginFilter) []*models.AlertRule {
+	if filter == models.PluginOriginFilterNone {
+		return rules
+	}
+
+	filteredList := make([]*models.AlertRule, 0, len(rules))
+	for _, r := range rules {
+		_, hasOriginLabel := r.Labels[models.PluginGrafanaOriginLabel]
+		switch filter {
+		case models.PluginOriginFilterHide:
+			if !hasOriginLabel {
+				filteredList = append(filteredList, r)
+			}
+		case models.PluginOriginFilterOnly:
+			if hasOriginLabel {
+				filteredList = append(filteredList, r)
+			}
+		default:
+			filteredList = append(filteredList, r)
+		}
+	}
+	return filteredList
+}
+
+func (f *RuleStore) SaveAlertRuleStatus(ctx context.Context, orgID int64, ruleUID string, data []byte) error {
+	f.mtx.Lock()
+	defer f.mtx.Unlock()
+	q := GenericRecordedQuery{Name: "SaveAlertRuleStatus", Params: []any{orgID, ruleUID, data}}
+	defer func() {
+		f.RecordedOps = append(f.RecordedOps, q)
+	}()
+
+	if err := f.Hook(q); err != nil {
+		return err
+	}
+
+	orgRules := f.Rules[orgID]
+	for _, rule := range orgRules {
+		if rule.UID == ruleUID {
+			rule.K8sStatus = data
+		}
+	}
+
+	return nil
 }

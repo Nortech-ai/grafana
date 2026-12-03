@@ -11,14 +11,14 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
-	"github.com/grafana/grafana-plugin-sdk-go/data"
 	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v3"
 
+	"github.com/grafana/grafana-plugin-sdk-go/data"
 	"github.com/grafana/grafana/pkg/api"
 	"github.com/grafana/grafana/pkg/configprovider"
 	"github.com/grafana/grafana/pkg/expr"
@@ -35,6 +35,7 @@ import (
 	"github.com/grafana/grafana/pkg/services/user"
 	"github.com/grafana/grafana/pkg/services/user/userimpl"
 	"github.com/grafana/grafana/pkg/setting"
+	"github.com/grafana/grafana/pkg/storage/legacysql"
 	"github.com/grafana/grafana/pkg/util"
 )
 
@@ -43,21 +44,11 @@ const defaultAlertmanagerConfigJSON = `
 	"template_files": null,
 	"alertmanager_config": {
 		"route": {
-			"receiver": "grafana-default-email",
+			"receiver": "empty",
 			"group_by": ["grafana_folder", "alertname"]
 		},
 		"receivers": [{
-			"name": "grafana-default-email",
-			"grafana_managed_receiver_configs": [{
-				"uid": "",
-				"name": "email receiver",
-				"type": "email",
-				"disableResolveMessage": false,
-				"settings": {
-					"addresses": "\u003cexample@email.com\u003e"
-				},
-				"secureFields": {}
-			}]
+			"name": "empty"
 		}]
 	}
 }
@@ -207,11 +198,11 @@ func withDatasourceQuery(uid string) func(r *apimodels.PostableExtendedRuleNode)
 
 func generateAlertRuleGroup(rulesCount int, gen func() apimodels.PostableExtendedRuleNode) apimodels.PostableRuleGroupConfig {
 	rules := make([]apimodels.PostableExtendedRuleNode, 0, rulesCount)
-	for i := 0; i < rulesCount; i++ {
+	for range rulesCount {
 		rules = append(rules, gen())
 	}
 	return apimodels.PostableRuleGroupConfig{
-		Name:     "arulegroup-" + uuid.NewString(),
+		Name:     "arulegroup-" + uuid.NewV4().String(),
 		Interval: model.Duration(10 * time.Second),
 		Rules:    rules,
 	}
@@ -249,6 +240,7 @@ func convertGettableGrafanaRuleToPostable(gettable *apimodels.GettableGrafanaRul
 		ExecErrState:         gettable.ExecErrState,
 		IsPaused:             &gettable.IsPaused,
 		NotificationSettings: gettable.NotificationSettings,
+		Record:               gettable.Record,
 		Metadata:             gettable.Metadata,
 	}
 }
@@ -309,6 +301,41 @@ func (a apiClient) AssignReceiverPermission(t *testing.T, receiverUID string, cm
 
 	body := strings.NewReader(fmt.Sprintf(`{"permission": "%s"}`, cmd.Permission))
 	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/access-control/receivers/%s/%s/%s", a.url, receiverUID, assignment, assignTo), body)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+
+	client := &http.Client{}
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+	b, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+
+	return resp.StatusCode, string(b)
+}
+
+func (a apiClient) AssignRoutePermission(t *testing.T, routeUID string, cmd accesscontrol.SetResourcePermissionCommand) (int, string) {
+	t.Helper()
+
+	var assignment string
+	var assignTo string
+	if cmd.UserID != 0 {
+		assignment = "users"
+		assignTo = fmt.Sprintf("%d", cmd.UserID)
+	} else if cmd.TeamID != 0 {
+		assignment = "teams"
+		assignTo = fmt.Sprintf("%d", cmd.TeamID)
+	} else {
+		assignment = "builtInRoles"
+		assignTo = cmd.BuiltinRole
+	}
+
+	body := strings.NewReader(fmt.Sprintf(`{"permission": "%s"}`, cmd.Permission))
+	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/access-control/%s/%s/%s/%s", a.url, accesscontrol.AlertingRoutesResource, routeUID, assignment, assignTo), body)
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
 
@@ -765,7 +792,7 @@ func (a apiClient) CreateTestDatasource(t *testing.T) (result api.CreateOrUpdate
 func (a apiClient) CreateDatasource(t *testing.T, dsType string) (result api.CreateOrUpdateDatasourceResponse) {
 	t.Helper()
 
-	payload := fmt.Sprintf(`{"name":"TestDatasource-%s","type":"%s","access":"proxy","isDefault":false}`, uuid.NewString(), dsType)
+	payload := fmt.Sprintf(`{"name":"TestDatasource-%s","type":"%s","access":"proxy","isDefault":false}`, uuid.NewV4().String(), dsType)
 	buf := bytes.Buffer{}
 	buf.Write([]byte(payload))
 
@@ -783,7 +810,7 @@ func (a apiClient) CreateDatasource(t *testing.T, dsType string) (result api.Cre
 	if resp.StatusCode != 200 {
 		require.Failf(t, "failed to create data source", "API request to create a datasource failed. Status code: %d, response: %s", resp.StatusCode, string(b))
 	}
-	require.NoError(t, json.Unmarshal([]byte(fmt.Sprintf(`{ "body": %s }`, string(b))), &result))
+	require.NoError(t, json.Unmarshal(fmt.Appendf(nil, `{ "body": %s }`, string(b)), &result))
 	return result
 }
 
@@ -806,6 +833,61 @@ func (a apiClient) DeleteDatasource(t *testing.T, uid string) {
 	if resp.StatusCode != 200 {
 		require.Failf(t, "failed to create data source", "API request to create a datasource failed. Status code: %d, response: %s", resp.StatusCode, string(b))
 	}
+}
+
+func (a apiClient) GetTemplatesWithStatus(t *testing.T) (apimodels.NotificationTemplates, int, string) {
+	t.Helper()
+
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/v1/provisioning/templates", a.url), nil)
+	require.NoError(t, err)
+
+	return sendRequestJSON[apimodels.NotificationTemplates](t, req, http.StatusOK)
+}
+
+func (a apiClient) GetTemplateByNameWithStatus(t *testing.T, name string) (apimodels.NotificationTemplate, int, string) {
+	t.Helper()
+
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/v1/provisioning/templates/%s", a.url, name), nil)
+	require.NoError(t, err)
+
+	return sendRequestJSON[apimodels.NotificationTemplate](t, req, http.StatusOK)
+}
+
+func (a apiClient) PutTemplateWithStatus(t *testing.T, name string, tmpl apimodels.NotificationTemplateContent) (apimodels.NotificationTemplate, int, string) {
+	t.Helper()
+
+	buf := bytes.Buffer{}
+	enc := json.NewEncoder(&buf)
+	err := enc.Encode(tmpl)
+	require.NoError(t, err)
+
+	req, err := http.NewRequest(http.MethodPut, fmt.Sprintf("%s/api/v1/provisioning/templates/%s", a.url, name), &buf)
+	req.Header.Add("Content-Type", "application/json")
+	require.NoError(t, err)
+
+	return sendRequestJSON[apimodels.NotificationTemplate](t, req, http.StatusAccepted)
+}
+
+func (a apiClient) DeleteTemplateWithStatus(t *testing.T, name string) (int, string) {
+	t.Helper()
+
+	req, err := http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/api/v1/provisioning/templates/%s", a.url, name), nil)
+	require.NoError(t, err)
+
+	body, statusCode, err := sendRequestRaw(t, req)
+	require.NoError(t, err)
+	return statusCode, string(body)
+}
+
+func (a apiClient) DeleteRouteWithStatus(t *testing.T) (int, string) {
+	t.Helper()
+
+	req, err := http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/api/v1/provisioning/policies", a.url), nil)
+	require.NoError(t, err)
+
+	body, statusCode, err := sendRequestRaw(t, req)
+	require.NoError(t, err)
+	return statusCode, string(body)
 }
 
 func (a apiClient) GetAllMuteTimingsWithStatus(t *testing.T) (apimodels.MuteTimings, int, string) {
@@ -998,12 +1080,19 @@ func (a apiClient) GetRuleHistoryWithStatus(t *testing.T, ruleUID string) (data.
 	return sendRequestJSON[data.Frame](t, req, http.StatusOK)
 }
 
-func (a apiClient) CreateReceiverWithStatus(t *testing.T, receiver apimodels.EmbeddedContactPoint) (apimodels.EmbeddedContactPoint, int, string) {
+func (a apiClient) EnsureReceiver(t *testing.T, receiver apimodels.EmbeddedContactPoint) {
+	t.Helper()
+
+	_, status, body := a.CreateContactPointWithStatus(t, receiver)
+	require.Equalf(t, http.StatusAccepted, status, body)
+}
+
+func (a apiClient) CreateContactPointWithStatus(t *testing.T, contactPoint apimodels.EmbeddedContactPoint) (apimodels.EmbeddedContactPoint, int, string) {
 	t.Helper()
 
 	buf := bytes.Buffer{}
 	enc := json.NewEncoder(&buf)
-	err := enc.Encode(receiver)
+	err := enc.Encode(contactPoint)
 	require.NoError(t, err)
 
 	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/v1/provisioning/contact-points", a.url), &buf)
@@ -1013,11 +1102,56 @@ func (a apiClient) CreateReceiverWithStatus(t *testing.T, receiver apimodels.Emb
 	return sendRequestJSON[apimodels.EmbeddedContactPoint](t, req, http.StatusAccepted)
 }
 
-func (a apiClient) EnsureReceiver(t *testing.T, receiver apimodels.EmbeddedContactPoint) {
+func (a apiClient) GetContactPointsWithStatus(t *testing.T) ([]apimodels.EmbeddedContactPoint, int, string) {
 	t.Helper()
 
-	_, status, body := a.CreateReceiverWithStatus(t, receiver)
-	require.Equalf(t, http.StatusAccepted, status, body)
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/v1/provisioning/contact-points", a.url), nil)
+	require.NoError(t, err)
+
+	return sendRequestJSON[[]apimodels.EmbeddedContactPoint](t, req, http.StatusOK)
+}
+
+func (a apiClient) GetContactPointsByNameWithStatus(t *testing.T, name string) ([]apimodels.EmbeddedContactPoint, int, string) {
+	t.Helper()
+
+	u, err := url.Parse(fmt.Sprintf("%s/api/v1/provisioning/contact-points", a.url))
+	require.NoError(t, err)
+	q := url.Values{}
+	q.Set("name", name)
+	u.RawQuery = q.Encode()
+
+	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
+	require.NoError(t, err)
+
+	return sendRequestJSON[[]apimodels.EmbeddedContactPoint](t, req, http.StatusOK)
+}
+
+func (a apiClient) UpdateContactPointWithStatus(t *testing.T, uid string, receiver apimodels.EmbeddedContactPoint) (int, string) {
+	t.Helper()
+
+	buf := bytes.Buffer{}
+	enc := json.NewEncoder(&buf)
+	err := enc.Encode(receiver)
+	require.NoError(t, err)
+
+	req, err := http.NewRequest(http.MethodPut, fmt.Sprintf("%s/api/v1/provisioning/contact-points/%s", a.url, uid), &buf)
+	req.Header.Add("Content-Type", "application/json")
+	require.NoError(t, err)
+
+	body, statusCode, err := sendRequestRaw(t, req)
+	require.NoError(t, err)
+	return statusCode, string(body)
+}
+
+func (a apiClient) DeleteContactPointWithStatus(t *testing.T, uid string) (int, string) {
+	t.Helper()
+
+	req, err := http.NewRequest(http.MethodDelete, fmt.Sprintf("%s/api/v1/provisioning/contact-points/%s", a.url, uid), nil)
+	require.NoError(t, err)
+
+	body, statusCode, err := sendRequestRaw(t, req)
+	require.NoError(t, err)
+	return statusCode, string(body)
 }
 
 func (a apiClient) ExportReceiver(t *testing.T, name string, format string, decrypt bool) string {
@@ -1081,6 +1215,22 @@ func (a apiClient) GetActiveAlertsWithStatus(t *testing.T) (apimodels.AlertGroup
 	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/alertmanager/grafana/api/v2/alerts/groups", a.url), nil)
 	require.NoError(t, err)
 	return sendRequestJSON[apimodels.AlertGroups](t, req, http.StatusOK)
+}
+
+// GetPrometheusRulesWithStatus fetches rules from the Prometheus-compatible rules API.
+func (a apiClient) GetPrometheusRulesWithStatus(t *testing.T) (apimodels.RuleResponse, int, string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/prometheus/grafana/api/v1/rules", a.url), nil)
+	require.NoError(t, err)
+	return sendRequestJSON[apimodels.RuleResponse](t, req, http.StatusOK)
+}
+
+// GetPrometheusRules fetches rules from the Prometheus-compatible rules API, asserting success.
+func (a apiClient) GetPrometheusRules(t *testing.T) apimodels.RuleResponse {
+	t.Helper()
+	resp, status, body := a.GetPrometheusRulesWithStatus(t)
+	requireStatusCode(t, http.StatusOK, status, body)
+	return resp
 }
 
 func (a apiClient) GetRuleVersionsWithStatus(t *testing.T, ruleUID string) (apimodels.GettableRuleVersions, int, string) {
@@ -1286,7 +1436,7 @@ func (a apiClient) ConvertPrometheusDeleteNamespace(t *testing.T, namespaceTitle
 	requireStatusCode(t, http.StatusAccepted, status, raw)
 }
 
-func (a apiClient) ConvertPrometheusPostAlertmanagerConfig(t *testing.T, amCfg apimodels.AlertmanagerUserConfig, headers map[string]string) apimodels.ConvertPrometheusResponse {
+func (a apiClient) ConvertPrometheusPostAlertmanagerConfig(t *testing.T, amCfg apimodels.AlertmanagerUserConfig, headers map[string]string) apimodels.ConvertAlertmanagerResponse {
 	t.Helper()
 
 	resp, status, body := a.RawConvertPrometheusPostAlertmanagerConfig(t, amCfg, headers)
@@ -1295,7 +1445,7 @@ func (a apiClient) ConvertPrometheusPostAlertmanagerConfig(t *testing.T, amCfg a
 	return resp
 }
 
-func (a apiClient) RawConvertPrometheusPostAlertmanagerConfig(t *testing.T, amCfg apimodels.AlertmanagerUserConfig, headers map[string]string) (apimodels.ConvertPrometheusResponse, int, string) {
+func (a apiClient) RawConvertPrometheusPostAlertmanagerConfig(t *testing.T, amCfg apimodels.AlertmanagerUserConfig, headers map[string]string) (apimodels.ConvertAlertmanagerResponse, int, string) {
 	t.Helper()
 
 	path := "%s/api/convert/api/v1/alerts"
@@ -1321,7 +1471,7 @@ func (a apiClient) RawConvertPrometheusPostAlertmanagerConfig(t *testing.T, amCf
 		req.Header.Set(key, value)
 	}
 
-	return sendRequestJSON[apimodels.ConvertPrometheusResponse](t, req, http.StatusAccepted)
+	return sendRequestJSON[apimodels.ConvertAlertmanagerResponse](t, req, http.StatusAccepted)
 }
 
 func (a apiClient) ConvertPrometheusGetAlertmanagerConfig(t *testing.T, headers map[string]string) apimodels.AlertmanagerUserConfig {
@@ -1370,6 +1520,15 @@ func (a apiClient) RawConvertPrometheusDeleteAlertmanagerConfig(t *testing.T, he
 	}
 
 	return sendRequestJSON[apimodels.ConvertPrometheusResponse](t, req, http.StatusAccepted)
+}
+
+func (a apiClient) RawConvertPrometheusPromoteAlertmanagerConfig(t *testing.T, identifier string) (apimodels.ConvertAlertmanagerResponse, int, string) {
+	t.Helper()
+
+	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/convert/api/v1/alerts/%s/promote", a.url, identifier), nil)
+	require.NoError(t, err)
+
+	return sendRequestJSON[apimodels.ConvertAlertmanagerResponse](t, req, http.StatusAccepted)
 }
 
 func (a apiClient) RawConvertPrometheusDeleteNamespace(t *testing.T, namespaceTitle string, headers map[string]string) (apimodels.ConvertPrometheusResponse, int, string) {
@@ -1486,12 +1645,12 @@ func createUser(t *testing.T, db db.DB, cfg *setting.Cfg, cmd user.CreateUserCom
 
 	cfgProvider, err := configprovider.ProvideService(cfg)
 	require.NoError(t, err)
-	quotaService := quotaimpl.ProvideService(context.Background(), db, cfgProvider)
-	orgService, err := orgimpl.ProvideService(db, cfg, quotaService)
+	quotaService := quotaimpl.ProvideService(context.Background(), legacysql.NewDatabaseProvider(db), cfgProvider)
+	orgService, err := orgimpl.ProvideService(legacysql.NewDatabaseProvider(db), cfg, quotaService)
 	require.NoError(t, err)
 	usrSvc, err := userimpl.ProvideService(
-		db, orgService, cfg, nil, nil, tracing.InitializeTracerForTest(),
-		quotaService, supportbundlestest.NewFakeBundleService(),
+		legacysql.NewDatabaseProvider(db), orgService, cfg, nil, nil, tracing.InitializeTracerForTest(),
+		quotaService, supportbundlestest.NewFakeBundleService(), nil,
 	)
 	require.NoError(t, err)
 

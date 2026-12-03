@@ -4,7 +4,6 @@
       "label-advanced": "Avançado"
     },
     "advanced-resource-picker": {
-      "aria-label-add": "Adicionar",
       "aria-label-remove": "Remover",
       "button-add-resource": "Adicionar recurso",
       "button-add-resource-uri": "Adicionar URI de recurso",
@@ -13,7 +12,7 @@
       "label-resource-group": "Grupo de recursos",
       "label-resource-name": "Nome do recurso",
       "label-resource-number": "Recurso {{resourceNum}}",
-      "label-resource-uri": "",
+      "label-resource-uri": "URI de recurso",
       "label-subscription": "Subscrição",
       "placeholder-resource-name": "nome",
       "tooltip-region": "A região de código do recurso. Opcional para um recurso, mas obrigatório ao selecionar vários.",
@@ -34,17 +33,30 @@
     },
     "app-registration-credentials": {
       "aria-label-azure-cloud": "Azure Cloud",
+      "aria-label-client-certificate": "Certificado do cliente",
       "aria-label-client-id": "ID do cliente",
       "aria-label-client-secret": "Segredo do cliente",
+      "aria-label-private-key": "Chave privada",
+      "aria-label-private-key-password": "Palavra-passe do certificado",
       "aria-label-symbol-client-secret": "Segredo do cliente",
       "aria-label-tenant-id": "ID do inquilino",
+      "description-certificate-format": "Escolha o formato do certificado (os certificados PEM devem estar no formato PEM de texto simples, os certificados PFX devem estar no formato PFX codificado em base64)",
       "label-azure-cloud": "Azure Cloud",
+      "label-certificate-format": "Formato",
+      "label-client-certificate": "Certificado do cliente",
       "label-client-id": "ID (de cliente) da aplicação",
       "label-client-secret": "Segredo do cliente",
+      "label-private-key": "Chave privada",
       "label-symbol-client-secret": "Segredo do cliente",
+      "label-symbol-private-key-password": "Palavra-passe do certificado",
       "label-tenant-id": "ID (de locatário) do diretório",
       "placeholder-symbol-client-secret": "configurado",
       "reset-symbol-client-secret": "Redefinir"
+    },
+    "auxiliary-logs-toggle": {
+      "aria-label-enable-auxiliary-logs": "Registos auxiliares",
+      "description-auxiliary-logs": "A ativação desta funcionalidade incorre em custos por consulta do Azure Monitor em painéis que consultam tabelas configuradas para <2>Registos básicos</2>. Os registos auxiliares não têm SLA de tempo de resposta, destinam-se apenas a consultas ad hoc e à exploração de dados e não devem ser utilizados para painéis de controlo que exijam dados em tempo real ou para alertas.",
+      "label-enable-auxiliary-logs": "Ativar registos auxiliares"
     },
     "azure-cheat-sheet": {
       "aria-label-raw-query": "{{queryDisplayName}} consulta bruta",
@@ -63,13 +75,18 @@
     },
     "azure-credentials-form": {
       "description-authentication": "Escolha o tipo de autenticação para os serviços do Azure",
-      "label-authentication": "Autenticação",
+      "label-authentication": "Tipo de autenticação",
       "title-authentication": "Autenticação"
     },
     "basic-logs-toggle": {
       "aria-label-enable-basic-logs": "Registos básicos",
       "description-basic-logs": "A ativação desta funcionalidade incorre em custos por consulta do Azure Monitor em painéis que consultam tabelas configuradas para <2>Registos básicos</2>.",
       "label-enable-basic-logs": "Ativar registos básicos"
+    },
+    "batch-api-toggle": {
+      "aria-label-enable-batch-api": "API em lote",
+      "description-batch-api": "Consulta vários recursos num único pedido, melhorando o desempenho para painéis de controlo grandes. Requer a função <2>Monitoring Reader</2> no âmbito da subscrição em <6>metrics.monitor.azure.com</6>. <9>Podem ser aplicados custos</9> adicionais para além do nível gratuito.",
+      "label-enable-batch-api": "Ativar API em lote"
     },
     "config-editor": {
       "description-additional-settings": "As definições adicionais são definições opcionais que podem ser configuradas para obter mais controlo sobre a sua origem de dados. Isto inclui o Secure Socks Proxy, o tempo limite de pedido e os cookies encaminhados.",
@@ -93,7 +110,11 @@
       "load-subscriptions": "Carregar subscrições"
     },
     "dimension-fields": {
-      "aria-label-remove": "Remover",
+      "aria-label-field": "Campo de {{position}} de dimensão",
+      "aria-label-operator": "Operador de {{position}} de dimensão",
+      "aria-label-remove": "Remover dimensão {{position}}",
+      "aria-label-value": "Valor de {{position}} de dimensão",
+      "aria-label-values": "Valores de {{position}} de dimensão",
       "label-dimensions": "Dimensões",
       "placeholder-field": "Campo",
       "placeholder-operation": "Funcionamento",
@@ -166,25 +187,60 @@
       "tooltip-limit": "Restrinja o número de linhas devolvidas (a predefinição é 1000)."
     },
     "logs-management": {
+      "body-auxiliary-logs-queries": "Tem a certeza de que pretende mudar para Registos auxiliares?",
       "body-basic-logs-queries": "Tem a certeza de que pretende mudar para Registos básicos?",
       "confirmText-confirm": "Confirmar",
+      "description-auxiliary-logs-queries": "As consultas de registos auxiliares incorrem em custos com base na quantidade de dados lidos. Os registos auxiliares não têm SLA de tempo de resposta e não devem ser utilizados para painéis de controlo que exijam dados em tempo real ou para alertas.",
       "description-basic-logs-queries": "As consultas de registos básicos incorrem em custos com base na quantidade de dados lidos.",
+      "label-analytics": "Analíticos",
+      "label-auxiliary": "Auxiliares",
+      "label-basic": "Básicos",
       "label-logs": "Registos",
+      "title-auxiliary-logs-queries": "Consultas de registos auxiliares",
       "title-basic-logs-queries": "Consultas de registos básicos",
-      "tooltip-logs": "Especifica se deve ser executada uma consulta de registos básicos ou analíticos."
+      "tooltip-logs": "Especifica se deve ser executada uma consulta de registos básicos ou analíticos.",
+      "tooltip-logs-all": "Especifica se deve ser executada uma consulta de registos analíticos, básicos ou auxiliares.",
+      "tooltip-logs-aux": "Especifica se deve ser executada uma consulta de registos analíticos ou auxiliares."
     },
     "logs-query-builder": {
       "title-no-tables": "Recurso carregado com sucesso, mas sem quaisquer tabelas"
     },
     "logs-query-editor": {
       "learn-more": "Saber mais",
-      "view-query": "Ver consulta no Portal do Azure"
+      "notice-auxiliary-single-resource": "Ao utilizar Registos auxiliares, só pode selecionar um recurso de cada vez.",
+      "notice-basic-single-resource": "Ao utilizar Registos básicos, só pode selecionar um recurso de cada vez.",
+      "notice-same-resource-type": "Só pode escolher elementos do mesmo tipo de recurso.",
+      "tier-switch-body-analytics": "<0>{{tableName}}</0> é uma tabela de Análise.",
+      "tier-switch-body-auxiliary": "<0>{{tableName}}</0> é uma tabela de Registos auxiliares — acarreta custos por GiB analisado, não tem SLA de tempo de resposta e não é adequada para cenários em tempo real ou de alertas.",
+      "tier-switch-body-basic": "<0>{{tableName}}</0> é uma tabela de Registos básicos — acarreta custos por GiB analisado.",
+      "tier-switch-revert": "Reverter para {{fromTier}}",
+      "tier-switch-title": "Nível de consulta definido como {{toTier}}",
+      "view-query": "Ver consulta no Portal do Azure",
+      "warning-auxiliary-data-ingested": "Esta consulta de registos auxiliares está a processar {{dataIngested}} GiB quando é executada. Os Registos auxiliares não têm SLA de tempo de resposta e não são adequados para cenários em tempo real ou de alertas. ",
+      "warning-auxiliary-raw": "Esta é uma consulta de Registos auxiliares — utiliza o endpoint de pesquisa, acarreta custos por GiB analisado, não tem SLA de tempo de resposta e não é adequada para cenários em tempo real ou de alertas. As tabelas do plano de análise não podem ser consultadas neste modo (utilize o nível de análise para elas). ",
+      "warning-basic-raw": "Esta é uma consulta de Registos básicos — utiliza o endpoint de pesquisa e acarreta custos por GiB analisado. As tabelas do plano de análise não podem ser consultadas neste modo (utilize o nível de análise para elas). ",
+      "warning-data-ingested": "Esta consulta de registos auxiliares está a processar {{dataIngested}} GiB quando é executada. "
+    },
+    "logs-table-section": {
+      "description-auxiliary-disabled": "Esta tabela está no plano de Registos auxiliares. Ative \"Registos auxiliares\" nas definições da origem de dados para a consultar.",
+      "description-auxiliary-enabled": "Selecionar esta tabela mudará o modo de consulta para Registos auxiliares",
+      "description-basic-disabled": "Esta tabela está no plano de Registos básicos. Ative \"Registos básicos\" nas definições da origem de dados para a consultar.",
+      "description-basic-enabled": "Selecionar esta tabela mudará o modo de consulta para Registos básicos",
+      "description-plan-unavailable": "Não é possível selecionar esta tabela porque não foi possível determinar o seu plano de Registos.",
+      "label-all-columns": "Todas colunas"
     },
     "metric-name-field": {
       "label-metric": "Métrica"
     },
     "metric-namespace-field": {
       "label-metric-namespace": "Espaço de nome métrico"
+    },
+    "metrics-query-editor": {
+      "selection-notice-batch": "Pode selecionar elementos do mesmo tipo de recurso em todas as subscrições e regiões. Os recursos em diferentes subscrições ou regiões são consultados em pedidos separados e podem falhar independentemente. Para selecionar recursos de um tipo de recurso diferente, desmarque primeiro a sua seleção atual.",
+      "selection-notice-standard": "Pode selecionar elementos do mesmo tipo de recurso e localização. Para selecionar recursos de um tipo de recurso ou localização diferente, desmarque primeiro a sua seleção atual."
+    },
+    "monitor-config": {
+      "title-features": "Funcionalidades"
     },
     "nested-row": {
       "text-loading": "A carregar..."
@@ -198,13 +254,16 @@
       "label-order-by": "Ordenar por",
       "tooltip-order-by": "Ordene os resultados com base numa ou mais colunas por ordem ascendente ou descendente."
     },
+    "pagination": {
+      "results-truncated-message": "Parou de carregar após {{maxPages}} páginas; alguns resultados podem ser omitidos.",
+      "results-truncated-title": "Azure Monitor"
+    },
     "query-editor": {
       "alert-error-occurred": "Ocorreu um erro ao solicitar metadados do Azure Monitor"
     },
     "query-header": {
       "aria-label-kick-start": "Botão de início de consulta de registos do Azure",
       "body-switching-to-builder": "Mudar para o Construtor descartará a sua consulta KQL atual e limpará o editor KQL. Tem a certeza?",
-      "body-switching-to-kql": "Mudar para KQL descartará as suas definições atuais do construtor. Tem a certeza?",
       "button-kick-start-your-query": "Dê início à sua consulta",
       "button-run-query": "Executar consulta",
       "confirmText-switch-to": "Mudar para {{newMode}}",
@@ -227,26 +286,26 @@
       "select-resource": "Selecionar um recurso"
     },
     "resource-picker": {
-      "browse-tab": "",
+      "browse-tab": "Procurar",
       "button-apply": "Aplicar",
       "button-cancel": "Cancelar",
       "header-location": "Localização",
-      "header-resource-group": "",
+      "header-resource-group": "Grupo de recursos",
       "header-scope": "Escopo",
       "header-type": "Tipo",
       "heading-selection": "Seleção",
-      "locations-filter": "",
-      "locations-filter-placeholder": "",
-      "recent-tab": "",
+      "locations-filter": "Localizações",
+      "locations-filter-placeholder": "Selecionar uma localização",
+      "recent-tab": "Recente",
       "result-limit": "A mostrar os primeiros {{numResults}} resultados",
-      "subscriptions-filter": "",
-      "subscriptions-filter-placeholder": "",
+      "subscriptions-filter": "Subscrições",
+      "subscriptions-filter-placeholder": "Selecionar uma subscrição",
       "text-loading": "A carregar...",
-      "text-no-recent-resources": "",
+      "text-no-recent-resources": "Nenhum recurso recente encontrado",
       "text-no-resources": "Nenhum recurso encontrado",
       "title-error-occurred": "Ocorreu um erro ao solicitar recursos do Azure Monitor",
-      "types-filter": "",
-      "types-filter-placeholder": ""
+      "types-filter": "Tipos de recursos",
+      "types-filter-placeholder": "Selecione um tipo de recurso"
     },
     "scope-selector": {
       "label": "Âmbito"
@@ -275,7 +334,7 @@
       "label-time-column": "Coluna de tempo",
       "label-time-range": "Intervalo de tempo",
       "tooltip-time-column": "<0>Especifica a coluna de tempo utilizada para filtragem. A predefinição é a primeira coluna <1>timeSpan</1> das tabelas, a primeira coluna <3>datetime</3> encontrada ou <5>TimeGenerated</5>.</0>",
-      "tooltip-time-range": "<0>Especifica o intervalo de tempo utilizado para a consulta. A opção <1>Consulta</1> utilizará apenas os intervalos de tempo especificados na consulta. O <3>Painel</3> utilizará apenas o intervalo de tempo do Grafana. No modo Criador de registos, apenas será utilizado o tempo do painel.</0>"
+      "tooltip-time-range": "<0>Especifica o intervalo de tempo utilizado para a consulta. A opção <1>Consulta</1> utilizará apenas os intervalos de tempo especificados na consulta. O <3>Painel</3> utilizará apenas o intervalo de tempo da Grafana. </0>"
     },
     "top-field": {
       "label-top": "Topo"
@@ -297,6 +356,8 @@
     },
     "variable-editor": {
       "aria-label-select-custom-namespace": "Selecionar espaço de nome personalizado",
+      "aria-label-select-dimension-name": "Selecionar o nome da dimensão",
+      "aria-label-select-metric-name": "Selecionar o nome da métrica",
       "aria-label-select-namespace": "Selecionar espaço de nome",
       "aria-label-select-query-type": "Selecionar o tipo de consulta",
       "aria-label-select-region": "Selecione a região",
@@ -304,6 +365,8 @@
       "aria-label-select-resource-group": "Selecionar grupo de recursos",
       "aria-label-select-subscription": "Selecionar subscrição",
       "label-custom-namespace": "Espaço de nome personalizado",
+      "label-dimension-name": "Nome da dimensão",
+      "label-metric-name": "Nome da métrica",
       "label-namespace": "Espaço de nome",
       "label-query-type": "Tipo de consulta",
       "label-region": "Região",

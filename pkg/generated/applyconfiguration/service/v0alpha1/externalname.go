@@ -13,7 +13,7 @@ import (
 // ExternalNameApplyConfiguration represents a declarative configuration of the ExternalName type for use
 // with apply.
 type ExternalNameApplyConfiguration struct {
-	v1.TypeMetaApplyConfiguration    `json:",inline"`
+	v1.TypeMetaApplyConfiguration    `json:""`
 	*v1.ObjectMetaApplyConfiguration `json:"metadata,omitempty"`
 	Spec                             *ExternalNameSpecApplyConfiguration `json:"spec,omitempty"`
 }
@@ -28,6 +28,7 @@ func ExternalName(name, namespace string) *ExternalNameApplyConfiguration {
 	b.WithAPIVersion("service.grafana.app/v0alpha1")
 	return b
 }
+
 func (b ExternalNameApplyConfiguration) IsApplyConfiguration() {}
 
 // WithKind sets the Kind field in the declarative configuration to the given value
