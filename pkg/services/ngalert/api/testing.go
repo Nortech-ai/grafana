@@ -13,7 +13,7 @@ import (
 	"github.com/grafana/grafana/pkg/services/ngalert/eval"
 	"github.com/grafana/grafana/pkg/services/ngalert/models"
 	"github.com/grafana/grafana/pkg/services/ngalert/state"
-	"github.com/grafana/grafana/pkg/services/ngalert/store"
+	rulestore "github.com/grafana/grafana/pkg/services/ngalert/store/rules"
 	"github.com/grafana/grafana/pkg/services/user"
 )
 
@@ -31,7 +31,7 @@ func NewFakeAlertInstanceManager(t *testing.T) *fakeAlertInstanceManager {
 	}
 }
 
-func (f *fakeAlertInstanceManager) GetAll(orgID int64) []*state.State {
+func (f *fakeAlertInstanceManager) GetAll(_ context.Context, orgID int64) []*state.State {
 	f.mtx.Lock()
 	defer f.mtx.Unlock()
 	var s []*state.State
@@ -45,7 +45,7 @@ func (f *fakeAlertInstanceManager) GetAll(orgID int64) []*state.State {
 	return s
 }
 
-func (f *fakeAlertInstanceManager) GetStatesForRuleUID(orgID int64, alertRuleUID string) []*state.State {
+func (f *fakeAlertInstanceManager) GetStatesForRuleUID(_ context.Context, orgID int64, alertRuleUID string) []*state.State {
 	f.mtx.Lock()
 	defer f.mtx.Unlock()
 	return f.states[orgID][alertRuleUID]
@@ -61,7 +61,7 @@ func (f *fakeAlertInstanceManager) GenerateAlertInstances(orgID int64, alertRule
 	evaluationTime := timeNow()
 	evaluationDuration := 1 * time.Minute
 
-	for i := 0; i < count; i++ {
+	for i := range count {
 		_, ok := f.states[orgID]
 		if !ok {
 			f.states[orgID] = map[string][]*state.State{}
@@ -124,7 +124,7 @@ func (a *recordingAccessControlFake) Evaluate(ctx context.Context, ur identity.R
 	return a.Callback(u, evaluator)
 }
 
-var _ ac.AccessControl = &recordingAccessControlFake{}
+var _ ac.AccessControl = (*recordingAccessControlFake)(nil)
 
 type fakeRuleAccessControlService struct {
 }
@@ -145,7 +145,7 @@ func (f fakeRuleAccessControlService) AuthorizeAccessInFolder(ctx context.Contex
 	return nil
 }
 
-func (f fakeRuleAccessControlService) AuthorizeRuleChanges(ctx context.Context, user identity.Requester, change *store.GroupDelta) error {
+func (f fakeRuleAccessControlService) AuthorizeRuleChanges(ctx context.Context, user identity.Requester, change *rulestore.GroupDelta) error {
 	return nil
 }
 
@@ -158,7 +158,7 @@ func (f fakeRuleAccessControlService) AuthorizeDatasourceAccessForRuleGroup(ctx 
 }
 
 type statesReader interface {
-	GetStatesForRuleUID(orgID int64, alertRuleUID string) []*state.State
+	GetStatesForRuleUID(ctx context.Context, orgID int64, alertRuleUID string) []*state.State
 }
 
 type fakeSchedulerReader struct {
@@ -176,9 +176,9 @@ func (f *fakeSchedulerReader) setupStates(reader statesReader) *fakeSchedulerRea
 	return f
 }
 
-func (f *fakeSchedulerReader) Status(key models.AlertRuleKey) (models.RuleStatus, bool) {
+func (f *fakeSchedulerReader) Status(ctx context.Context, key models.AlertRuleKey) (models.RuleStatus, bool) {
 	if f.states == nil {
 		return models.RuleStatus{}, false
 	}
-	return state.StatesToRuleStatus(f.states.GetStatesForRuleUID(key.OrgID, key.UID)), true
+	return state.StatesToRuleStatus(f.states.GetStatesForRuleUID(ctx, key.OrgID, key.UID)), true
 }

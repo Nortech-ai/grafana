@@ -1,9 +1,10 @@
 import { useCallback, useEffect, type JSX } from 'react';
 import { usePrevious } from 'react-use';
 
-import { TimeRange } from '@grafana/data';
+import { type TimeRange } from '@grafana/data';
 
-import { useTimeRangeContext } from '../TimeRangeContext';
+// TODO: Drop graveyard import and simplify to manual-prop passthrough when TimeRangeProvider is removed.
+import { useTimeRangeContext } from '../../../graveyard/TimeRangeContext/TimeRangeContext';
 import { TimeSyncButton } from '../TimeSyncButton';
 
 /**

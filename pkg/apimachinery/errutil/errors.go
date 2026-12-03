@@ -202,7 +202,7 @@ func NotImplemented(msgID string, opts ...BaseOpt) Base {
 //
 //	area.downstreamError
 func BadGateway(msgID string, opts ...BaseOpt) Base {
-	newOpts := []BaseOpt{WithDownstream()}
+	newOpts := []BaseOpt{WithDownstream()} //nolint:prealloc
 	newOpts = append(newOpts, opts...)
 	return NewBase(StatusBadGateway, msgID, newOpts...)
 }
@@ -215,7 +215,7 @@ func BadGateway(msgID string, opts ...BaseOpt) Base {
 //
 //	area.downstreamTimeout
 func GatewayTimeout(msgID string, opts ...BaseOpt) Base {
-	newOpts := []BaseOpt{WithDownstream()}
+	newOpts := []BaseOpt{WithDownstream()} //nolint:prealloc
 	newOpts = append(newOpts, opts...)
 	return NewBase(StatusGatewayTimeout, msgID, newOpts...)
 }
@@ -311,7 +311,7 @@ func (b Base) Is(err error) bool {
 }
 
 // Allow errorutil errors to be returned as informative k8s errors
-var _ = errorsK8s.APIStatus(&Error{})
+var _ errorsK8s.APIStatus = (*Error)(nil)
 
 // Error is the error type for errors within Grafana, extending
 // the Go error type with Grafana specific metadata to reduce

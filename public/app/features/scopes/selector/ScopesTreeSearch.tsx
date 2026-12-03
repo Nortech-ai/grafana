@@ -2,17 +2,17 @@ import { css } from '@emotion/css';
 import { useEffect, useState } from 'react';
 import { useDebounce } from 'react-use';
 
-import { GrafanaTheme2 } from '@grafana/data';
+import { type GrafanaTheme2 } from '@grafana/data';
 import { t } from '@grafana/i18n';
 import { FilterInput, useStyles2 } from '@grafana/ui';
 
-import { TreeNode } from './types';
+import { type TreeNode } from './types';
+import { useScopeActions } from './useScopeActions';
 
 export interface ScopesTreeSearchProps {
   anyChildExpanded: boolean;
   searchArea: string;
   treeNode: TreeNode;
-  filterNode: (scopeNodeId: string, query: string) => void;
   onFocus: () => void;
   onBlur: () => void;
   'aria-controls': string;
@@ -22,13 +22,13 @@ export interface ScopesTreeSearchProps {
 export function ScopesTreeSearch({
   anyChildExpanded,
   treeNode,
-  filterNode,
   searchArea,
   onFocus,
   onBlur,
   'aria-controls': ariaControls,
   'aria-activedescendant': ariaActivedescendant,
 }: ScopesTreeSearchProps) {
+  const { filterNode } = useScopeActions();
   const styles = useStyles2(getStyles);
 
   const [inputState, setInputState] = useState<{ value: string; dirty: boolean }>({
@@ -93,9 +93,9 @@ const getStyles = (theme: GrafanaTheme2) => {
   return {
     input: css({
       margin: theme.spacing(1, 0),
-      minHeight: theme.spacing(4),
-      height: theme.spacing(4),
-      maxHeight: theme.spacing(4),
+      minHeight: theme.spacing(theme.components.height.md),
+      height: theme.spacing(theme.components.height.md),
+      maxHeight: theme.spacing(theme.components.height.md),
       width: `calc(100% - ${theme.spacing(0.5)})`,
     }),
   };

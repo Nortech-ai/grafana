@@ -1,38 +1,75 @@
 import { css, cx } from '@emotion/css';
+import { lazy, Suspense, useCallback, useMemo, useState } from 'react';
 
-import { VariableHide, GrafanaTheme2 } from '@grafana/data';
+import { type GrafanaTheme2, VariableHide } from '@grafana/data';
 import { selectors } from '@grafana/e2e-selectors';
-import { config } from '@grafana/runtime';
 import {
-  sceneGraph,
-  useSceneObjectState,
-  SceneVariable,
-  SceneVariableState,
   ControlsLabel,
-  ControlsLayout,
+  type ControlsLayout,
+  sceneGraph,
   sceneUtils,
+  type SceneVariable,
+  type SceneVariables,
+  SceneVariableSet,
+  type SceneVariableState,
+  useSceneObjectState,
 } from '@grafana/scenes';
 import { useElementSelection, useStyles2 } from '@grafana/ui';
+import { isDashboardNewLayoutsEnabled } from 'app/features/dashboard/api/utils';
+import { isFullDashboardEditing } from 'app/features/dashboard-scene/scene/types/dashboard';
+
+import { duplicateVariable } from '../actions/variable/duplicateVariable';
+import { removeVariable } from '../actions/variable/removeVariable';
+import { isVariableEditable } from '../settings/variables/utils';
+import { getPredefinedOrigin } from '../utils/predefinedVariables';
+import { removeOptedInPredefinedVariable } from '../utils/removeOptedInPredefinedVariable';
+import { filterSectionRepeatLocalVariables } from '../variables/utils';
 
 import { DashboardScene } from './DashboardScene';
-import { AddVariableButton } from './VariableControlsAddButton';
+import { VariableDescriptionTooltip } from './VariableDescriptionTooltip';
+import { EditActionsPopover } from './edit-actions-popover/EditActionsPopover';
+import { VariableEditActions } from './edit-actions-popover/VariableEditActions';
+import { useTrackDashboardVariableValueChange } from './useTrackDashboardVariableValueChange';
 
-export function VariableControls({ dashboard }: { dashboard: DashboardScene }) {
-  const { variables } = sceneGraph.getVariables(dashboard)!.useState();
-  const styles = useStyles2(getStyles);
+// The editor modal only renders after an explicit edit action, so keep the large
+// variable editors tree out of the initial dashboard bundle.
+const VariableEditorModal = lazy(() =>
+  import(/* webpackChunkName: "variable-editor-modal" */ '../settings/variables/editors/VariableEditorModal').then(
+    (m) => ({ default: m.VariableEditorModal })
+  )
+);
+
+export function VariableControls({
+  dashboard,
+  variablesOverride,
+}: {
+  dashboard: DashboardScene;
+  variablesOverride?: SceneVariable[];
+}) {
+  const { variables: dashboardVariables } = sceneGraph.getVariables(dashboard)!.useState();
+  const dashboardState = dashboard.useState();
+  const isEditing = isFullDashboardEditing(dashboardState);
+  const dashboardNewLayoutsEnabled = isDashboardNewLayoutsEnabled();
+  const isEditingNewLayouts = isEditing && dashboardNewLayoutsEnabled;
+  const variables = variablesOverride ?? dashboardVariables;
+
+  const visibleVariables = variables.filter(
+    (v: SceneVariable) =>
+      v.state.hide !== VariableHide.inControlsMenu &&
+      (v.state.hide !== VariableHide.hideVariable || v.UNSAFE_renderAsHidden)
+  );
 
   return (
     <>
-      {variables
-        .filter((v) => v.state.hide !== VariableHide.inControlsMenu)
-        .map((variable) => (
-          <VariableValueSelectWrapper key={variable.state.key} variable={variable} />
+      {visibleVariables.length > 0 &&
+        visibleVariables.map((variable) => (
+          <VariableValueSelectWrapper
+            key={variable.state.key}
+            variable={variable}
+            isEditing={isEditing}
+            isEditingNewLayouts={isEditingNewLayouts}
+          />
         ))}
-      {config.featureToggles.dashboardNewLayouts ? (
-        <div className={styles.addButton}>
-          <AddVariableButton dashboard={dashboard} />
-        </div>
-      ) : null}
     </>
   );
 }
@@ -40,79 +77,169 @@ export function VariableControls({ dashboard }: { dashboard: DashboardScene }) {
 interface VariableSelectProps {
   variable: SceneVariable;
   inMenu?: boolean;
+  isEditing?: boolean;
+  isEditingNewLayouts?: boolean;
 }
 
-export function VariableValueSelectWrapper({ variable, inMenu }: VariableSelectProps) {
-  const state = useSceneObjectState<SceneVariableState>(variable, { shouldActivateOrKeepAlive: true });
-  const { isSelected, onSelect, isSelectable } = useElementSelection(variable.state.key);
+export function VariableValueSelectWrapper({ variable, inMenu, isEditing, isEditingNewLayouts }: VariableSelectProps) {
   const styles = useStyles2(getStyles);
+  const state = useSceneObjectState<SceneVariableState>(variable, { shouldActivateOrKeepAlive: true });
+  const { isSelected, isSelectable } = useElementSelection(variable.state.key);
+  const isHidden = state.hide === VariableHide.hideVariable;
+  const predefinedOrigin = getPredefinedOrigin(state.origin);
+  // Snapshot and system variables stay dimmed. Opted-in global and folder variables stay full strength so the value can still be changed.
+  const isReadOnlyControl = Boolean(isEditingNewLayouts) && !isVariableEditable(variable) && !predefinedOrigin;
+  const { markUserInitiated } = useTrackDashboardVariableValueChange(variable);
 
-  if (state.hide === VariableHide.hideVariable) {
-    if (variable.UNSAFE_renderAsHidden) {
-      return <variable.Component model={variable} />;
+  const onClickEditVariable = useCallback(() => {
+    const dashboard = sceneGraph.getAncestor(variable, DashboardScene);
+    dashboard.state.sidebar.selectObject(variable);
+  }, [variable]);
+
+  const [isEditorOpen, setIsEditorOpen] = useState(false);
+
+  const onClickEditVariableQuery = useCallback(() => {
+    setIsEditorOpen(true);
+  }, []);
+
+  const onClickDeleteVariable = useCallback(() => {
+    const set = variable.parent;
+    if (set instanceof SceneVariableSet) {
+      removeVariable({ source: set, removedObject: variable });
     }
+  }, [variable]);
 
-    return null;
+  const onClickDuplicateVariable = useCallback(() => {
+    duplicateVariable(variable);
+  }, [variable]);
+
+  const onClickRemovePredefined = useCallback(() => {
+    void removeOptedInPredefinedVariable(variable);
+  }, [variable]);
+
+  const editActions = useMemo(
+    () => (
+      <VariableEditActions
+        variable={variable}
+        removeOnly={Boolean(predefinedOrigin)}
+        onClickEdit={onClickEditVariable}
+        onClickEditQuery={onClickEditVariableQuery}
+        onClickDuplicate={onClickDuplicateVariable}
+        onClickDelete={predefinedOrigin ? onClickRemovePredefined : onClickDeleteVariable}
+      />
+    ),
+    [
+      variable,
+      predefinedOrigin,
+      onClickDeleteVariable,
+      onClickDuplicateVariable,
+      onClickEditVariableQuery,
+      onClickEditVariable,
+      onClickRemovePredefined,
+    ]
+  );
+
+  const onPointerDown = () => {
+    markUserInitiated();
+  };
+
+  const editorModal = isEditorOpen ? (
+    <Suspense fallback={null}>
+      <VariableEditorModal variable={variable} onClose={() => setIsEditorOpen(false)} />
+    </Suspense>
+  ) : null;
+
+  // UNSAFE_renderAsHidden variables (like ScopesVariable) should always render invisibly
+  if (isHidden && variable.UNSAFE_renderAsHidden) {
+    return <variable.Component model={variable} />;
   }
 
-  const onPointerDown = (evt: React.PointerEvent) => {
-    if (!isSelectable) {
-      return;
-    }
-
-    // Ignore click if it's inside the value control
-    if (evt.target instanceof Element) {
-      // multi variable options contain label element so we need a more specific
-      //  condition to target variable label to prevent edit pane selection on option click
-      const forAttribute = evt.target.closest('label[for]')?.getAttribute('for');
-
-      if (!(forAttribute === `var-${variable.state.key || ''}`)) {
-        // Prevent clearing selection when clicking inside value
-        evt.stopPropagation();
-        return;
-      }
-    }
-
-    if (isSelectable && onSelect) {
-      evt.stopPropagation();
-      onSelect(evt);
-    }
-  };
+  if (isHidden && !isEditingNewLayouts) {
+    return null;
+  }
 
   // For switch variables in menu, we want to show the switch on the left and the label on the right
   if (inMenu && sceneUtils.isSwitchVariable(variable)) {
     return (
-      <div className={styles.switchMenuContainer} data-testid={selectors.pages.Dashboard.SubMenu.submenuItem}>
-        <div className={styles.switchControl}>
-          <variable.Component model={variable} />
-        </div>
-        <VariableLabel variable={variable} layout={'vertical'} className={styles.switchLabel} />
-      </div>
+      <>
+        {editorModal}
+        <EditActionsPopover disabled={!isVariableEditable(variable) && !predefinedOrigin} content={editActions}>
+          <div
+            className={cx(
+              styles.switchMenuContainer,
+              isSelected && 'dashboard-selected-element',
+              isSelectable && !isSelected && 'dashboard-selectable-element',
+              isReadOnlyControl && styles.readOnlyControl
+            )}
+            data-testid={selectors.pages.Dashboard.SubMenu.submenuItem}
+            data-dashboard-element-key={variable.state.key}
+            data-dashboard-element-type="variable"
+            onPointerDown={onPointerDown}
+          >
+            <div className={styles.switchControl}>
+              <variable.Component model={variable} />
+            </div>
+            <VariableLabel
+              variable={variable}
+              layout={'vertical'}
+              className={cx(isSelectable && styles.labelSelectable, styles.switchLabel)}
+            />
+          </div>
+        </EditActionsPopover>
+      </>
     );
   }
 
   if (inMenu) {
     return (
-      <div className={styles.verticalContainer} data-testid={selectors.pages.Dashboard.SubMenu.submenuItem}>
-        <VariableLabel variable={variable} layout={'vertical'} />
-        <variable.Component model={variable} />
-      </div>
+      <>
+        {editorModal}
+        <EditActionsPopover disabled={!isVariableEditable(variable) && !predefinedOrigin} content={editActions}>
+          <div
+            className={cx(
+              styles.verticalContainer,
+              isSelected && 'dashboard-selected-element',
+              isSelectable && !isSelected && 'dashboard-selectable-element',
+              isReadOnlyControl && styles.readOnlyControl
+            )}
+            data-testid={selectors.pages.Dashboard.SubMenu.submenuItem}
+            data-dashboard-element-key={variable.state.key}
+            data-dashboard-element-type="variable"
+            onPointerDown={onPointerDown}
+          >
+            <VariableLabel
+              variable={variable}
+              layout={'vertical'}
+              className={cx(isSelectable && styles.labelSelectable)}
+            />
+            <variable.Component model={variable} />
+          </div>
+        </EditActionsPopover>
+      </>
     );
   }
 
   return (
-    <div
-      className={cx(
-        styles.container,
-        isSelected && 'dashboard-selected-element',
-        isSelectable && !isSelected && 'dashboard-selectable-element'
-      )}
-      onPointerDown={onPointerDown}
-      data-testid={selectors.pages.Dashboard.SubMenu.submenuItem}
-    >
-      <VariableLabel variable={variable} className={cx(isSelectable && styles.labelSelectable, styles.label)} />
-      <variable.Component model={variable} />
-    </div>
+    <>
+      {editorModal}
+      <EditActionsPopover disabled={!isVariableEditable(variable) && !predefinedOrigin} content={editActions}>
+        <div
+          className={cx(
+            styles.container,
+            isSelected && 'dashboard-selected-element',
+            isSelectable && !isSelected && 'dashboard-selectable-element',
+            isReadOnlyControl && styles.readOnlyControl
+          )}
+          data-testid={selectors.pages.Dashboard.SubMenu.submenuItem}
+          data-dashboard-element-key={variable.state.key}
+          data-dashboard-element-type="variable"
+          onPointerDown={onPointerDown}
+        >
+          <VariableLabel variable={variable} className={cx(isSelectable && styles.labelSelectable, styles.label)} />
+          <variable.Component model={variable} />
+        </div>
+      </EditActionsPopover>
+    </>
   );
 }
 
@@ -126,13 +253,19 @@ function VariableLabel({
   layout?: ControlsLayout;
 }) {
   const { state } = variable;
+  const elementId = sceneUtils.getVariableControlId(state.type, state.key);
 
   if (variable.state.hide === VariableHide.hideLabel) {
     return null;
   }
 
   const labelOrName = state.label || state.name;
-  const elementId = `var-${state.key}`;
+  const controlsLayout = layout ?? 'horizontal';
+  const placement = controlsLayout === 'vertical' ? 'top' : 'bottom';
+  const hasDescription = state.description != null && state.description !== '';
+  const suffix = hasDescription ? (
+    <VariableDescriptionTooltip description={state.description!} placement={placement} />
+  ) : undefined;
 
   return (
     <ControlsLabel
@@ -141,12 +274,50 @@ function VariableLabel({
       onCancel={() => variable.onCancel?.()}
       label={labelOrName}
       error={state.error}
-      layout={layout ?? 'horizontal'}
-      description={state.description ?? undefined}
+      layout={controlsLayout}
+      description={undefined}
+      suffix={suffix}
       className={className}
     />
   );
 }
+
+export function SectionVariableControls({ variableSet }: { variableSet: SceneVariables }) {
+  const { variables } = variableSet.useState();
+  const styles = useStyles2(getSectionVariableStyles);
+
+  const visibleVariables = filterSectionRepeatLocalVariables(variables, variableSet).filter(
+    (v) => v.state.hide !== VariableHide.hideVariable
+  );
+
+  if (visibleVariables.length === 0) {
+    return null;
+  }
+
+  return (
+    // Prevent row selection on click (see RowItemRenderer onPointerUp)
+    // eslint-disable-next-line jsx-a11y/no-static-element-interactions
+    <div
+      className={styles.sectionVariables}
+      onPointerDown={(e) => e.stopPropagation()}
+      onPointerUp={(e) => e.stopPropagation()}
+    >
+      {visibleVariables.map((variable) => (
+        <VariableValueSelectWrapper key={variable.state.key} variable={variable} />
+      ))}
+    </div>
+  );
+}
+
+const getSectionVariableStyles = (theme: GrafanaTheme2) => ({
+  sectionVariables: css({
+    display: 'flex',
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: theme.spacing(1),
+    marginBottom: theme.spacing(1),
+  }),
+});
 
 const getStyles = (theme: GrafanaTheme2) => ({
   container: css({
@@ -164,11 +335,13 @@ const getStyles = (theme: GrafanaTheme2) => ({
   verticalContainer: css({
     display: 'flex',
     flexDirection: 'column',
+    padding: theme.spacing(1),
   }),
   switchMenuContainer: css({
     display: 'flex',
     alignItems: 'center',
     gap: theme.spacing(1),
+    padding: theme.spacing(1),
   }),
   switchControl: css({
     '& > div': {
@@ -189,11 +362,11 @@ const getStyles = (theme: GrafanaTheme2) => ({
     display: 'flex',
     alignItems: 'center',
   }),
-  addButton: css({
-    display: 'inline-flex',
-    alignItems: 'center',
-    verticalAlign: 'middle',
-    marginBottom: theme.spacing(1),
-    marginRight: theme.spacing(1),
+  readOnlyControl: css({
+    opacity: 0.65,
+    cursor: 'default',
+    '&:hover': {
+      color: 'inherit',
+    },
   }),
 });

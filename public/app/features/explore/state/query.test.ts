@@ -4,27 +4,28 @@ import { thunkTester } from 'test/core/thunk/thunkTester';
 import { assertIsDefined } from 'test/helpers/asserts';
 
 import {
-  DataQueryRequest,
-  DataQueryResponse,
-  DataSourceApi,
-  DataSourceJsonData,
-  DataSourcePluginMeta,
-  DataSourceWithSupplementaryQueriesSupport,
+  type DataQueryRequest,
+  type DataQueryResponse,
+  type DataSourceApi,
+  type DataSourceJsonData,
+  type DataSourcePluginMeta,
+  type DataSourceWithSupplementaryQueriesSupport,
   LoadingState,
   MutableDataFrame,
-  RawTimeRange,
+  type RawTimeRange,
   SupplementaryQueryType,
 } from '@grafana/data';
-import { DataQuery, DataSourceRef } from '@grafana/schema';
+import { type DataQuery, type DataSourceRef } from '@grafana/schema';
 import config from 'app/core/config';
 import { queryLogsSample, queryLogsVolume } from 'app/features/logs/logsModel';
-import { ExploreItemState } from 'app/types/explore';
-import { createAsyncThunk, StoreState, ThunkDispatch } from 'app/types/store';
+import { SupportingQueryType } from 'app/features/loki-helpers/types';
+import { type ExploreItemState } from 'app/types/explore';
+import { createAsyncThunk, type StoreState, type ThunkDispatch } from 'app/types/store';
 
 import { reducerTester } from '../../../../test/core/redux/reducerTester';
 import * as richHistory from '../../../core/utils/richHistory';
 import { configureStore } from '../../../store/configureStore';
-import { setTimeSrv, TimeSrv } from '../../dashboard/services/TimeSrv';
+import { setTimeSrv, type TimeSrv } from '../../dashboard/services/TimeSrv';
 import { makeLogs } from '../mocks/makeLogs';
 import { supplementaryQueryTypes } from '../utils/supplementaryQueries';
 
@@ -38,6 +39,7 @@ import {
   clearCache,
   importQueries,
   queryReducer,
+  runLoadMoreLogsQueries,
   runQueries,
   scanStartAction,
   scanStopAction,
@@ -46,7 +48,7 @@ import {
   cleanSupplementaryQueryDataProviderAction,
   clearLogs,
   queryStreamUpdatedAction,
-  QueryEndedPayload,
+  type QueryEndedPayload,
   changeQueries,
 } from './query';
 import * as actions from './query';
@@ -107,6 +109,15 @@ jest.mock('@grafana/runtime', () => ({
       },
     };
   },
+  getDataSourceInstance: (ref?: DataSourceRef | string) => {
+    if (!ref) {
+      return Promise.resolve(datasources[0]);
+    }
+
+    return Promise.resolve(
+      datasources.find((ds) => (typeof ref === 'string' ? ds.uid === ref : ds.uid === ref.uid)) || datasources[0]
+    );
+  },
 }));
 
 function setupQueryResponse(state: StoreState) {
@@ -164,6 +175,7 @@ describe('runQueries', () => {
   beforeEach(() => {
     config.queryHistoryEnabled = false;
     jest.clearAllMocks();
+    jest.useRealTimers();
   });
 
   it('should pass dataFrames to state even if there is error in response', async () => {
@@ -196,21 +208,24 @@ describe('runQueries', () => {
   });
 
   it('should set state to done if query completes without emitting', async () => {
+    jest.useFakeTimers();
     const { dispatch, getState } = setupTests();
     const leftDatasourceInstance = assertIsDefined(getState().explore.panes.left!.datasourceInstance);
     jest.mocked(leftDatasourceInstance.query).mockReturnValueOnce(EMPTY);
     await dispatch(saveCorrelationsAction({ exploreId: 'left', correlations: [] }));
     await dispatch(runQueries({ exploreId: 'left' }));
-    await new Promise((resolve) => setTimeout(() => resolve(''), 500));
+    await jest.advanceTimersByTimeAsync(500);
     expect(getState().explore.panes.left!.queryResponse.state).toBe(LoadingState.Done);
   });
 
   it('shows results only after correlations are loaded', async () => {
+    jest.useFakeTimers();
     const { dispatch, getState } = setupTests();
     setupQueryResponse(getState());
     await dispatch(runQueries({ exploreId: 'left' }));
     expect(getState().explore.panes.left!.graphResult).not.toBeDefined();
     await dispatch(saveCorrelationsAction({ exploreId: 'left', correlations: [] }));
+    await jest.advanceTimersByTimeAsync(500);
     expect(getState().explore.panes.left!.graphResult).toBeDefined();
   });
 
@@ -280,6 +295,92 @@ describe('runQueries', () => {
     const calls = (richHistory.addToRichHistory as jest.Mock).mock.calls;
     expect(calls).toHaveLength(1);
     expect(calls[0][0].queries).toHaveLength(2);
+  });
+});
+
+describe('runLoadMoreLogsQueries', () => {
+  const logQuery = { refId: 'A', expr: '{job="varlogs"}' };
+  const metricQuery = { refId: 'B', expr: 'count_over_time({job="varlogs"}[1m])' };
+
+  function setup(logsFrames: Array<{ refId: string }> = [{ refId: 'A' }]) {
+    const query = jest.fn().mockReturnValue(of({ data: [], state: LoadingState.Loading }));
+    const { dispatch, getState } = configureStore({
+      ...defaultInitialState,
+      explore: {
+        panes: {
+          left: {
+            ...defaultInitialState.explore.panes.left,
+            correlations: [],
+            datasourceInstance: {
+              name: 'loki',
+              type: 'loki',
+              uid: 'loki-uid',
+              query,
+              getRef: () => ({ type: 'loki', uid: 'loki-uid' }),
+              meta: { id: 'loki' },
+            },
+            queryResponse: {
+              state: LoadingState.Done,
+              series: [],
+              logsFrames,
+              logsResult: {
+                hasUniqueLabels: false,
+                rows: [],
+                queries: [logQuery, metricQuery],
+              },
+            },
+          },
+        },
+      },
+    } as unknown as Partial<StoreState>);
+
+    return { dispatch, getState, query };
+  }
+
+  it.each([
+    {
+      name: 'the older-logs endNs bound',
+      range: { from: 1_000, to: 20_000, endNs: '20000000010' },
+      nanoseconds: { endNs: '20000000010' },
+    },
+    {
+      name: 'the newer-logs startNs bound',
+      range: { from: 40_000, to: 100_000, startNs: '40000000001' },
+      nanoseconds: { startNs: '40000000001' },
+    },
+    {
+      name: 'no nanosecond bound',
+      range: { from: 1_000, to: 20_000 },
+      nanoseconds: {},
+    },
+  ])('sends only the log query with $name', async ({ range, nanoseconds }) => {
+    const { dispatch, getState, query } = setup();
+
+    await dispatch(runLoadMoreLogsQueries({ exploreId: 'left', absoluteRange: range }));
+
+    expect(query).toHaveBeenCalledTimes(1);
+    const request = query.mock.calls[0][0];
+    expect(request.targets).toEqual([
+      {
+        refId: 'A',
+        expr: '{job="varlogs"}',
+        datasource: { type: 'loki', uid: 'loki-uid' },
+        supportingQueryType: SupportingQueryType.InfiniteScroll,
+        ...nanoseconds,
+      },
+    ]);
+    expect(request.range.from.valueOf()).toBe(range.from);
+    expect(request.range.to.valueOf()).toBe(range.to);
+    expect(getState().explore.panes.left!.queryResponse.state).toBe(LoadingState.Done);
+  });
+
+  it('does not query when there are no log frames', async () => {
+    const { dispatch, getState, query } = setup([]);
+
+    await dispatch(runLoadMoreLogsQueries({ exploreId: 'left', absoluteRange: { from: 1_000, to: 20_000 } }));
+
+    expect(query).not.toHaveBeenCalled();
+    expect(getState().explore.panes.left!.queryResponse.state).toBe(LoadingState.Done);
   });
 });
 

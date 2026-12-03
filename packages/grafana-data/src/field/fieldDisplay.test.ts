@@ -3,11 +3,18 @@ import { merge } from 'lodash';
 import { toDataFrame } from '../dataframe/processDataFrame';
 import { createTheme } from '../themes/createTheme';
 import { ReducerID } from '../transformations/fieldReducer';
-import { FieldConfigPropertyItem } from '../types/fieldOverrides';
-import { MappingType, SpecialValueMatch, ValueMapping } from '../types/valueMapping';
+import { FieldType } from '../types/dataFrame';
+import { type FieldConfigPropertyItem } from '../types/fieldOverrides';
+import { MappingType, SpecialValueMatch, type ValueMapping } from '../types/valueMapping';
 
 import { getDisplayProcessor } from './displayProcessor';
-import { fixCellTemplateExpressions, getFieldDisplayValues, GetFieldDisplayValuesOptions } from './fieldDisplay';
+import {
+  type FieldSparkline,
+  fixCellTemplateExpressions,
+  getFieldDisplayValues,
+  type GetFieldDisplayValuesOptions,
+  getSparklineHighlight,
+} from './fieldDisplay';
 import { standardFieldConfigEditorRegistry } from './standardFieldConfigEditorRegistry';
 
 describe('FieldDisplay', () => {
@@ -105,6 +112,18 @@ describe('FieldDisplay', () => {
     const display = getFieldDisplayValues(options);
     expect(display[0].field.thresholds!.steps!.length).toEqual(1);
     expect(display[0].display.numeric).toEqual(0);
+  });
+
+  it('Should return numeric min/max defaults when there is no data and the saved min/max defaults are strings', () => {
+    const options = createEmptyDisplayOptions({
+      fieldConfig: {
+        defaults: { min: '0', max: '200' },
+      },
+    });
+
+    const display = getFieldDisplayValues(options);
+    expect(display[0].field.min).toBe(0);
+    expect(display[0].field.max).toBe(200);
   });
 
   it('Should return field with default text when no mapping or data available', () => {
@@ -492,6 +511,48 @@ describe('FieldDisplay', () => {
       expect(result[0].display.title).toEqual('NewName');
     });
   });
+
+  describe('sparkline', () => {
+    it('should return sparkline when data has multiple values', () => {
+      const options = createDisplayOptions({
+        sparkline: true,
+        reduceOptions: { calcs: [ReducerID.last] },
+        data: [
+          toDataFrame({
+            fields: [
+              { name: 'Time', type: FieldType.time, values: [1, 2, 3] },
+              { name: 'Value', type: FieldType.number, values: [10, 20, 30] },
+            ],
+          }),
+        ],
+      });
+
+      const result = getFieldDisplayValues(options);
+      expect(result).toHaveLength(1);
+      expect(result[0].sparkline?.x?.name).toBe('Time');
+      expect(result[0].sparkline?.y.name).toBe('Value');
+      expect(result[0].sparkline?.highlightIndex).toBe(2);
+    });
+
+    it('should not return sparkline when data has less than 2 values', () => {
+      const options = createDisplayOptions({
+        sparkline: true,
+        reduceOptions: { calcs: [ReducerID.last] },
+        data: [
+          toDataFrame({
+            fields: [
+              { name: 'Time', type: FieldType.time, values: [1] },
+              { name: 'Value', type: FieldType.number, values: [10] },
+            ],
+          }),
+        ],
+      });
+
+      const result = getFieldDisplayValues(options);
+      expect(result).toHaveLength(1);
+      expect(result[0].sparkline).toBe(undefined);
+    });
+  });
 });
 
 function createEmptyDisplayOptions(extend = {}): GetFieldDisplayValuesOptions {
@@ -554,5 +615,73 @@ describe('fixCellTemplateExpressions', () => {
     ).toEqual(
       '${__data.fields[10]:date:iso} asd ${__data.fields[15]:date:seconds} asd ${__data.fields[20]:date:YYYY-MM}'
     );
+  });
+});
+
+describe('getSparklineHighlight', () => {
+  const sparkline: FieldSparkline = {
+    y: { name: 'A', type: FieldType.number, values: [null, 2, 3, 4, 10, 8, 8, 8, 9, null], config: {} },
+  };
+
+  it.each([
+    {
+      calc: ReducerID.last,
+      expected: {
+        type: 'point',
+        xIdx: 9,
+      },
+    },
+    {
+      calc: ReducerID.max,
+      expected: {
+        type: 'point',
+        xIdx: 4,
+      },
+    },
+    {
+      calc: ReducerID.min,
+      expected: {
+        type: 'point',
+        xIdx: 1,
+      },
+    },
+    {
+      calc: ReducerID.first,
+      expected: {
+        type: 'point',
+        xIdx: 0,
+      },
+    },
+    {
+      calc: ReducerID.firstNotNull,
+      expected: {
+        type: 'point',
+        xIdx: 1,
+      },
+    },
+    {
+      calc: ReducerID.lastNotNull,
+      expected: {
+        type: 'point',
+        xIdx: 8,
+      },
+    },
+    {
+      calc: ReducerID.mean,
+      expected: {
+        type: 'line',
+        y: 6.5,
+      },
+    },
+    {
+      calc: ReducerID.median,
+      expected: {
+        type: 'line',
+        y: 8,
+      },
+    },
+  ])('it calculates the correct highlight for the $calc', ({ calc, expected }) => {
+    const result = getSparklineHighlight(sparkline, calc);
+    expect(result).toEqual(expected);
   });
 });

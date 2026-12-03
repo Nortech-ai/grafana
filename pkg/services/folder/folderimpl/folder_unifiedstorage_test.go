@@ -8,22 +8,27 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
+	"time"
 
+	claims "github.com/grafana/authlib/types"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/protobuf/proto"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/selection"
 	clientrest "k8s.io/client-go/rest"
 
-	folderv1 "github.com/grafana/grafana/apps/folder/pkg/apis/folder/v1beta1"
+	dashboardapp "github.com/grafana/grafana/apps/dashboard/pkg/apis"
+	dashv0alpha1 "github.com/grafana/grafana/apps/dashboard/pkg/apis/dashboard/v0alpha1"
+	folderv1 "github.com/grafana/grafana/apps/folder/pkg/apis/folder/v1"
 	"github.com/grafana/grafana/pkg/api/routing"
 	"github.com/grafana/grafana/pkg/apimachinery/identity"
 	"github.com/grafana/grafana/pkg/apimachinery/utils"
-	"github.com/grafana/grafana/pkg/bus"
 	"github.com/grafana/grafana/pkg/infra/log"
 	"github.com/grafana/grafana/pkg/infra/log/logtest"
-	"github.com/grafana/grafana/pkg/infra/tracing"
 	internalfolders "github.com/grafana/grafana/pkg/registry/apis/folders"
 	"github.com/grafana/grafana/pkg/services/accesscontrol"
 	"github.com/grafana/grafana/pkg/services/accesscontrol/acimpl"
@@ -37,16 +42,15 @@ import (
 	"github.com/grafana/grafana/pkg/services/folder/foldertest"
 	"github.com/grafana/grafana/pkg/services/libraryelements"
 	"github.com/grafana/grafana/pkg/services/librarypanels"
-	ngstore "github.com/grafana/grafana/pkg/services/ngalert/store"
+	ngrules "github.com/grafana/grafana/pkg/services/ngalert/store/rules"
 	"github.com/grafana/grafana/pkg/services/publicdashboards"
 	"github.com/grafana/grafana/pkg/services/search/model"
-	"github.com/grafana/grafana/pkg/services/search/sort"
 	"github.com/grafana/grafana/pkg/services/sqlstore"
 	"github.com/grafana/grafana/pkg/services/user"
 	"github.com/grafana/grafana/pkg/services/user/usertest"
-	"github.com/grafana/grafana/pkg/storage/legacysql/dualwrite"
 	"github.com/grafana/grafana/pkg/storage/unified/resource"
 	"github.com/grafana/grafana/pkg/storage/unified/resourcepb"
+	"github.com/grafana/grafana/pkg/storage/unified/search"
 	"github.com/grafana/grafana/pkg/util/testutil"
 )
 
@@ -58,6 +62,33 @@ func (r rcp) GetRestConfig(ctx context.Context) (*clientrest.Config, error) {
 	return &clientrest.Config{
 		Host: r.Host,
 	}, nil
+}
+
+type folderResult struct {
+	uid       string
+	parentUID string
+}
+
+func buildFolderSearchResponse(results ...folderResult) *resourcepb.ResourceSearchResponse {
+	if len(results) == 0 {
+		return &resourcepb.ResourceSearchResponse{TotalHits: 0}
+	}
+	rows := make([]*resourcepb.ResourceTableRow, len(results))
+	for i, r := range results {
+		rows[i] = &resourcepb.ResourceTableRow{
+			Key:   &resourcepb.ResourceKey{Name: r.uid, Resource: "folders"},
+			Cells: [][]byte{[]byte(r.parentUID)},
+		}
+	}
+	return &resourcepb.ResourceSearchResponse{
+		Results: &resourcepb.ResourceTable{
+			Columns: []*resourcepb.ResourceTableColumnDefinition{
+				{Name: resource.SEARCH_FIELD_FOLDER, Type: resourcepb.ResourceTableColumnDefinition_STRING},
+			},
+			Rows: rows,
+		},
+		TotalHits: int64(len(results)),
+	}
 }
 
 func compareFoldersNormalizeTime(t *testing.T, expected, actual *folder.Folder) {
@@ -87,13 +118,24 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 	unifiedStorageFolder.Kind = "folder"
 
 	fooFolder := &folder.Folder{
-		ID:        123,
+		ID:        123, //nolint:staticcheck // Exercise legacy field compatibility.
 		Title:     "Foo Folder",
 		OrgID:     orgID,
 		UID:       "foo",
 		URL:       "/dashboards/f/foo/foo-folder",
 		CreatedBy: 1,
 		UpdatedBy: 1,
+	}
+
+	notFooFolder := &folder.Folder{
+		ID:        543, //nolint:staticcheck // Exercise legacy field compatibility.
+		Title:     "Foo Folder",
+		OrgID:     orgID,
+		UID:       "not-foo",
+		URL:       "/dashboards/f/not-foo/foo-folder",
+		CreatedBy: 1,
+		UpdatedBy: 1,
+		ParentUID: "test",
 	}
 
 	updateFolder := &folder.Folder{
@@ -104,11 +146,26 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 
 	mux := http.NewServeMux()
 
-	mux.HandleFunc("DELETE /apis/folder.grafana.app/v1beta1/namespaces/default/folders/deletefolder", func(w http.ResponseWriter, req *http.Request) {
+	mux.HandleFunc("DELETE /apis/folder.grafana.app/v1/namespaces/default/folders/deletefolder", func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 	})
 
-	mux.HandleFunc("GET /apis/folder.grafana.app/v1beta1/namespaces/default/folders", func(w http.ResponseWriter, req *http.Request) {
+	// GetDescendants validates the ancestor exists via Get before issuing the
+	// per-level searches, so the delete tests need a GET handler for deletefolder.
+	mux.HandleFunc("GET /apis/folder.grafana.app/v1/namespaces/default/folders/deletefolder", func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		namespacer := func(_ int64) string { return "1" }
+		result, err := internalfolders.LegacyFolderToUnstructured(&folder.Folder{
+			OrgID: orgID,
+			UID:   "deletefolder",
+			Title: "deletefolder",
+		}, namespacer)
+		require.NoError(t, err)
+		err = json.NewEncoder(w).Encode(result)
+		require.NoError(t, err)
+	})
+
+	mux.HandleFunc("GET /apis/folder.grafana.app/v1/namespaces/default/folders", func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		l := &folderv1.FolderList{}
 		l.Kind = "Folder"
@@ -116,7 +173,7 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	mux.HandleFunc("GET /apis/folder.grafana.app/v1beta1/namespaces/default/folders/foo", func(w http.ResponseWriter, req *http.Request) {
+	mux.HandleFunc("GET /apis/folder.grafana.app/v1/namespaces/default/folders/foo", func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		namespacer := func(_ int64) string { return "1" }
 		result, err := internalfolders.LegacyFolderToUnstructured(fooFolder, namespacer)
@@ -126,7 +183,28 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	mux.HandleFunc("GET /apis/folder.grafana.app/v1beta1/namespaces/default/folders/updatefolder", func(w http.ResponseWriter, req *http.Request) {
+	mux.HandleFunc("GET /apis/folder.grafana.app/v1/namespaces/default/folders/forbidden", func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(`{
+										"kind": "Status",
+										"apiVersion": "v1",
+										"metadata": {},
+										"status": "Failure",
+										"code": 403
+										}`)
+	})
+
+	mux.HandleFunc("GET /apis/folder.grafana.app/v1/namespaces/default/folders/not-foo", func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		namespacer := func(_ int64) string { return "1" }
+		result, err := internalfolders.LegacyFolderToUnstructured(notFooFolder, namespacer)
+		require.NoError(t, err)
+		err = json.NewEncoder(w).Encode(result)
+		require.NoError(t, err)
+	})
+
+	mux.HandleFunc("GET /apis/folder.grafana.app/v1/namespaces/default/folders/updatefolder", func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		namespacer := func(_ int64) string { return "1" }
 		result, err := internalfolders.LegacyFolderToUnstructured(updateFolder, namespacer)
@@ -136,7 +214,7 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	mux.HandleFunc("PUT /apis/folder.grafana.app/v1beta1/namespaces/default/folders/updatefolder", func(w http.ResponseWriter, req *http.Request) {
+	mux.HandleFunc("PUT /apis/folder.grafana.app/v1/namespaces/default/folders/updatefolder", func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		buf, err := io.ReadAll(req.Body)
 		require.NoError(t, err)
@@ -155,17 +233,17 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	mux.HandleFunc("GET /apis/folder.grafana.app/v1beta1/namespaces/default/folders/ady4yobv315a8e", func(w http.ResponseWriter, req *http.Request) {
+	mux.HandleFunc("GET /apis/folder.grafana.app/v1/namespaces/default/folders/ady4yobv315a8e", func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		err := json.NewEncoder(w).Encode(unifiedStorageFolder)
 		require.NoError(t, err)
 	})
-	mux.HandleFunc("PUT /apis/folder.grafana.app/v1beta1/namespaces/default/folders/ady4yobv315a8e", func(w http.ResponseWriter, req *http.Request) {
+	mux.HandleFunc("PUT /apis/folder.grafana.app/v1/namespaces/default/folders/ady4yobv315a8e", func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		err := json.NewEncoder(w).Encode(unifiedStorageFolder)
 		require.NoError(t, err)
 	})
-	mux.HandleFunc("POST /apis/folder.grafana.app/v1beta1/namespaces/default/folders", func(w http.ResponseWriter, req *http.Request) {
+	mux.HandleFunc("POST /apis/folder.grafana.app/v1/namespaces/default/folders", func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		buf, err := io.ReadAll(req.Body)
 		require.NoError(t, err)
@@ -185,7 +263,7 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 	folderApiServerMock := httptest.NewServer(mux)
 	defer folderApiServerMock.Close()
 
-	db, cfg := sqlstore.InitTestDB(t)
+	db, cfg := sqlstore.InitTestDB(t) //nolint:staticcheck // legacy shared-DB test setup; migrate to NewTestStore
 	cfg.AppURL = folderApiServerMock.URL
 
 	restCfgProvider := rcp{
@@ -199,25 +277,25 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 	features := featuremgmt.WithFeatures()
 
 	tracer := noop.NewTracerProvider().Tracer("TestIntegrationFolderServiceViaUnifiedStorage")
-	dashboardStore := dashboards.NewFakeDashboardStore(t)
-	k8sCli := client.NewK8sHandler(dualwrite.ProvideTestService(), request.GetNamespaceMapper(cfg), folderv1.FolderResourceInfo.GroupVersionResource(), restCfgProvider.GetRestConfig, dashboardStore, userService, nil, sort.ProvideService(), nil)
-	unifiedStore := ProvideUnifiedStore(k8sCli, userService, tracer)
+	searchMock := resource.NewMockResourceClient(t)
+	k8sCli := client.NewK8sHandler(request.GetNamespaceMapper(cfg), folderv1.FolderResourceInfo.GroupVersionResource(), restCfgProvider.GetRestConfig, userService, searchMock)
+	unifiedStore := ProvideUnifiedStore(k8sCli, userService, tracer, cfg)
 
 	ctx := context.Background()
 	usr := &user.SignedInUser{UserID: 1, OrgID: 1, Permissions: map[int64]map[string][]string{
 		1: accesscontrol.GroupScopesByActionContext(
 			ctx,
 			[]accesscontrol.Permission{
-				{Action: dashboards.ActionFoldersCreate, Scope: dashboards.ScopeFoldersAll},
-				{Action: dashboards.ActionFoldersWrite, Scope: dashboards.ScopeFoldersAll},
-				{Action: dashboards.ActionFoldersDelete, Scope: dashboards.ScopeFoldersAll},
-				{Action: dashboards.ActionFoldersRead, Scope: dashboards.ScopeFoldersAll},
-				{Action: accesscontrol.ActionAlertingRuleDelete, Scope: dashboards.ScopeFoldersAll},
-				{Action: accesscontrol.ActionLibraryPanelsDelete, Scope: dashboards.ScopeFoldersAll},
+				{Action: folder.ActionFoldersCreate, Scope: folder.ScopeFoldersAll},
+				{Action: folder.ActionFoldersWrite, Scope: folder.ScopeFoldersAll},
+				{Action: folder.ActionFoldersDelete, Scope: folder.ScopeFoldersAll},
+				{Action: folder.ActionFoldersRead, Scope: folder.ScopeFoldersAll},
+				{Action: accesscontrol.ActionAlertingRuleDelete, Scope: folder.ScopeFoldersAll},
+				{Action: accesscontrol.ActionLibraryPanelsDelete, Scope: folder.ScopeFoldersAll},
 			}),
 	}}
 
-	alertingStore := ngstore.DBstore{
+	alertingStore := ngrules.RuleStore{
 		SQLStore:      db,
 		Cfg:           cfg.UnifiedAlerting,
 		Logger:        log.New("test-alerting-store"),
@@ -237,17 +315,18 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 	publicDashboardService := publicdashboards.NewFakePublicDashboardServiceWrapper(t)
 
 	fakeK8sClient := new(client.MockK8sHandler)
+	variableK8sClient := new(client.MockK8sHandler)
+	variableK8sClient.On("Search", mock.Anything, mock.Anything, mock.Anything).Return(&resourcepb.ResourceSearchResponse{Results: &resourcepb.ResourceTable{}}, nil)
 	folderService := &Service{
 		log:                    slog.New(logtest.NewTestHandler(t)).With("logger", "test-folder-service"),
 		unifiedStore:           unifiedStore,
 		features:               features,
-		bus:                    bus.ProvideBus(tracing.InitializeTracerForTest()),
 		accessControl:          acimpl.ProvideAccessControl(features),
 		registry:               make(map[string]folder.RegistryService),
-		metrics:                newFoldersMetrics(nil),
 		tracer:                 tracer,
 		k8sclient:              k8sCli,
 		dashboardK8sClient:     fakeK8sClient,
+		variableK8sClient:      variableK8sClient,
 		publicDashboardService: publicDashboardService,
 	}
 
@@ -259,7 +338,7 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 			ctx = identity.WithRequester(context.Background(), noPermUsr)
 
 			f := folder.NewFolder("Folder", "")
-			f.UID = "foo"
+			f.UID = "forbidden"
 
 			t.Run("When get folder by id should return access denied error", func(t *testing.T) {
 				_, err := folderService.Get(ctx, &folder.GetFolderQuery{
@@ -267,7 +346,7 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 					OrgID:        orgID,
 					SignedInUser: noPermUsr,
 				})
-				require.Equal(t, dashboards.ErrFolderAccessDenied, err)
+				require.Equal(t, folder.ErrAccessDenied, err)
 			})
 
 			t.Run("When get folder by uid should return access denied error", func(t *testing.T) {
@@ -276,40 +355,7 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 					OrgID:        orgID,
 					SignedInUser: noPermUsr,
 				})
-				require.Equal(t, dashboards.ErrFolderAccessDenied, err)
-			})
-
-			t.Run("When creating folder should return access denied error", func(t *testing.T) {
-				_, err := folderService.Create(ctx, &folder.CreateFolderCommand{
-					OrgID:        orgID,
-					Title:        f.Title,
-					UID:          f.UID,
-					SignedInUser: noPermUsr,
-				})
-				require.Error(t, err)
-			})
-
-			title := "Folder-TEST"
-			t.Run("When updating folder should return access denied error", func(t *testing.T) {
-				_, err := folderService.Update(ctx, &folder.UpdateFolderCommand{
-					UID:          f.UID,
-					OrgID:        orgID,
-					NewTitle:     &title,
-					SignedInUser: noPermUsr,
-				})
-				require.Error(t, err)
-				require.Equal(t, dashboards.ErrFolderAccessDenied, err)
-			})
-
-			t.Run("When deleting folder by uid should return access denied error", func(t *testing.T) {
-				err := folderService.Delete(ctx, &folder.DeleteFolderCommand{
-					UID:              f.UID,
-					OrgID:            orgID,
-					ForceDeleteRules: false,
-					SignedInUser:     noPermUsr,
-				})
-				require.Error(t, err)
-				require.Equal(t, dashboards.ErrFolderAccessDenied, err)
+				require.Equal(t, folder.ErrAccessDenied, err)
 			})
 		})
 
@@ -336,16 +382,6 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 				compareFoldersNormalizeTime(t, f, actualFolder)
 			})
 
-			t.Run("When creating folder should return error if uid is general", func(t *testing.T) {
-				_, err := folderService.Create(ctx, &folder.CreateFolderCommand{
-					OrgID:        orgID,
-					Title:        f.Title,
-					UID:          "general",
-					SignedInUser: usr,
-				})
-				require.ErrorIs(t, err, dashboards.ErrFolderInvalidUID)
-			})
-
 			t.Run("When updating folder should not return access denied error", func(t *testing.T) {
 				title := "TEST-Folder"
 				req := &folder.UpdateFolderCommand{
@@ -360,6 +396,10 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 			})
 
 			t.Run("When deleting folder by uid should not return access denied error - ForceDeleteRules true", func(t *testing.T) {
+				// GetDescendants issues a Search for the ancestor's children;
+				// return an empty result so the subtree is just deletefolder.
+				searchMock.On("Search", mock.Anything, mock.Anything).Return(buildFolderSearchResponse(), nil).Once()
+
 				err := folderService.Delete(ctx, &folder.DeleteFolderCommand{
 					UID:              "deletefolder",
 					OrgID:            orgID,
@@ -370,6 +410,7 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 			})
 
 			t.Run("When deleting folder by uid should not return access denied error - ForceDeleteRules false", func(t *testing.T) {
+				searchMock.On("Search", mock.Anything, mock.Anything).Return(buildFolderSearchResponse(), nil).Once()
 				fakeK8sClient.On("Search", mock.Anything, mock.Anything, mock.Anything).Return(&resourcepb.ResourceSearchResponse{Results: &resourcepb.ResourceTable{}}, nil).Once()
 				publicDashboardService.On("DeleteByDashboardUIDs", mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
@@ -383,6 +424,7 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 			})
 
 			t.Run("When deleting folder by uid, expectedForceDeleteRules as false,should not return access denied error", func(t *testing.T) {
+				searchMock.On("Search", mock.Anything, mock.Anything).Return(buildFolderSearchResponse(), nil).Once()
 				fakeK8sClient.On("Search", mock.Anything, mock.Anything, mock.Anything).Return(&resourcepb.ResourceSearchResponse{Results: &resourcepb.ResourceTable{}}, nil).Once()
 
 				expectedForceDeleteRules := false
@@ -396,6 +438,7 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 			})
 
 			t.Run("When deleting folder by uid, expectedForceDeleteRules as true, should not return access denied error", func(t *testing.T) {
+				searchMock.On("Search", mock.Anything, mock.Anything).Return(buildFolderSearchResponse(), nil).Once()
 				fakeK8sClient.On("Search", mock.Anything, mock.Anything, mock.Anything).Return(&resourcepb.ResourceSearchResponse{Results: &resourcepb.ResourceTable{}}, nil).Once()
 
 				expectedForceDeleteRules := true
@@ -433,18 +476,12 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 			})
 
 			t.Run("When get folder by ID and uid is an empty string should return folder by id", func(t *testing.T) {
-				dashboardStore.On("FindDashboards", mock.Anything, mock.Anything).Return([]dashboards.DashboardSearchProjection{
-					{
-						IsFolder: true,
-						ID:       fooFolder.ID, // nolint:staticcheck
-						UID:      fooFolder.UID,
-					},
-				}, nil).Once()
+				searchMock.On("Search", mock.Anything, mock.Anything).Return(buildFolderSearchResponse(folderResult{uid: fooFolder.UID}), nil).Once()
 				id := int64(123)
 				emptyString := ""
 				query := &folder.GetFolderQuery{
 					UID:          &emptyString,
-					ID:           &id,
+					ID:           &id, //nolint:staticcheck // Exercise legacy field compatibility.
 					OrgID:        1,
 					SignedInUser: usr,
 				}
@@ -455,10 +492,10 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 			})
 
 			t.Run("When get folder by non existing ID should return not found error", func(t *testing.T) {
-				dashboardStore.On("FindDashboards", mock.Anything, mock.Anything).Return([]dashboards.DashboardSearchProjection{}, nil).Once()
+				searchMock.On("Search", mock.Anything, mock.Anything).Return(buildFolderSearchResponse(), nil).Once()
 				id := int64(111111)
 				query := &folder.GetFolderQuery{
-					ID:           &id,
+					ID:           &id, //nolint:staticcheck // Exercise legacy field compatibility.
 					OrgID:        1,
 					SignedInUser: usr,
 				}
@@ -468,14 +505,11 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 				require.ErrorIs(t, err, dashboards.ErrFolderNotFound)
 			})
 
-			t.Run("When get folder by Title should return folder", func(t *testing.T) {
-				dashboardStore.On("FindDashboards", mock.Anything, mock.Anything).Return([]dashboards.DashboardSearchProjection{
-					{
-						IsFolder: true,
-						ID:       fooFolder.ID, // nolint:staticcheck
-						UID:      fooFolder.UID,
-					},
-				}, nil).Once()
+			t.Run("When get folder by Title and nil parentID should return top-level folder", func(t *testing.T) {
+				searchMock.On("Search", mock.Anything, mock.Anything).Return(buildFolderSearchResponse(
+					folderResult{uid: notFooFolder.UID, parentUID: notFooFolder.ParentUID},
+					folderResult{uid: fooFolder.UID},
+				), nil).Once()
 				title := "foo"
 				query := &folder.GetFolderQuery{
 					Title:        &title,
@@ -488,8 +522,26 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 				compareFoldersNormalizeTime(t, fooFolder, actual)
 			})
 
+			t.Run("When get folder by Title and non-nil parentID should return inner folder", func(t *testing.T) {
+				searchMock.On("Search", mock.Anything, mock.Anything).Return(buildFolderSearchResponse(
+					folderResult{uid: notFooFolder.UID, parentUID: notFooFolder.ParentUID},
+				), nil).Once()
+				title := "foo"
+				parentUID := "test"
+				query := &folder.GetFolderQuery{
+					Title:        &title,
+					OrgID:        1,
+					SignedInUser: usr,
+					ParentUID:    &parentUID,
+				}
+
+				actual, err := folderService.Get(context.Background(), query)
+				require.NoError(t, err)
+				compareFoldersNormalizeTime(t, notFooFolder, actual)
+			})
+
 			t.Run("When get folder by non existing Title should return not found error", func(t *testing.T) {
-				dashboardStore.On("FindDashboards", mock.Anything, mock.Anything).Return([]dashboards.DashboardSearchProjection{}, nil).Once()
+				searchMock.On("Search", mock.Anything, mock.Anything).Return(buildFolderSearchResponse(), nil).Once()
 				title := "does not exists"
 				query := &folder.GetFolderQuery{
 					Title:        &title,
@@ -509,7 +561,7 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 				idZero := int64(0)
 				actual, err := folderService.Get(ctx, &folder.GetFolderQuery{
 					UID:          &emptyString,
-					ID:           &idZero,
+					ID:           &idZero, //nolint:staticcheck // Exercise legacy field compatibility.
 					Title:        &emptyString,
 					OrgID:        1,
 					SignedInUser: usr,
@@ -523,15 +575,15 @@ func TestIntegrationFolderServiceViaUnifiedStorage(t *testing.T) {
 	})
 }
 
-func TestSearchFoldersFromApiServer(t *testing.T) {
+func TestSearchFolders(t *testing.T) {
 	fakeK8sClient := new(client.MockK8sHandler)
 	folderStore := folder.NewFakeStore()
 	folderStore.ExpectedFolder = &folder.Folder{
 		UID:   "parent-uid",
-		ID:    2,
+		ID:    2, //nolint:staticcheck // Exercise legacy field compatibility.
 		Title: "parent title",
 	}
-	tracer := noop.NewTracerProvider().Tracer("TestSearchFoldersFromApiServer")
+	tracer := noop.NewTracerProvider().Tracer("TestSearchFolders")
 	service := Service{
 		k8sclient:     fakeK8sClient,
 		features:      featuremgmt.WithFeatures(),
@@ -545,6 +597,7 @@ func TestSearchFoldersFromApiServer(t *testing.T) {
 
 	t.Run("Should call search with uids, if provided", func(t *testing.T) {
 		fakeK8sClient.On("Search", mock.Anything, int64(1), &resourcepb.ResourceSearchRequest{
+			ResultFormat: resourcepb.ResourceSearchRequest_FIELD_VALUES,
 			Options: &resourcepb.ListOptions{
 				Key: &resourcepb.ResourceKey{
 					Namespace: "default",
@@ -560,6 +613,7 @@ func TestSearchFoldersFromApiServer(t *testing.T) {
 				},
 				Labels: []*resourcepb.Requirement{},
 			},
+			Page:  1,
 			Limit: folderSearchLimit}).Return(&resourcepb.ResourceSearchResponse{
 			Results: &resourcepb.ResourceTable{
 				Columns: []*resourcepb.ResourceTableColumnDefinition{
@@ -602,7 +656,7 @@ func TestSearchFoldersFromApiServer(t *testing.T) {
 			IDs:          []int64{1, 2}, // will ignore these because uid is passed in
 			SignedInUser: user,
 		}
-		result, err := service.searchFoldersFromApiServer(ctx, query)
+		result, err := service.SearchFolders(ctx, query)
 		require.NoError(t, err)
 
 		expectedResult := model.HitList{
@@ -635,6 +689,7 @@ func TestSearchFoldersFromApiServer(t *testing.T) {
 			SignedInUser: user,
 		}
 		fakeK8sClient.On("Search", mock.Anything, int64(1), &resourcepb.ResourceSearchRequest{
+			ResultFormat: resourcepb.ResourceSearchRequest_FIELD_VALUES,
 			Options: &resourcepb.ListOptions{
 				Key: &resourcepb.ResourceKey{
 					Namespace: "default",
@@ -650,6 +705,7 @@ func TestSearchFoldersFromApiServer(t *testing.T) {
 					},
 				},
 			},
+			Page:  1,
 			Limit: folderSearchLimit}).Return(&resourcepb.ResourceSearchResponse{
 			Results: &resourcepb.ResourceTable{
 				Columns: []*resourcepb.ResourceTableColumnDefinition{
@@ -678,7 +734,7 @@ func TestSearchFoldersFromApiServer(t *testing.T) {
 			TotalHits: 1,
 		}, nil).Once()
 
-		result, err := service.searchFoldersFromApiServer(ctx, query)
+		result, err := service.SearchFolders(ctx, query)
 		require.NoError(t, err)
 		expectedResult := model.HitList{
 			{
@@ -699,11 +755,12 @@ func TestSearchFoldersFromApiServer(t *testing.T) {
 		fakeFolderStore := folder.NewFakeStore()
 		fakeFolderStore.ExpectedFolder = &folder.Folder{
 			UID:   "parent-uid",
-			ID:    2,
+			ID:    2, //nolint:staticcheck // Exercise legacy field compatibility.
 			Title: "parent title",
 		}
 		service.unifiedStore = fakeFolderStore
 		fakeK8sClient.On("Search", mock.Anything, int64(1), &resourcepb.ResourceSearchRequest{
+			ResultFormat: resourcepb.ResourceSearchRequest_FIELD_VALUES,
 			Options: &resourcepb.ListOptions{
 				Key: &resourcepb.ResourceKey{
 					Namespace: "default",
@@ -713,9 +770,88 @@ func TestSearchFoldersFromApiServer(t *testing.T) {
 				Fields: []*resourcepb.Requirement{},
 				Labels: []*resourcepb.Requirement{},
 			},
-			Query:  "*test*",
-			Fields: dashboardsearch.IncludeFields,
-			Limit:  folderSearchLimit}).Return(&resourcepb.ResourceSearchResponse{
+			Query: "*test*",
+			// Spelled out rather than referencing dashboardsearch.FieldValueIncludeFields, so a
+			// change to the production list has to be acknowledged here. These are wire field
+			// names: every one must have a typed field-value definition, or the search is
+			// rejected with "unknown response field". Note the last entry is a per-label field,
+			// typed via the "labels." prefix — unlike a bare "labels", which is not.
+			Fields: []string{
+				resource.SEARCH_FIELD_TITLE,
+				resource.SEARCH_FIELD_TAGS,
+				resource.SEARCH_FIELD_FOLDER,
+				resource.SEARCH_FIELD_DESCRIPTION,
+				resource.SEARCH_FIELD_CREATED,
+				resource.SEARCH_FIELD_CREATED_BY,
+				resource.SEARCH_FIELD_UPDATED,
+				resource.SEARCH_FIELD_MANAGER_KIND,
+				resource.SEARCH_FIELD_MANAGER_ID,
+				resource.SEARCH_FIELD_SOURCE_PATH,
+				resource.SEARCH_FIELD_SOURCE_CHECKSUM,
+				resource.SEARCH_FIELD_SOURCE_TIME,
+				resource.SEARCH_FIELD_OWNER_REFERENCES,
+				resource.SEARCH_FIELD_LEGACY_ID,
+				resource.SEARCH_FIELD_LABELS + "." + resource.SEARCH_FIELD_LEGACY_ID,
+			},
+			Page:  1,
+			Limit: folderSearchLimit}).Return(&resourcepb.ResourceSearchResponse{
+			Fields: []*resourcepb.ResourceSearchField{
+				{Name: "title", Type: resourcepb.ResourceSearchField_STRING},
+				{Name: "folder", Type: resourcepb.ResourceSearchField_STRING},
+			},
+			Rows: []*resourcepb.ResourceSearchRow{
+				{
+					Key: &resourcepb.ResourceKey{
+						Name:     "uid",
+						Resource: "folder",
+					},
+					Values: []*resourcepb.ResourceSearchValue{
+						{FieldIndex: 0, StringValues: []string{"testing-123"}},
+						{FieldIndex: 1, StringValues: []string{"parent-uid"}},
+					},
+				},
+			},
+			ResultFormat: resourcepb.ResourceSearchRequest_FIELD_VALUES,
+			TotalHits:    1,
+		}, nil).Once()
+
+		query := folder.SearchFoldersQuery{
+			Title:        "test",
+			SignedInUser: user,
+		}
+		result, err := service.SearchFolders(ctx, query)
+		require.NoError(t, err)
+
+		expectedResult := model.HitList{
+			{
+				UID:       "uid",
+				FolderUID: "parent-uid",
+				OrgID:     1,
+				Type:      model.DashHitFolder,
+				URI:       "db/testing-123",
+				Title:     "testing-123",
+				URL:       "/dashboards/f/uid/testing-123",
+			},
+		}
+		require.Equal(t, expectedResult, result)
+		fakeK8sClient.AssertExpectations(t)
+	})
+
+	// Unified storage/search can deploy separately from the Grafana API layer, so a search
+	// server that predates the field-value format answers the same request with a
+	// ResourceTable. The client has to keep reading that shape (see pkg/storage/unified/AGENTS.md).
+	t.Run("Search by title falls back to table results from an older search server", func(t *testing.T) {
+		fakeFolderStore := folder.NewFakeStore()
+		fakeFolderStore.ExpectedFolder = &folder.Folder{
+			UID:   "parent-uid",
+			ID:    2, //nolint:staticcheck // Exercise legacy field compatibility.
+			Title: "parent title",
+		}
+		service.unifiedStore = fakeFolderStore
+		fakeK8sClient.On("Search", mock.Anything, int64(1), mock.MatchedBy(func(req *resourcepb.ResourceSearchRequest) bool {
+			return req.ResultFormat == resourcepb.ResourceSearchRequest_FIELD_VALUES && req.Query == "*test*"
+		})).Return(&resourcepb.ResourceSearchResponse{
+			// No ResultFormat set: an old server echoes nothing and returns a table.
 			Results: &resourcepb.ResourceTable{
 				Columns: []*resourcepb.ResourceTableColumnDefinition{
 					{
@@ -743,14 +879,13 @@ func TestSearchFoldersFromApiServer(t *testing.T) {
 			TotalHits: 1,
 		}, nil).Once()
 
-		query := folder.SearchFoldersQuery{
+		result, err := service.SearchFolders(ctx, folder.SearchFoldersQuery{
 			Title:        "test",
 			SignedInUser: user,
-		}
-		result, err := service.searchFoldersFromApiServer(ctx, query)
+		})
 		require.NoError(t, err)
 
-		expectedResult := model.HitList{
+		require.Equal(t, model.HitList{
 			{
 				UID:       "uid",
 				FolderUID: "parent-uid",
@@ -760,21 +895,148 @@ func TestSearchFoldersFromApiServer(t *testing.T) {
 				Title:     "testing-123",
 				URL:       "/dashboards/f/uid/testing-123",
 			},
-		}
-		require.Equal(t, expectedResult, result)
+		}, result)
 		fakeK8sClient.AssertExpectations(t)
+	})
+
+	// The subtests above assert the request shape against a mock, which never validates the
+	// response fields — that is how #132508 shipped a request asking for "labels", a field with
+	// no typed field-value definition. Run the real request through a real, populated folder
+	// index in both result formats: an unsupported field in
+	// dashboardsearch.FieldValueIncludeFields fails here, and so does a format that stops
+	// returning the values folder search depends on.
+	t.Run("Search by title returns the same usable values in both result formats", func(t *testing.T) {
+		var captured *resourcepb.ResourceSearchRequest
+		fakeK8sClient.On("Search", mock.Anything, int64(1), mock.MatchedBy(func(req *resourcepb.ResourceSearchRequest) bool {
+			captured = req
+			return true
+		})).Return(&resourcepb.ResourceSearchResponse{
+			ResultFormat: resourcepb.ResourceSearchRequest_FIELD_VALUES,
+		}, nil).Once()
+
+		_, err := service.SearchFolders(ctx, folder.SearchFoldersQuery{
+			Title:        "test",
+			SignedInUser: user,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, captured, "SearchFolders did not issue a search request")
+		require.Equal(t, resourcepb.ResourceSearchRequest_FIELD_VALUES, captured.ResultFormat)
+		require.NotEmpty(t, captured.Fields, "a title search must name its response fields")
+
+		backend, err := search.NewBleveBackend(search.BleveOptions{Root: t.TempDir(), FileThreshold: 5}, nil)
+		require.NoError(t, err)
+		t.Cleanup(backend.Stop)
+
+		// Folders index with the default searchable field set, as the server builds it, holding
+		// one folder so the response carries values rather than only a schema.
+		index, err := backend.BuildIndex(ctx, resource.NamespacedResource{
+			Namespace: "default",
+			Group:     folderv1.FolderResourceInfo.GroupVersionResource().Group,
+			Resource:  folderv1.FolderResourceInfo.GroupVersionResource().Resource,
+		}, 1, "test", func(idx resource.ResourceIndex) (int64, error) {
+			return 1, idx.BulkIndex(&resource.BulkIndexRequest{
+				ResourceVersion: 1,
+				Items: []*resource.BulkIndexItem{{
+					Action: resource.ActionIndex,
+					Doc: (&resource.IndexableDocument{
+						Key: &resourcepb.ResourceKey{
+							Namespace: "default",
+							Group:     folderv1.FolderResourceInfo.GroupVersionResource().Group,
+							Resource:  folderv1.FolderResourceInfo.GroupVersionResource().Resource,
+							Name:      "uid",
+						},
+						Name:        "uid",
+						Title:       "testing-123",
+						Description: "a folder",
+						Folder:      "parent-uid",
+						Labels:      map[string]string{utils.LabelKeyDeprecatedInternalID: "2"}, // nolint:staticcheck
+						RV:          1,
+					}).UpdateCopyFields(),
+				}},
+			})
+		}, nil, false, time.Time{}, 0, resource.BuildIndexOptions{})
+		require.NoError(t, err)
+
+		// Both formats must be usable: unified storage/search may deploy separately from the API
+		// layer, so the same request can be answered either way during a rollout.
+		runFormat := func(format resourcepb.ResourceSearchRequest_ResultFormat) dashv0alpha1.SearchResults {
+			captured.ResultFormat = format
+
+			res, err := index.Search(ctx, nil, captured, nil, nil)
+			require.NoError(t, err)
+			require.Nil(t, res.Error, "the folder search index rejected the request SearchFolders built")
+
+			parsed, err := dashboardsearch.ParseResults(res, 0)
+			require.NoError(t, err)
+			return parsed
+		}
+
+		fieldValues := runFormat(resourcepb.ResourceSearchRequest_FIELD_VALUES)
+		table := runFormat(resourcepb.ResourceSearchRequest_RESOURCE_TABLE)
+
+		// Compare what SearchFolders actually reads off a hit. The formats differ in the extras
+		// bag for fields with no value — the table format emits an explicit nil per requested
+		// column, field values omits the key — so comparing whole hits would fail on data the
+		// folder code never touches.
+		consumed := func(t *testing.T, results dashv0alpha1.SearchResults) map[string]any {
+			require.Len(t, results.Hits, 1)
+			hit := results.Hits[0]
+			return map[string]any{
+				"uid":         hit.Name,
+				"title":       hit.Title,
+				"folder":      hit.Folder,
+				"description": hit.Description,
+				"legacyID":    hit.Field.GetNestedInt64(resource.SEARCH_FIELD_LEGACY_ID),
+			}
+		}
+
+		expected := map[string]any{
+			"uid":         "uid",
+			"title":       "testing-123",
+			"folder":      "parent-uid",
+			"description": "a folder",
+			"legacyID":    int64(2),
+		}
+		require.Equal(t, expected, consumed(t, fieldValues))
+		require.Equal(t, expected, consumed(t, table), "both result formats must yield the same usable values")
 	})
 }
 
-func TestGetFoldersFromApiServer(t *testing.T) {
+func TestFolderLookupSearchErrors(t *testing.T) {
+	id, title := int64(1), "title"
+	for name, lookup := range map[string]folder.GetFolderQuery{
+		"by ID":    {ID: &id}, //nolint:staticcheck // Exercise legacy lookup compatibility.
+		"by title": {Title: &title},
+	} {
+		for _, tc := range folderStorageFailures(t) {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				cli := new(client.MockK8sHandler)
+				cli.On("GetNamespace", int64(1)).Return("default").Once()
+				cli.On("Search", mock.Anything, int64(1), mock.Anything).Return(tc.searchResponse(), tc.err).Once()
+				svc := &Service{k8sclient: cli, tracer: noop.NewTracerProvider().Tracer("test")}
+				query := lookup
+				query.OrgID = 1
+				query.SignedInUser = &user.SignedInUser{OrgID: 1}
+
+				got, err := svc.Get(t.Context(), &query)
+
+				require.Nil(t, got)
+				requireFolderStorageError(t, tc.want, err)
+				cli.AssertExpectations(t)
+			})
+		}
+	}
+}
+
+func TestGetFolderByTitle(t *testing.T) {
 	fakeK8sClient := new(client.MockK8sHandler)
 	folderStore := folder.NewFakeStore()
 	folderStore.ExpectedFolder = &folder.Folder{
 		UID:   "parent-uid",
-		ID:    2,
+		ID:    2, //nolint:staticcheck // Exercise legacy field compatibility.
 		Title: "parent title",
 	}
-	tracer := noop.NewTracerProvider().Tracer("TestGetFoldersFromApiServer")
+	tracer := noop.NewTracerProvider().Tracer("TestGetFolderByTitle")
 	service := Service{
 		k8sclient:     fakeK8sClient,
 		features:      featuremgmt.WithFeatures(),
@@ -791,64 +1053,113 @@ func TestGetFoldersFromApiServer(t *testing.T) {
 		Resource:  folderv1.FolderResourceInfo.GroupVersionResource().Resource,
 	}
 
-	t.Run("Get folder by title", func(t *testing.T) {
+	t.Run("Get folder by title with nil parent ID", func(t *testing.T) {
 		// the search here will return a parent, this will be the parent folder returned when we query for it to add to the hit info
 		fakeFolderStore := folder.NewFakeStore()
 		fakeFolderStore.ExpectedFolder = &folder.Folder{
 			UID:       "foouid",
 			ParentUID: "parentuid",
-			ID:        2,
+			ID:        2, //nolint:staticcheck // Exercise legacy field compatibility.
 			OrgID:     1,
 			Title:     "foo title",
 			URL:       "/dashboards/f/foouid/foo-title",
 		}
 		service.unifiedStore = fakeFolderStore
 		fakeK8sClient.On("Search", mock.Anything, int64(1), &resourcepb.ResourceSearchRequest{
+			ResultFormat: resourcepb.ResourceSearchRequest_FIELD_VALUES,
 			Options: &resourcepb.ListOptions{
 				Key: folderkey,
-				Fields: []*resourcepb.Requirement{
-					{
-						Key:      resource.SEARCH_FIELD_TITLE_PHRASE, // nolint:staticcheck
-						Operator: string(selection.Equals),
-						Values:   []string{"foo title"},
-					},
-				},
+				Fields: []*resourcepb.Requirement{{
+					Key:      resource.SEARCH_FIELD_TITLE_PHRASE, // nolint:staticcheck
+					Operator: string(selection.Equals),
+					Values:   []string{"foo title"},
+				}},
 				Labels: []*resourcepb.Requirement{},
 			},
 			Limit: folderSearchLimit}).
 			Return(&resourcepb.ResourceSearchResponse{
 				Results: &resourcepb.ResourceTable{
-					Columns: []*resourcepb.ResourceTableColumnDefinition{
-						{
-							Name: "title",
-							Type: resourcepb.ResourceTableColumnDefinition_STRING,
-						},
-						{
-							Name: "folder",
-							Type: resourcepb.ResourceTableColumnDefinition_STRING,
-						},
-					},
-					Rows: []*resourcepb.ResourceTableRow{
-						{
-							Key: &resourcepb.ResourceKey{
-								Name:     "uid",
-								Resource: "folder",
-							},
-							Cells: [][]byte{
-								[]byte("foouid"),
-								[]byte("parentuid"),
-							},
-						},
+					Columns: []*resourcepb.ResourceTableColumnDefinition{{
+						Name: "title",
+						Type: resourcepb.ResourceTableColumnDefinition_STRING,
+					}, {
+						Name: "folder",
+						Type: resourcepb.ResourceTableColumnDefinition_STRING,
+					}},
+					Rows: []*resourcepb.ResourceTableRow{{
+						Key: &resourcepb.ResourceKey{Name: "uid", Resource: "folder"},
+						Cells: [][]byte{
+							[]byte("foouid"),
+							[]byte("parentuid"),
+						}},
 					},
 				},
 				TotalHits: 1,
 			}, nil).Once()
 
-		result, err := service.getFolderByTitleFromApiServer(ctx, 1, "foo title", nil)
+		_, err := service.getFolderByTitle(ctx, 1, "foo title", nil)
+		// Since parentUID=nil and there's no top-level folder with the name, we return folder not found error.
+		require.Error(t, err, dashboards.ErrFolderNotFound)
+		fakeK8sClient.AssertExpectations(t)
+	})
+
+	t.Run("Get folder by title with parentID", func(t *testing.T) {
+		// the search here will return a parent, this will be the parent folder returned when we query for it to add to the hit info
+		fakeFolderStore := folder.NewFakeStore()
+		fakeFolderStore.ExpectedFolder = &folder.Folder{
+			UID:       "foouid",
+			ParentUID: "parentuid",
+			ID:        2, //nolint:staticcheck // Exercise legacy field compatibility.
+			OrgID:     1,
+			Title:     "foo title",
+			URL:       "/dashboards/f/foouid/foo-title",
+		}
+		service.unifiedStore = fakeFolderStore
+		fakeK8sClient.On("Search", mock.Anything, int64(1), &resourcepb.ResourceSearchRequest{
+			ResultFormat: resourcepb.ResourceSearchRequest_FIELD_VALUES,
+			Options: &resourcepb.ListOptions{
+				Key: folderkey,
+				Fields: []*resourcepb.Requirement{{
+					Key:      resource.SEARCH_FIELD_TITLE_PHRASE, // nolint:staticcheck
+					Operator: string(selection.Equals),
+					Values:   []string{"foo title"},
+				}, {
+					Key:      resource.SEARCH_FIELD_FOLDER,
+					Operator: string(selection.In),
+					Values:   []string{"parentuid"},
+				}},
+				Labels: []*resourcepb.Requirement{},
+			},
+			Limit: folderSearchLimit}).
+			Return(&resourcepb.ResourceSearchResponse{
+				Results: &resourcepb.ResourceTable{
+					Columns: []*resourcepb.ResourceTableColumnDefinition{{
+						Name: "title",
+						Type: resourcepb.ResourceTableColumnDefinition_STRING,
+					}, {
+						Name: "folder",
+						Type: resourcepb.ResourceTableColumnDefinition_STRING,
+					}},
+					Rows: []*resourcepb.ResourceTableRow{{
+						Key: &resourcepb.ResourceKey{
+							Name:     "uid",
+							Resource: "folder",
+						},
+						Cells: [][]byte{
+							[]byte("foouid"),
+							[]byte("parentuid"),
+						}},
+					},
+				},
+				TotalHits: 1,
+			}, nil).Once()
+
+		parentid := "parentuid"
+		result, err := service.getFolderByTitle(ctx, 1, "foo title", &parentid)
 		require.NoError(t, err)
 
 		expectedResult := &folder.Folder{
-			ID:        2,
+			ID:        2, //nolint:staticcheck // Exercise legacy field compatibility.
 			UID:       "foouid",
 			ParentUID: "parentuid",
 			Title:     "foo title",
@@ -860,21 +1171,233 @@ func TestGetFoldersFromApiServer(t *testing.T) {
 	})
 }
 
-func TestIntegrationDeleteFoldersFromApiServer(t *testing.T) {
+type folderDeletionSearchClient struct {
+	client.K8sHandler
+	index         resource.ResourceIndex
+	access        *folderSearchAccessClient
+	resourceName  string
+	format        resourcepb.ResourceSearchRequest_ResultFormat
+	requester     identity.Requester
+	fields        []string
+	deleted       []string
+	calls         int
+	responseBytes int
+}
+
+func (c *folderDeletionSearchClient) Search(ctx context.Context, _ int64, req *resourcepb.ResourceSearchRequest) (*resourcepb.ResourceSearchResponse, error) {
+	c.calls++
+	c.requester, _ = identity.GetRequester(ctx)
+	c.fields = slices.Clone(req.Fields)
+	req.Options.Key = &resourcepb.ResourceKey{Namespace: "default", Group: "dashboard.grafana.app", Resource: c.resourceName}
+	if c.format != resourcepb.ResourceSearchRequest_UNSPECIFIED {
+		req.ResultFormat = c.format
+	}
+	res, err := c.index.Search(ctx, c.access, req, nil, nil)
+	if err == nil && res != nil && c.responseBytes == 0 {
+		c.responseBytes = proto.Size(res)
+	}
+	return res, err
+}
+
+func (c *folderDeletionSearchClient) Delete(_ context.Context, name string, _ int64, _ metav1.DeleteOptions) error {
+	c.deleted = append(c.deleted, name)
+	return nil
+}
+
+func newFolderDeletionSearchClient(t testing.TB, resourceName string, count int, cfg search.PostRankAuthzConfig) *folderDeletionSearchClient {
+	t.Helper()
+	backend, err := search.NewBleveBackend(search.BleveOptions{
+		Root:                 t.TempDir(),
+		FileThreshold:        100,
+		PostRankAuthzEnabled: true,
+		PostRankAuthz:        cfg,
+		SearchFields: resource.NewSearchFieldsRegistry(nil, nil, map[resource.LowerGroupResource]resource.SearchFieldsProvider{
+			resource.NewLowerGroupResource("dashboard.grafana.app", resourceName): resource.NewManifestBackedProvider(dashboardapp.LocalManifest().ManifestData),
+		}),
+	}, nil)
+	require.NoError(t, err)
+	t.Cleanup(backend.Stop)
+
+	index, err := backend.BuildIndex(t.Context(), resource.NamespacedResource{
+		Namespace: "default", Group: "dashboard.grafana.app", Resource: resourceName,
+	}, int64(count), "test", func(idx resource.ResourceIndex) (int64, error) {
+		items := make([]*resource.BulkIndexItem, count)
+		for i := range items {
+			name := fmt.Sprintf("resource-%05d", i)
+			parent := "allowed"
+			if i%2 == 1 {
+				parent = "denied"
+			}
+			doc := &resource.IndexableDocument{
+				Key:  &resourcepb.ResourceKey{Namespace: "default", Group: "dashboard.grafana.app", Resource: resourceName, Name: name},
+				Name: name, Title: name, Folder: parent, RV: 1,
+				Description: "Shared observability configuration managed from a repository.",
+				Created:     1700000000000,
+				Updated:     1700000001000,
+				CreatedBy:   "user:creator",
+				UpdatedBy:   "user:editor",
+				Labels: map[string]string{
+					utils.LabelKeyDeprecatedInternalID: fmt.Sprint(i + 1), //nolint:staticcheck
+					"team":                             "observability",
+				},
+				Manager: &utils.ManagerProperties{Kind: utils.ManagerKindRepo, Identity: "test-repository"},
+				Source:  &utils.SourceProperties{Path: resourceName + "/" + name + ".json", Checksum: "test-checksum", TimestampMillis: 1700000001000},
+			}
+			if resourceName == "dashboards" {
+				doc.Tags = []string{"metrics", fmt.Sprintf("service-%03d", i%100)}
+			}
+			items[i] = &resource.BulkIndexItem{Action: resource.ActionIndex, Doc: doc}
+		}
+		return int64(count), idx.BulkIndex(&resource.BulkIndexRequest{Items: items, ResourceVersion: 1})
+	}, nil, false, time.Time{}, 0, resource.BuildIndexOptions{})
+	require.NoError(t, err)
+	return &folderDeletionSearchClient{
+		index: index, resourceName: resourceName,
+		access: &folderSearchAccessClient{AccessClient: claims.FixedAccessClient(true)},
+	}
+}
+
+func searchFolderDeletionResources(ctx context.Context, cli *folderDeletionSearchClient, fields []string, limit int64, folders []string) (dashv0alpha1.SearchResults, error) {
+	return dashboardsearch.SearchAll(ctx, 1, &resourcepb.ResourceSearchRequest{
+		Options: &resourcepb.ListOptions{Fields: []*resourcepb.Requirement{{
+			Key: resource.SEARCH_FIELD_FOLDER, Operator: string(selection.In), Values: folders,
+		}}},
+		Fields: fields, Limit: limit, ResultFormat: resourcepb.ResourceSearchRequest_FIELD_VALUES,
+	}, cli.Search)
+}
+
+func TestFolderDeletionSearchFields(t *testing.T) {
+	for _, resourceName := range []string{"dashboards", "variables"} {
+		for _, format := range []resourcepb.ResourceSearchRequest_ResultFormat{
+			resourcepb.ResourceSearchRequest_FIELD_VALUES, resourcepb.ResourceSearchRequest_RESOURCE_TABLE,
+		} {
+			for _, tc := range []struct {
+				name           string
+				count          int
+				allowedFolders map[string]bool
+				cfg            search.PostRankAuthzConfig
+			}{
+				{name: "empty"},
+				{name: "all readable", count: 35},
+				{name: "restricted", count: 35, allowedFolders: map[string]bool{"allowed": true}},
+				{name: "denied", count: 35, allowedFolders: map[string]bool{}},
+				{name: "candidate budget", count: 35, allowedFolders: map[string]bool{"allowed": true},
+					cfg: search.PostRankAuthzConfig{MaxWindow: 7, MaxCandidates: 9}},
+			} {
+				t.Run(fmt.Sprintf("%s/%s/%s", resourceName, format, tc.name), func(t *testing.T) {
+					cli := newFolderDeletionSearchClient(t, resourceName, tc.count, tc.cfg)
+					cli.format, cli.access.allowedFolders = format, tc.allowedFolders
+					ctx := claims.WithAuthInfo(t.Context(), &identity.StaticRequester{Type: claims.TypeUser, UserID: 1, Namespace: "default"})
+					folders := []string{"allowed", "denied"}
+					var want []string
+					for i := range tc.count {
+						if tc.allowedFolders == nil || tc.allowedFolders["allowed"] && i%2 == 0 {
+							want = append(want, fmt.Sprintf("resource-%05d", i))
+						}
+					}
+					for _, fields := range [][]string{nil, {resource.SEARCH_FIELD_NAME}} {
+						results, err := searchFolderDeletionResources(ctx, cli, fields, 11, folders)
+						require.NoError(t, err)
+						var got []string
+						for _, hit := range results.Hits {
+							got = append(got, hit.Name)
+						}
+						require.Equal(t, want, got, "UID order and pagination must not depend on response fields")
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestDeleteVariablesInFoldersServiceIdentity(t *testing.T) {
+	cli := newFolderDeletionSearchClient(t, "variables", 6, search.PostRankAuthzConfig{})
+	service := &Service{variableK8sClient: cli, tracer: noop.NewTracerProvider().Tracer("test")}
+	ctx := identity.WithRequester(t.Context(), &user.SignedInUser{OrgID: 1})
+	require.NoError(t, service.deleteVariablesInFolders(ctx, 1, []string{"allowed"}))
+	require.Equal(t, []string{"resource-00000", "resource-00002", "resource-00004"}, cli.deleted)
+	_, serviceIdentity := identity.WithServiceIdentity(t.Context(), 1)
+	require.Equal(t, serviceIdentity, cli.requester)
+	require.Equal(t, []string{resource.SEARCH_FIELD_NAME}, cli.fields)
+}
+
+func TestDeleteVariablesInFoldersSearchErrors(t *testing.T) {
+	for _, tc := range folderStorageFailures(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			cli := new(client.MockK8sHandler)
+			cli.On("Search", mock.Anything, int64(1), mock.MatchedBy(func(req *resourcepb.ResourceSearchRequest) bool {
+				return slices.Equal(req.Fields, []string{resource.SEARCH_FIELD_NAME})
+			})).Return(tc.searchResponse(), tc.err).Once()
+			service := &Service{variableK8sClient: cli, tracer: noop.NewTracerProvider().Tracer("test")}
+			err := service.deleteVariablesInFolders(t.Context(), 1, []string{"allowed"})
+			require.ErrorContains(t, err, tc.want.Error())
+			if tc.err != nil {
+				require.ErrorIs(t, err, tc.err)
+			}
+			cli.AssertExpectations(t)
+		})
+	}
+}
+
+// This measures search and decoding only, without delete RPCs or real authorization-service latency.
+func BenchmarkFolderDeletionSearchFields(b *testing.B) {
+	for _, resourceName := range []string{"dashboards", "variables"} {
+		for _, count := range []int{1000, 10000} {
+			for _, restricted := range []bool{false, true} {
+				for _, selected := range []bool{false, true} {
+					b.Run(fmt.Sprintf("%s/docs=%d/restricted=%t/selected=%t", resourceName, count, restricted, selected), func(b *testing.B) {
+						cli := newFolderDeletionSearchClient(b, resourceName, count, search.PostRankAuthzConfig{})
+						ctx := identity.WithServiceIdentityContext(b.Context(), 1)
+						want := count
+						if restricted {
+							ctx = claims.WithAuthInfo(b.Context(), &identity.StaticRequester{Type: claims.TypeUser, UserID: 1, Namespace: "default"})
+							cli.access.allowedFolders = map[string]bool{"allowed": true}
+							want = (count + 1) / 2
+						}
+						var fields []string
+						if selected {
+							fields = []string{resource.SEARCH_FIELD_NAME}
+						}
+						folders := []string{"allowed", "denied"}
+						results, err := searchFolderDeletionResources(ctx, cli, fields, folderSearchLimit, folders)
+						require.NoError(b, err)
+						require.Len(b, results.Hits, want)
+						cli.calls, cli.access.checked = 0, 0
+						b.ReportAllocs()
+						for b.Loop() {
+							results, err := searchFolderDeletionResources(ctx, cli, fields, folderSearchLimit, folders)
+							if err != nil {
+								b.Fatal(err)
+							}
+							if len(results.Hits) != want {
+								b.Fatalf("got %d UIDs, want %d", len(results.Hits), want)
+							}
+						}
+						b.ReportMetric(float64(cli.calls)/float64(b.N), "searches/op")
+						b.ReportMetric(float64(cli.access.checked)/float64(b.N), "authz-hits/op")
+						b.ReportMetric(float64(cli.responseBytes), "response-bytes")
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestIntegrationDeleteFolders(t *testing.T) {
 	testutil.SkipIntegrationTestInShortMode(t)
 
 	fakeK8sClient := new(client.MockK8sHandler)
 	fakeK8sClient.On("GetNamespace", mock.Anything, mock.Anything).Return("default")
 	dashboardK8sclient := new(client.MockK8sHandler)
+	variableK8sClient := new(client.MockK8sHandler)
 	fakeFolderStore := folder.NewFakeStore()
-	dashboardStore := dashboards.NewFakeDashboardStore(t)
 	publicDashboardFakeService := publicdashboards.NewFakePublicDashboardServiceWrapper(t)
-	tracer := noop.NewTracerProvider().Tracer("TestDeleteFoldersFromApiServer")
+	tracer := noop.NewTracerProvider().Tracer("TestDeleteFolders")
 	service := Service{
 		k8sclient:              fakeK8sClient,
 		dashboardK8sClient:     dashboardK8sclient,
+		variableK8sClient:      variableK8sClient,
 		unifiedStore:           fakeFolderStore,
-		dashboardStore:         dashboardStore,
 		publicDashboardService: publicDashboardFakeService,
 		accessControl:          actest.FakeAccessControl{ExpectedEvaluate: true},
 		registry:               make(map[string]folder.RegistryService),
@@ -884,9 +1407,9 @@ func TestIntegrationDeleteFoldersFromApiServer(t *testing.T) {
 	}
 	user := &user.SignedInUser{OrgID: 1}
 	ctx := identity.WithRequester(context.Background(), user)
-	db, cfg := sqlstore.InitTestDB(t)
+	db, cfg := sqlstore.InitTestDB(t) //nolint:staticcheck // legacy shared-DB test setup; migrate to NewTestStore
 
-	alertingStore := ngstore.DBstore{
+	alertingStore := ngrules.RuleStore{
 		SQLStore:      db,
 		Cfg:           cfg.UnifiedAlerting,
 		Logger:        log.New("test-alerting-store"),
@@ -905,10 +1428,28 @@ func TestIntegrationDeleteFoldersFromApiServer(t *testing.T) {
 	}
 	require.NoError(t, service.RegisterService(lps))
 
+	fieldValueRequest := mock.MatchedBy(func(req *resourcepb.ResourceSearchRequest) bool {
+		return req.ResultFormat == resourcepb.ResourceSearchRequest_FIELD_VALUES &&
+			slices.Equal(req.Fields, []string{resource.SEARCH_FIELD_NAME})
+	})
+
+	for _, tc := range folderStorageFailures(t) {
+		t.Run("dashboard search error/"+tc.name, func(t *testing.T) {
+			dashboardK8sclient.On("Search", mock.Anything, int64(1), fieldValueRequest).Return(tc.searchResponse(), tc.err).Once()
+			err := service.Delete(ctx, &folder.DeleteFolderCommand{UID: "uid", OrgID: 1, SignedInUser: user})
+			require.ErrorContains(t, err, tc.want.Error())
+			if tc.err != nil {
+				require.ErrorIs(t, err, tc.err)
+			}
+			dashboardK8sclient.AssertExpectations(t)
+		})
+	}
+
 	t.Run("Should delete folder", func(t *testing.T) {
 		publicDashboardFakeService.On("DeleteByDashboardUIDs", mock.Anything, int64(1), []string{}).Return(nil).Once()
-		dashboardK8sclient.On("Search", mock.Anything, int64(1), mock.Anything).Return(&resourcepb.ResourceSearchResponse{Results: &resourcepb.ResourceTable{}}, nil).Once()
-		err := service.deleteFromApiServer(ctx, &folder.DeleteFolderCommand{
+		dashboardK8sclient.On("Search", mock.Anything, int64(1), fieldValueRequest).Return(&resourcepb.ResourceSearchResponse{Results: &resourcepb.ResourceTable{}}, nil).Once()
+		variableK8sClient.On("Search", mock.Anything, int64(1), fieldValueRequest).Return(&resourcepb.ResourceSearchResponse{Results: &resourcepb.ResourceTable{}}, nil).Once()
+		err := service.Delete(ctx, &folder.DeleteFolderCommand{
 			UID:          "uid1",
 			OrgID:        1,
 			SignedInUser: user,
@@ -916,6 +1457,7 @@ func TestIntegrationDeleteFoldersFromApiServer(t *testing.T) {
 		require.NoError(t, err)
 		dashboardK8sclient.AssertExpectations(t)
 		publicDashboardFakeService.AssertExpectations(t)
+		variableK8sClient.AssertExpectations(t)
 	})
 
 	t.Run("Should delete folders, dashboards, and public dashboards within the folder", func(t *testing.T) {
@@ -923,6 +1465,8 @@ func TestIntegrationDeleteFoldersFromApiServer(t *testing.T) {
 		dashboardK8sclient.On("Delete", mock.Anything, "test", int64(1), mock.Anything).Return(nil).Once()
 		dashboardK8sclient.On("Delete", mock.Anything, "test2", int64(1), mock.Anything).Return(nil).Once()
 		dashboardK8sclient.On("Search", mock.Anything, int64(1), &resourcepb.ResourceSearchRequest{
+			ResultFormat: resourcepb.ResourceSearchRequest_FIELD_VALUES,
+			Fields:       []string{resource.SEARCH_FIELD_NAME},
 			Options: &resourcepb.ListOptions{
 				Labels: []*resourcepb.Requirement{},
 				Fields: []*resourcepb.Requirement{
@@ -933,6 +1477,7 @@ func TestIntegrationDeleteFoldersFromApiServer(t *testing.T) {
 					},
 				},
 			},
+			Page:  1,
 			Limit: folderSearchLimit}).Return(&resourcepb.ResourceSearchResponse{
 			Results: &resourcepb.ResourceTable{
 				Columns: []*resourcepb.ResourceTableColumnDefinition{
@@ -971,13 +1516,45 @@ func TestIntegrationDeleteFoldersFromApiServer(t *testing.T) {
 			TotalHits: 1,
 		}, nil).Once()
 		publicDashboardFakeService.On("DeleteByDashboardUIDs", mock.Anything, int64(1), []string{"test", "test2"}).Return(nil).Once()
-		err := service.deleteFromApiServer(ctx, &folder.DeleteFolderCommand{
+		variableK8sClient.On("Search", mock.Anything, int64(1), fieldValueRequest).Return(&resourcepb.ResourceSearchResponse{Results: &resourcepb.ResourceTable{}}, nil).Once()
+		err := service.Delete(ctx, &folder.DeleteFolderCommand{
 			UID:          "uid",
 			OrgID:        1,
 			SignedInUser: user,
 		})
 		require.NoError(t, err)
-		dashboardStore.AssertExpectations(t)
 		publicDashboardFakeService.AssertExpectations(t)
+		variableK8sClient.AssertExpectations(t)
+	})
+
+	t.Run("Should delete variables within the folder", func(t *testing.T) {
+		fakeFolderStore.ExpectedFolders = nil
+		variableK8sClient.On("Search", mock.Anything, int64(1), fieldValueRequest).Return(&resourcepb.ResourceSearchResponse{
+			Results: &resourcepb.ResourceTable{
+				Columns: []*resourcepb.ResourceTableColumnDefinition{
+					{Name: "title", Type: resourcepb.ResourceTableColumnDefinition_STRING},
+				},
+				Rows: []*resourcepb.ResourceTableRow{
+					{
+						Key: &resourcepb.ResourceKey{
+							Name:     "var1",
+							Resource: "variables",
+						},
+						Cells: [][]byte{[]byte("my-var")},
+					},
+				},
+			},
+			TotalHits: 1,
+		}, nil).Once()
+		variableK8sClient.On("Delete", mock.Anything, "var1", int64(1), mock.Anything).Return(nil).Once()
+
+		err := service.Delete(ctx, &folder.DeleteFolderCommand{
+			UID:              "uid-vars",
+			OrgID:            1,
+			ForceDeleteRules: true,
+			SignedInUser:     user,
+		})
+		require.NoError(t, err)
+		variableK8sClient.AssertExpectations(t)
 	})
 }

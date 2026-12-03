@@ -3,13 +3,12 @@ package cloudmigrationimpl
 import (
 	"bytes"
 	"context"
-	cryptoRand "crypto/rand"
 	"encoding/base64"
 	"fmt"
 	"strconv"
 	"testing"
+	"uuid"
 
-	"github.com/google/uuid"
 	snapshot "github.com/grafana/grafana-cloud-migration-snapshot/src"
 	"github.com/grafana/grafana-cloud-migration-snapshot/src/contracts"
 	"github.com/grafana/grafana-cloud-migration-snapshot/src/infra/crypto"
@@ -20,7 +19,6 @@ import (
 	"github.com/grafana/grafana/pkg/services/sqlstore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/crypto/nacl/box"
 )
 
 func Test_GetAllCloudMigrationSessions(t *testing.T) {
@@ -118,7 +116,7 @@ func Test_SnapshotManagement(t *testing.T) {
 		require.NoError(t, err)
 
 		// create a snapshot
-		uid := uuid.NewString()
+		uid := uuid.NewV4().String()
 		cmr := cloudmigration.CloudMigrationSnapshot{
 			UID:        uid,
 			SessionUID: session.UID,
@@ -181,7 +179,7 @@ func Test_SnapshotManagement(t *testing.T) {
 		require.NoError(t, err)
 
 		// create a snapshot
-		uid := uuid.NewString()
+		uid := uuid.NewV4().String()
 		err = s.CreateSnapshot(ctx, cloudmigration.CloudMigrationSnapshot{
 			UID:        uid,
 			SessionUID: session.UID,
@@ -193,7 +191,7 @@ func Test_SnapshotManagement(t *testing.T) {
 		const numResources = 50001
 		resources := make([]cloudmigration.CloudMigrationResource, numResources)
 
-		for i := 0; i < numResources; i++ {
+		for i := range numResources {
 			resources[i] = cloudmigration.CloudMigrationResource{
 				Name:   fmt.Sprintf("Resource %d", i),
 				Type:   cloudmigration.DashboardDataType,
@@ -439,10 +437,10 @@ func Test_SnapshotResources(t *testing.T) {
 		// Generate 50,001 test resources in order to test both update conditions (reached the batch limit or reached the end)
 		const numResources = 50001
 		resources := make([]cloudmigration.CloudMigrationResource, numResources)
-		snapshotUid := uuid.New().String()
+		snapshotUid := uuid.NewV4().String()
 
 		t.Run("create the resources", func(t *testing.T) {
-			for i := 0; i < numResources; i++ {
+			for i := range numResources {
 				resources[i] = cloudmigration.CloudMigrationResource{
 					Name:   fmt.Sprintf("Resource %d", i),
 					Type:   cloudmigration.DashboardDataType,
@@ -468,7 +466,7 @@ func Test_SnapshotResources(t *testing.T) {
 
 		t.Run("update the resources", func(t *testing.T) {
 			// Initially, update with a mix of ok and error statuses
-			for i := 0; i < numResources; i++ {
+			for i := range numResources {
 				if i%2 == 0 {
 					resources[i].Status = cloudmigration.ItemStatusOK
 				} else {
@@ -500,7 +498,7 @@ func Test_SnapshotResources(t *testing.T) {
 			}
 
 			// Now update with only error statuses
-			for i := 0; i < numResources; i++ {
+			for i := range numResources {
 				resources[i].Status = cloudmigration.ItemStatusError
 				resources[i].ErrorCode = "test-error-2"
 				resources[i].Error = "test-error-message-2"
@@ -524,7 +522,7 @@ func Test_SnapshotResources(t *testing.T) {
 			}
 
 			// Finally, all okay
-			for i := 0; i < numResources; i++ {
+			for i := range numResources {
 				resources[i].Status = cloudmigration.ItemStatusOK
 			}
 
@@ -629,7 +627,7 @@ func TestGetSnapshotList(t *testing.T) {
 		snapshots, err := s.GetSnapshotList(ctx, cloudmigration.ListSnapshotsQuery{SessionUID: sessionUID, OrgID: 1, Page: 1, Limit: 100})
 		require.NoError(t, err)
 
-		ids := make([]string, 0)
+		ids := make([]string, 0) //nolint:prealloc
 		for _, snapshot := range snapshots {
 			ids = append(ids, snapshot.UID)
 		}
@@ -654,7 +652,7 @@ func TestGetSnapshotList(t *testing.T) {
 		snapshots, err := s.GetSnapshotList(ctx, cloudmigration.ListSnapshotsQuery{SessionUID: sessionUID, OrgID: 1, Page: 2, Limit: 1})
 		require.NoError(t, err)
 
-		ids := make([]string, 0)
+		ids := make([]string, 0) //nolint:prealloc
 		for _, snapshot := range snapshots {
 			ids = append(ids, snapshot.UID)
 		}
@@ -667,7 +665,7 @@ func TestGetSnapshotList(t *testing.T) {
 		snapshots, err := s.GetSnapshotList(ctx, cloudmigration.ListSnapshotsQuery{SessionUID: sessionUID, OrgID: 1, Page: 1, Limit: 100, Sort: "latest"})
 		require.NoError(t, err)
 
-		ids := make([]string, 0)
+		ids := make([]string, 0) //nolint:prealloc
 		for _, snapshot := range snapshots {
 			ids = append(ids, snapshot.UID)
 		}
@@ -811,17 +809,19 @@ func encodeToken(t string) string {
 }
 
 func TestEncodeDecode(t *testing.T) {
-	gmsPublicKey, gmsPrivateKey, err := box.GenerateKey(cryptoRand.Reader)
+	nacl := crypto.NewNacl()
+
+	gmsKeys, err := nacl.GenerateKeys()
 	require.NoError(t, err)
 
-	grafanaPublicKey, grafanaPrivateKey, err := box.GenerateKey(cryptoRand.Reader)
+	grafanaKeys, err := nacl.GenerateKeys()
 	require.NoError(t, err)
 
 	snapshotWriter, err := snapshot.NewSnapshotWriter(contracts.AssymetricKeys{
-		Public:  gmsPublicKey[:],
-		Private: grafanaPrivateKey[:],
+		Public:  gmsKeys.Public,
+		Private: grafanaKeys.Private,
 	},
-		crypto.NewNacl(),
+		nacl,
 		t.TempDir(),
 	)
 	require.NoError(t, err)
@@ -838,10 +838,10 @@ func TestEncodeDecode(t *testing.T) {
 	require.NoError(t, snapshotWriter.Write("RESOURCE_TYPE", chunk))
 
 	reader := snapshot.NewSnapshotReader(contracts.AssymetricKeys{
-		Public:  grafanaPublicKey[:],
-		Private: gmsPrivateKey[:],
+		Public:  grafanaKeys.Public,
+		Private: gmsKeys.Private,
 	},
-		crypto.NewNacl())
+		nacl)
 
 	partition, err := reader.ReadFile(bytes.NewReader(encoded))
 	require.NoError(t, err)

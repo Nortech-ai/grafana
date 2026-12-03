@@ -1,16 +1,22 @@
 import type { InternalLoggerLevel } from '@grafana/faro-core';
 
-import { SystemDateFormatSettings } from '../datetime/formats';
-import { MapLayerOptions } from '../geo/layer';
+import { type SystemDateFormatSettings } from '../datetime/formats';
+import { type MapLayerOptions } from '../geo/layer';
 
-import { DataSourceInstanceSettings } from './datasource';
-import { FeatureToggles } from './featureToggles.gen';
-import { IconName } from './icon';
-import { NavLinkDTO } from './navModel';
-import { OrgRole } from './orgs';
-import { PanelPluginMeta } from './panel';
-import { AngularMeta, PluginDependencies, PluginExtensions, PluginLoadingStrategy } from './plugin';
-import { TimeOption } from './time';
+import { type DataSourceInstanceSettings } from './datasource';
+import { type FeatureToggles } from './featureToggles.gen';
+import { type IconName } from './icon';
+import { type NavLinkDTO } from './navModel';
+import { type OrgRole } from './orgs';
+import { type PanelPluginMeta } from './panel';
+import {
+  type AngularMeta,
+  type PluginDependencies,
+  type PluginExtensions,
+  type PluginInclude,
+  type PluginLoadingStrategy,
+} from './plugin';
+import { type TimeOption } from './time';
 
 export interface AzureSettings {
   cloud?: string;
@@ -32,12 +38,24 @@ export type AppPluginConfig = {
   path: string;
   version: string;
   preload: boolean;
+  /** @deprecated it will be removed in a future release */
   angular: AngularMeta;
   loadingStrategy: PluginLoadingStrategy;
   dependencies: PluginDependencies;
   extensions: PluginExtensions;
   moduleHash?: string;
   buildMode?: string;
+  // Display and navigation fields, absent from the bootdata-sourced configs and
+  // populated only when these come from the plugins.grafana.app metas API
+  name?: string;
+  includes?: PluginInclude[];
+  info?: {
+    description?: string;
+    logos?: {
+      small: string;
+      large: string;
+    };
+  };
 };
 
 export type PreinstalledPlugin = {
@@ -104,10 +122,11 @@ export interface GrafanaJavascriptAgentConfig {
   performanceInstrumentalizationEnabled: boolean;
   cspInstrumentalizationEnabled: boolean;
   tracingInstrumentalizationEnabled: boolean;
-  webVitalsAttribution: boolean;
+  botFilterEnabled: boolean;
+  trackResources?: boolean;
 }
 
-export interface UnifiedAlertingStateHistoryConfig {
+interface UnifiedAlertingStateHistoryConfig {
   backend?: string;
   primary?: string;
   prometheusTargetDatasourceUID?: string;
@@ -118,6 +137,7 @@ export interface UnifiedAlertingConfig {
   minInterval: string;
   stateHistory?: UnifiedAlertingStateHistoryConfig;
   recordingRulesEnabled?: boolean;
+  notificationHistoryEnabled?: boolean;
   defaultRecordingRulesTargetDatasourceUID?: string;
 
   // Backward compatibility aliases - deprecated
@@ -154,7 +174,6 @@ export type OAuthSettings = Partial<Record<OAuth, { name: string; icon?: IconNam
  */
 export interface AnalyticsSettings {
   identifier: string;
-  intercomIdentifier?: string;
 }
 
 /**
@@ -179,7 +198,6 @@ export interface CurrentUserDTO {
   gravatarUrl: string;
   timezone: string;
   weekStart: string;
-  regionalFormat: string;
   language: string;
   permissions?: Record<string, boolean>;
   analytics: AnalyticsSettings;
@@ -218,7 +236,9 @@ export interface GrafanaConfig {
   publicDashboardsEnabled: boolean;
   snapshotEnabled: boolean;
   datasources: { [str: string]: DataSourceInstanceSettings };
+  /** @deprecated it will be removed in a future release */
   panels: { [key: string]: PanelPluginMeta };
+  /** @deprecated it will be removed in a future release */
   apps: Record<string, AppPluginConfig>;
   auth: AuthSettings;
   minRefreshInterval: string;
@@ -234,6 +254,7 @@ export interface GrafanaConfig {
   externalUserMngInfo: string;
   externalUserMngAnalytics: boolean;
   externalUserMngAnalyticsParams: string;
+  externalUserUpgradeLinkUrl: string;
   allowOrgCreate: boolean;
   disableLoginForm: boolean;
   defaultDatasource: string;
@@ -268,6 +289,7 @@ export interface GrafanaConfig {
   expressionsEnabled: boolean;
   liveEnabled: boolean;
   liveMessageSizeLimit: number;
+  liveNamespaced: boolean; // use namespace or orgId prefix
   anonymousEnabled: boolean;
   anonymousDeviceLimit: number;
   featureToggles: FeatureToggles;
@@ -289,12 +311,15 @@ export interface GrafanaConfig {
   rudderstackWriteKey: string;
   rudderstackDataPlaneUrl: string;
   rudderstackSdkUrl: string;
+  rudderstackV3SdkUrl: string;
   rudderstackConfigUrl: string;
   rudderstackIntegrationsUrl: string;
+  rudderstackBatchInterval: number;
   applicationInsightsConnectionString: string;
   applicationInsightsEndpointUrl: string;
   applicationInsightsAutoRouteTracking: boolean;
   analyticsConsoleReporting: boolean;
+  pluginImportTelemetryPackages: string[];
   rendererAvailable: boolean;
   rendererVersion: string;
   rendererDefaultImageWidth: number;
@@ -306,6 +331,7 @@ export interface GrafanaConfig {
   sharedWithMeFolderUID: string;
   rootFolderUID: string;
   localFileSystemAvailable: boolean;
+  provisioningEnabled: boolean;
   cloudMigrationEnabled: boolean;
   cloudMigrationIsTarget: boolean;
   cloudMigrationPollIntervalMs: number;
@@ -313,7 +339,6 @@ export interface GrafanaConfig {
   pluginAdminEnabled: boolean;
   pluginAdminExternalManageEnabled: boolean;
   pluginCatalogHiddenPlugins: string[];
-  pluginCatalogManagedPlugins: string[];
   pluginCatalogPreinstalledPlugins: PreinstalledPlugin[];
   pluginCatalogPreinstalledAutoUpdate?: boolean;
   pluginsCDNBaseURL: string;
@@ -332,6 +357,7 @@ export interface GrafanaConfig {
   namespace: string;
   caching: {
     enabled: boolean;
+    defaultTTLMs: number;
   };
   recordedQueries: {
     enabled: boolean;
@@ -341,10 +367,11 @@ export interface GrafanaConfig {
   };
   analytics: {
     enabled: boolean;
+    presenceIndicatorsDisabled?: boolean;
   };
 }
 
-export interface SqlConnectionLimits {
+interface SqlConnectionLimits {
   maxOpenConns: number;
   maxIdleConns: number;
   connMaxLifetime: number;
@@ -376,7 +403,6 @@ export interface AuthSettings {
   GenericOAuthSkipOrgRoleSync?: boolean;
 
   disableLogin?: boolean;
-  passwordlessEnabled?: boolean;
   basicAuthStrongPasswordPolicy?: boolean;
   disableSignoutMenu?: boolean;
 }

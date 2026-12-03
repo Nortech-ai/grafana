@@ -1,9 +1,9 @@
 import { css } from '@emotion/css';
 import { autoUpdate, useFloating } from '@floating-ui/react';
-import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import * as React from 'react';
 
-import { GrafanaTheme2, VariableSuggestion } from '@grafana/data';
+import { type GrafanaTheme2, type VariableSuggestion } from '@grafana/data';
 import {
   FieldValidationMessage,
   floatingUtils,
@@ -34,6 +34,7 @@ interface SuggestionsInputProps {
   type?: HTMLElementType;
   style?: React.CSSProperties;
   autoFocus?: boolean;
+  id?: string;
 }
 
 const getStyles = (theme: GrafanaTheme2, inputHeight: number) => {
@@ -63,6 +64,7 @@ export const SuggestionsInput = ({
   invalid,
   type = HTMLElementType.InputElement,
   style,
+  id,
   autoFocus = false,
 }: SuggestionsInputProps) => {
   const [showingSuggestions, setShowingSuggestions] = useState(false);
@@ -77,7 +79,7 @@ export const SuggestionsInput = ({
   const theme = useTheme2();
   const styles = getStyles(theme, inputHeight);
 
-  const inputRef = useRef<HTMLInputElement | HTMLTextAreaElement>();
+  const inputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null | undefined>(undefined);
 
   useEffect(() => {
     scrollRef.current?.scrollTo(0, scrollTop);
@@ -96,7 +98,7 @@ export const SuggestionsInput = ({
   });
 
   const handleRef = useCallback(
-    (ref: HTMLInputElement | HTMLTextAreaElement) => {
+    (ref: HTMLInputElement | HTMLTextAreaElement | null) => {
       refs.setReference(ref);
 
       inputRef.current = ref;
@@ -187,6 +189,7 @@ export const SuggestionsInput = ({
     onChange: onValueChanged,
     onBlur: onBlur,
     onKeyDown: onKeyDown,
+    id,
   };
 
   return (
@@ -220,14 +223,9 @@ export const SuggestionsInput = ({
         </div>
       )}
       {type === HTMLElementType.InputElement ? (
-        <Input {...inputProps} ref={handleRef as unknown as React.RefObject<HTMLInputElement>} autoFocus={autoFocus} />
+        <Input {...inputProps} ref={handleRef} autoFocus={autoFocus} />
       ) : (
-        <TextArea
-          {...inputProps}
-          ref={handleRef as unknown as React.RefObject<HTMLTextAreaElement>}
-          autoFocus={autoFocus}
-          rows={5}
-        />
+        <TextArea {...inputProps} ref={handleRef} autoFocus={autoFocus} rows={5} />
       )}
     </div>
   );

@@ -1,11 +1,12 @@
-import { render, screen } from '@testing-library/react';
+import { screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { render } from 'test/test-utils';
 
 import {
-  Action,
+  type Action,
   ActionType,
   defaultActionConfig,
-  VariableSuggestion,
+  type VariableSuggestion,
   VariableOrigin,
   HttpRequestMethod,
 } from '@grafana/data';

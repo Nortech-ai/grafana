@@ -7,33 +7,8 @@ import (
 )
 
 type FrontendSettingsAuthDTO struct {
-	AuthProxyEnableLoginToken bool `json:"AuthProxyEnableLoginToken"`
-	// Deprecated: this is no longer used and will be removed in Grafana 11
-	OAuthSkipOrgRoleUpdateSync bool `json:"OAuthSkipOrgRoleUpdateSync"`
-	// Deprecated: this is no longer used and will be removed in Grafana 11
-	SAMLSkipOrgRoleSync bool `json:"SAMLSkipOrgRoleSync"`
-	// Deprecated: this is no longer used and will be removed in Grafana 11
-	LDAPSkipOrgRoleSync bool `json:"LDAPSkipOrgRoleSync"`
-	// Deprecated: this is no longer used and will be removed in Grafana 11
-	GoogleSkipOrgRoleSync bool `json:"GoogleSkipOrgRoleSync"`
-	// Deprecated: this is no longer used and will be removed in Grafana 11
-	GenericOAuthSkipOrgRoleSync bool `json:"GenericOAuthSkipOrgRoleSync"`
-	// Deprecated: this is no longer used and will be removed in Grafana 11
-	JWTAuthSkipOrgRoleSync bool `json:"JWTAuthSkipOrgRoleSync"`
-	// Deprecated: this is no longer used and will be removed in Grafana 11
-	GrafanaComSkipOrgRoleSync bool `json:"GrafanaComSkipOrgRoleSync"`
-	// Deprecated: this is no longer used and will be removed in Grafana 11
-	AzureADSkipOrgRoleSync bool `json:"AzureADSkipOrgRoleSync"`
-	// Deprecated: this is no longer used and will be removed in Grafana 11
-	GithubSkipOrgRoleSync bool `json:"GithubSkipOrgRoleSync"`
-	// Deprecated: this is no longer used and will be removed in Grafana 11
-	GitLabSkipOrgRoleSync bool `json:"GitLabSkipOrgRoleSync"`
-	// Deprecated: this is no longer used and will be removed in Grafana 11
-	OktaSkipOrgRoleSync bool `json:"OktaSkipOrgRoleSync"`
-
 	DisableLogin                  bool `json:"disableLogin"`
 	BasicAuthStrongPasswordPolicy bool `json:"basicAuthStrongPasswordPolicy"`
-	PasswordlessEnabled           bool `json:"passwordlessEnabled"`
 	DisableSignoutMenu            bool `json:"disableSignoutMenu"`
 }
 
@@ -78,8 +53,9 @@ type FrontendSettingsAzureDTO struct {
 }
 
 type FrontendSettingsCachingDTO struct {
-	Enabled           bool `json:"enabled"`
-	CleanCacheEnabled bool `json:"cleanCacheEnabled"`
+	Enabled           bool  `json:"enabled"`
+	CleanCacheEnabled bool  `json:"cleanCacheEnabled"`
+	DefaultTTLMs      int64 `json:"defaultTTLMs"`
 }
 
 type FrontendSettingsRecordedQueriesDTO struct {
@@ -91,7 +67,8 @@ type FrontendSettingsReportingDTO struct {
 }
 
 type FrontendSettingsAnalyticsDTO struct {
-	Enabled bool `json:"enabled"`
+	Enabled                    bool `json:"enabled"`
+	PresenceIndicatorsDisabled bool `json:"presenceIndicatorsDisabled,omitempty"`
 }
 
 type FrontendSettingsUnifiedAlertingStateHistoryDTO struct {
@@ -105,6 +82,7 @@ type FrontendSettingsUnifiedAlertingDTO struct {
 	MinInterval                              string                                          `json:"minInterval"`
 	StateHistory                             *FrontendSettingsUnifiedAlertingStateHistoryDTO `json:"stateHistory,omitempty"`
 	RecordingRulesEnabled                    bool                                            `json:"recordingRulesEnabled"`
+	NotificationHistoryEnabled               bool                                            `json:"notificationHistoryEnabled"`
 	DefaultRecordingRulesTargetDatasourceUID string                                          `json:"defaultRecordingRulesTargetDatasourceUID,omitempty"`
 
 	// Backward compatibility fields - deprecated
@@ -152,6 +130,7 @@ type FrontendSettingsWhitelabelingDTO struct {
 	AppTitle           *string                                   `json:"appTitle,omitempty"`
 	LoginLogo          *string                                   `json:"loginLogo,omitempty"`
 	MenuLogo           *string                                   `json:"menuLogo,omitempty"`
+	FavIcon            *string                                   `json:"favIcon,omitempty"`
 	LoginBackground    *string                                   `json:"loginBackground,omitempty"`
 	LoginSubtitle      *string                                   `json:"loginSubtitle,omitempty"`
 	LoginBoxBackground *string                                   `json:"loginBoxBackground,omitempty"`
@@ -181,6 +160,7 @@ type FrontendSettingsDTO struct {
 	JwtUrlLogin          bool                             `json:"jwtUrlLogin"`
 	LiveEnabled          bool                             `json:"liveEnabled"`
 	LiveMessageSizeLimit int                              `json:"liveMessageSizeLimit"`
+	LiveNamespaced       bool                             `json:"liveNamespaced"`
 	AutoAssignOrg        bool                             `json:"autoAssignOrg"`
 
 	VerifyEmailEnabled  bool `json:"verifyEmailEnabled"`
@@ -193,6 +173,8 @@ type FrontendSettingsDTO struct {
 	NewsFeedEnabled     bool `json:"newsFeedEnabled"`
 	QueryHistoryEnabled bool `json:"queryHistoryEnabled"`
 
+	AnnotationAppPlatformEnabled bool `json:"annotationAppPlatformEnabled"`
+
 	GoogleAnalyticsId                   string `json:"googleAnalyticsId"`
 	GoogleAnalytics4Id                  string `json:"googleAnalytics4Id"`
 	GoogleAnalytics4SendManualPageViews bool   `json:"GoogleAnalytics4SendManualPageViews"`
@@ -200,13 +182,20 @@ type FrontendSettingsDTO struct {
 	RudderstackWriteKey        string `json:"rudderstackWriteKey"`
 	RudderstackDataPlaneUrl    string `json:"rudderstackDataPlaneUrl"`
 	RudderstackSdkUrl          string `json:"rudderstackSdkUrl"`
+	RudderstackV3SdkUrl        string `json:"rudderstackV3SdkUrl"`
 	RudderstackConfigUrl       string `json:"rudderstackConfigUrl"`
 	RudderstackIntegrationsUrl string `json:"rudderstackIntegrationsUrl"`
+	RudderstackBatchInterval   int    `json:"rudderstackBatchInterval"`
 
-	AnalyticsConsoleReporting bool `json:"analyticsConsoleReporting"`
+	PostHogToken string `json:"postHogToken"`
+	PostHogHost  string `json:"postHogHost"`
+
+	AnalyticsConsoleReporting     bool     `json:"analyticsConsoleReporting"`
+	PluginImportTelemetryPackages []string `json:"pluginImportTelemetryPackages"`
 
 	DashboardPerformanceMetrics []string `json:"dashboardPerformanceMetrics"`
 	PanelSeriesLimit            int      `json:"panelSeriesLimit"`
+	DashboardDefaultPreload     bool     `json:"dashboardDefaultPreload"`
 
 	FeedbackLinksEnabled                 bool                `json:"feedbackLinksEnabled"`
 	ApplicationInsightsConnectionString  string              `json:"applicationInsightsConnectionString"`
@@ -221,6 +210,7 @@ type FrontendSettingsDTO struct {
 	ExternalUserMngLinkName              string              `json:"externalUserMngLinkName"`
 	ExternalUserMngAnalytics             bool                `json:"externalUserMngAnalytics"`
 	ExternalUserMngAnalyticsParams       string              `json:"externalUserMngAnalyticsParams"`
+	ExternalUserUpgradeLinkUrl           string              `json:"externalUserUpgradeLinkUrl"`
 	ViewersCanEdit                       bool                `json:"viewersCanEdit"`
 	DisableSanitizeHtml                  bool                `json:"disableSanitizeHtml"`
 	TrustedTypesDefaultPolicyEnabled     bool                `json:"trustedTypesDefaultPolicyEnabled"`
@@ -257,6 +247,7 @@ type FrontendSettingsDTO struct {
 	ExpressionsEnabled                  bool                           `json:"expressionsEnabled"`
 	AwsAllowedAuthProviders             []string                       `json:"awsAllowedAuthProviders"`
 	AwsAssumeRoleEnabled                bool                           `json:"awsAssumeRoleEnabled"`
+	AwsPerDatasourceHTTPProxyEnabled    bool                           `json:"awsPerDatasourceHTTPProxyEnabled"`
 	SupportBundlesEnabled               bool                           `json:"supportBundlesEnabled"`
 	SnapshotEnabled                     bool                           `json:"snapshotEnabled"`
 	SecureSocksDSProxyEnabled           bool                           `json:"secureSocksDSProxyEnabled"`
@@ -279,7 +270,6 @@ type FrontendSettingsDTO struct {
 	TokenExpirationDayLimit int                                `json:"tokenExpirationDayLimit"`
 	SharedWithMeFolderUID   string                             `json:"sharedWithMeFolderUID"`
 	RootFolderUID           string                             `json:"rootFolderUID"`
-	PasswordlessEnabled     string                             `json:"passwordlessEnabled"`
 
 	GeomapDefaultBaseLayerConfig *map[string]any `json:"geomapDefaultBaseLayerConfig,omitempty"`
 	GeomapDisableCustomBaseLayer bool            `json:"geomapDisableCustomBaseLayer"`
@@ -308,6 +298,8 @@ type FrontendSettingsDTO struct {
 	Whitelabeling *FrontendSettingsWhitelabelingDTO `json:"whitelabeling,omitempty"`
 
 	LocalFileSystemAvailable bool `json:"localFileSystemAvailable"`
+
+	ProvisioningEnabled bool `json:"provisioningEnabled"`
 	// Experimental Scope settings
 	ListScopesEndpoint          string            `json:"listScopesEndpoint"`
 	ListDashboardScopesEndpoint string            `json:"listDashboardScopesEndpoint"`

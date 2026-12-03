@@ -1,6 +1,6 @@
-import { CellProps, Column, HeaderProps } from 'react-table';
+import { type CellProps, type Column, type HeaderProps } from 'react-table';
 
-import { DashboardViewItem, DashboardViewItemKind } from 'app/features/search/types';
+import { type DashboardViewItem, type DashboardViewItemKind } from 'app/features/search/types';
 
 /**
  * Object of what is selected in the tree. It is record where keys are categories from DashboardViewItemKind and
@@ -24,6 +24,8 @@ export type DashboardViewItemCollection = {
 
 export interface BrowseDashboardsState {
   rootItems: DashboardViewItemCollection | undefined;
+  // Keyed by parent folder UID. UIDs are unique per kind only (a dashboard may share a UID with a folder),
+  // so only ever index this and openFolders with a folder's UID.
   childrenByParentUID: Record<string, DashboardViewItemCollection | undefined>;
   selectedItems: DashboardTreeSelection;
 
@@ -33,7 +35,7 @@ export interface BrowseDashboardsState {
 
 export interface UIDashboardViewItem {
   kind: 'ui';
-  uiKind: 'empty-folder' | 'pagination-placeholder' | 'divider';
+  uiKind: 'empty-folder' | 'pagination-placeholder' | 'divider' | 'readme';
   uid: string;
 }
 
@@ -44,6 +46,7 @@ export interface DashboardsTreeItem<T extends DashboardViewItemWithUIItems = Das
   level: number;
   isOpen: boolean;
   parentUID?: string;
+  disabled?: boolean;
 }
 
 interface RendererUserProps {
@@ -73,3 +76,18 @@ export interface BrowseDashboardsPermissions {
   canDeleteDashboards?: boolean;
   isReadOnlyRepo?: boolean;
 }
+
+interface NotificationEventData {
+  alertType: string;
+  message: string;
+}
+
+interface NotificationActionData {
+  title: string;
+  buttonLabel: string;
+  targetUrl: string;
+}
+
+export type RestoreNotificationData =
+  | { kind: 'action'; data: NotificationActionData }
+  | { kind: 'event'; data: NotificationEventData };

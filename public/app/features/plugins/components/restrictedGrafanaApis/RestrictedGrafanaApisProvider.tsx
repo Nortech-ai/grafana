@@ -1,16 +1,10 @@
-import { PropsWithChildren, ReactElement } from 'react';
+import { useMemo, type PropsWithChildren, type ReactElement } from 'react';
 
-import { RestrictedGrafanaApisContextProvider, RestrictedGrafanaApisContextType } from '@grafana/data';
+import { RestrictedGrafanaApisContextProvider } from '@grafana/data';
 import { config } from '@grafana/runtime';
-import { alertingAlertRuleFormSchemaApi } from 'app/features/plugins/components/restrictedGrafanaApis/alerting/alertRuleFormSchema';
 
-const restrictedGrafanaApis: RestrictedGrafanaApisContextType = config.featureToggles.restrictedPluginApis
-  ? {
-      // Add your restricted APIs here
-      // (APIs that should be availble to ALL plugins should be shared via our packages, e.g. @grafana/data.)
-      alertingAlertRuleFormSchema: alertingAlertRuleFormSchemaApi.alertingAlertRuleFormSchema,
-    }
-  : {};
+import { createDashboardMutationApi } from './dashboardMutation/dashboardMutationApi';
+import { getRestrictedGrafanaApis } from './restrictedGrafanaApis';
 
 // This Provider is a wrapper around `RestrictedGrafanaApisContextProvider` from `@grafana/data`.
 // The reason for this is that like this we only need to define the configuration once (here) and can use it in multiple places (app root page, extensions).
@@ -18,10 +12,14 @@ export function RestrictedGrafanaApisProvider({
   children,
   pluginId,
 }: PropsWithChildren<{ pluginId: string }>): ReactElement {
+  const apis = useMemo(
+    () => getRestrictedGrafanaApis({ dashboardMutationAPI: createDashboardMutationApi(pluginId) }),
+    [pluginId]
+  );
   return (
     <RestrictedGrafanaApisContextProvider
       pluginId={pluginId}
-      apis={restrictedGrafanaApis}
+      apis={apis}
       apiAllowList={config.bootData.settings.pluginRestrictedAPIsAllowList}
       apiBlockList={config.bootData.settings.pluginRestrictedAPIsBlockList}
     >

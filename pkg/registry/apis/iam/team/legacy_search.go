@@ -1,57 +1,75 @@
 package team
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"log/slog"
 	"math"
+	"slices"
 	"strconv"
+	"strings"
 
-	"google.golang.org/grpc"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
+	iamv0 "github.com/grafana/grafana/apps/iam/pkg/apis/iam/v0alpha1"
 	"github.com/grafana/grafana/pkg/apimachinery/identity"
+	"github.com/grafana/grafana/pkg/registry/apis/iam/common"
+	"github.com/grafana/grafana/pkg/services/search/model"
 	"github.com/grafana/grafana/pkg/services/team"
-	res "github.com/grafana/grafana/pkg/storage/unified/resource"
-	"github.com/grafana/grafana/pkg/storage/unified/resourcepb"
-	"github.com/grafana/grafana/pkg/storage/unified/search/builders"
+	teamsortopts "github.com/grafana/grafana/pkg/services/team/sortopts"
 )
 
 const (
 	TeamResource      = "teams"
-	TeamResourceGroup = "iam.grafana.com"
+	TeamResourceGroup = "iam.grafana.app"
 )
 
-// LegacyTeamSearchClient is a client for searching for teams in the legacy search engine.
-type LegacyTeamSearchClient struct {
-	resourcepb.ResourceIndexClient
-	teamService team.Service
-	log         *slog.Logger
-}
-
-// NewLegacyTeamSearchClient creates a new LegacyTeamSearchClient.
-func NewLegacyTeamSearchClient(teamService team.Service) *LegacyTeamSearchClient {
-	return &LegacyTeamSearchClient{
-		teamService: teamService,
-		log:         slog.Default().With("logger", "legacy-team-search-client"),
+// TeamSortFieldMapping maps team-search sort fields to legacy SQL sort keys.
+func TeamSortFieldMapping() map[string]string {
+	return map[string]string{
+		"title": "name",
+		"email": "email",
 	}
 }
 
-// Search searches for teams in the legacy search engine.
-func (c *LegacyTeamSearchClient) Search(ctx context.Context, req *resourcepb.ResourceSearchRequest, _ ...grpc.CallOption) (*resourcepb.ResourceSearchResponse, error) {
+var _ SearchBackend = (*legacySearchClient)(nil)
+
+type legacySearchClient struct {
+	teamService team.Service
+	tracer      trace.Tracer
+}
+
+func NewLegacyTeamSearchClient(teamService team.Service, tracer trace.Tracer) *legacySearchClient {
+	return &legacySearchClient{teamService: teamService, tracer: tracer}
+}
+
+func (c *legacySearchClient) Search(ctx context.Context, req SearchQuery) (*iamv0.GetSearchTeamsResponse, error) {
+	ctx, span := c.tracer.Start(ctx, "team.legacysearch")
+	defer span.End()
+
 	signedInUser, err := identity.GetRequester(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	if req.Limit > 100 {
-		req.Limit = 100
+	if req.Limit > common.MaxListLimit {
+		return nil, fmt.Errorf("limit cannot be greater than %d", common.MaxListLimit)
 	}
-	if req.Limit <= 0 {
-		req.Limit = 1
+	if req.Limit < 1 {
+		req.Limit = common.DefaultListLimit
 	}
-
 	if req.Page > math.MaxInt32 || req.Page < 0 {
 		return nil, fmt.Errorf("invalid page number: %d", req.Page)
+	}
+
+	var teamIDs []int64
+	for _, value := range req.TeamIDs {
+		id, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid legacy team ID %q: %w", value, err)
+		}
+		teamIDs = append(teamIDs, id)
 	}
 
 	query := &team.SearchTeamsQuery{
@@ -59,83 +77,60 @@ func (c *LegacyTeamSearchClient) Search(ctx context.Context, req *resourcepb.Res
 		Limit:        int(req.Limit),
 		Page:         int(req.Page),
 		Query:        req.Query,
+		Name:         req.Title,
+		UIDs:         req.UIDs,
+		TeamIds:      teamIDs,
 		OrgID:        signedInUser.GetOrgID(),
+		SortOpts:     legacyTeamSortOptions(req.Sort),
 	}
 
 	res, err := c.teamService.SearchTeams(ctx, query)
 	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "team legacy search failed")
 		return nil, err
 	}
 
-	columns := getColumns(req.Fields)
-	list := &resourcepb.ResourceSearchResponse{
-		Results: &resourcepb.ResourceTable{
-			Columns: columns,
-		},
-	}
-
-	namespace := signedInUser.GetNamespace()
-
+	result := &iamv0.GetSearchTeamsResponse{GetSearchTeamsBody: iamv0.GetSearchTeamsBody{
+		Offset:    req.Offset,
+		TotalHits: res.TotalCount,
+		Hits:      make([]iamv0.GetSearchTeamsTeamHit, 0, len(res.Teams)),
+	}}
 	for _, t := range res.Teams {
-		cells := createCells(t, req.Fields)
-		list.Results.Rows = append(list.Results.Rows, &resourcepb.ResourceTableRow{
-			Key:   getResourceKey(t, namespace),
-			Cells: cells,
+		result.Hits = append(result.Hits, iamv0.GetSearchTeamsTeamHit{
+			Name:        t.UID,
+			Title:       t.Name,
+			Email:       t.Email,
+			Provisioned: t.IsProvisioned,
+			ExternalUID: t.ExternalUID,
+			InternalId:  &t.ID,
 		})
 	}
-
-	list.TotalHits = res.TotalCount
-
-	return list, nil
+	return result, nil
 }
 
-func getResourceKey(t *team.TeamDTO, namespace string) *resourcepb.ResourceKey {
-	return &resourcepb.ResourceKey{
-		Namespace: namespace,
-		Group:     TeamResourceGroup,
-		Resource:  TeamResource,
-		Name:      t.UID,
-	}
-}
-
-func getColumns(fields []string) []*resourcepb.ResourceTableColumnDefinition {
-	columns := getDefaultColumns()
-
-	for _, field := range fields {
-		if col, ok := builders.TeamSearchTableColumnDefinitions[field]; ok {
-			columns = append(columns, col)
+func legacyTeamSortOptions(sortBy []string) []model.SortOption {
+	mapping := TeamSortFieldMapping()
+	opts := []model.SortOption{}
+	for _, field := range sortBy {
+		direction := "asc"
+		if strings.HasPrefix(field, "-") {
+			field = field[1:]
+			direction = "desc"
+		}
+		field = strings.TrimPrefix(field, "fields.")
+		if mapped, ok := mapping[field]; ok {
+			field = mapped
+		}
+		if opt, ok := teamsortopts.SortOptionsByQueryParam[field+"-"+direction]; ok {
+			opts = append(opts, opt)
 		}
 	}
-
-	return columns
-}
-
-func getDefaultColumns() []*resourcepb.ResourceTableColumnDefinition {
-	searchFields := res.StandardSearchFields()
-	return []*resourcepb.ResourceTableColumnDefinition{
-		searchFields.Field(res.SEARCH_FIELD_NAME),
-		searchFields.Field(res.SEARCH_FIELD_TITLE),
-	}
-}
-
-func createCells(t *team.TeamDTO, fields []string) [][]byte {
-	cells := createDefaultCells(t)
-	for _, field := range fields {
-		switch field {
-		case builders.TEAM_SEARCH_EMAIL:
-			cells = append(cells, []byte(t.Email))
-		case builders.TEAM_SEARCH_PROVISIONED:
-			cells = append(cells, []byte(strconv.FormatBool(t.IsProvisioned)))
-		case builders.TEAM_SEARCH_EXTERNAL_UID:
-			cells = append(cells, []byte(t.ExternalUID))
+	slices.SortFunc(opts, func(a, b model.SortOption) int {
+		if order := cmp.Compare(a.Index, b.Index); order != 0 {
+			return order
 		}
-	}
-	return cells
-}
-
-func createDefaultCells(t *team.TeamDTO) [][]byte {
-	return [][]byte{
-		[]byte(t.UID),
-		[]byte(t.Name),
-	}
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return opts
 }

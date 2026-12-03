@@ -1,11 +1,15 @@
 import { test, expect } from '@grafana/plugin-e2e';
 
-import { setScopes } from '../utils/scope-helpers';
+import { setScopes, setupScopeRoutes } from '../utils/scope-helpers';
+import { testScopes } from '../utils/scopes';
 
 import {
+  clickFirstScopesDashboard,
+  expandAdHocFilters,
+  expectGroupByInUrl,
   getAdHocFilterPills,
   getGroupByInput,
-  getGroupByValues,
+  getGroupByPills,
   getMarkdownHTMLContent,
   getScopesDashboards,
   getScopesDashboardsSearchInput,
@@ -17,10 +21,15 @@ test.use({
   featureToggles: {
     scopeFilters: true,
     groupByVariable: true,
-    reloadDashboardsOnParamsChange: true,
+  },
+  openFeature: {
+    flags: {
+      reloadDashboardsOnParamsChange: true,
+    },
   },
 });
 
+const USE_LIVE_DATA = Boolean(process.env.API_CONFIG_PATH);
 const DASHBOARD_UNDER_TEST = 'cuj-dashboard-1';
 const DASHBOARD_UNDER_TEST_2 = 'cuj-dashboard-2';
 const NAVIGATE_TO = 'cuj-dashboard-3';
@@ -36,7 +45,12 @@ test.describe(
       const scopesDashboards = getScopesDashboards(page);
       const scopesDashboardsSearchInput = getScopesDashboardsSearchInput(page);
       const adhocFilterPills = getAdHocFilterPills(page);
-      const groupByValues = getGroupByValues(page);
+      const groupByPills = getGroupByPills(page);
+
+      // Set up routes before any navigation (only for mocked mode)
+      if (!USE_LIVE_DATA) {
+        await setupScopeRoutes(page, testScopes());
+      }
 
       await test.step('1.Search dashboard', async () => {
         await gotoDashboardPage({ uid: DASHBOARD_UNDER_TEST });
@@ -74,7 +88,7 @@ test.describe(
 
         await expect(markdownContent).toContainText(`now-12h`);
 
-        await scopesDashboards.first().click();
+        await clickFirstScopesDashboard(page);
         await page.waitForURL('**/d/**');
 
         await expect(markdownContent).toBeVisible();
@@ -96,6 +110,7 @@ test.describe(
 
             await expect(scopeSelectorInput).toHaveAttribute('data-value', /.+/);
 
+            await expandAdHocFilters(page);
             const pills = await adhocFilterPills.allTextContents();
             const processedPills = pills
               .map((p) => {
@@ -106,8 +121,8 @@ test.describe(
 
             // assert the panel is visible and has the correct value
             const markdownContent = await getMarkdownHTMLContent(dashboardPage, selectors);
-            // no groupBy value
-            await expect(markdownContent).toContainText(`GroupByVar: \n\nAdHocVar: ${processedPills}`);
+            await expect(markdownContent).toContainText(`AdHocVar: ${processedPills}`);
+            await expect(groupByPills).toHaveCount(0);
 
             const groupByVariable = getGroupByInput(dashboardPage, selectors);
 
@@ -117,10 +132,10 @@ test.describe(
             await groupByVariable.press('Enter');
             await groupByVariable.press('Escape');
 
-            await expect(scopesDashboards.first()).toBeVisible();
-
             const { getRequests, waitForExpectedRequests } = await trackDashboardReloadRequests(page);
-            await scopesDashboards.first().click();
+
+            await clickFirstScopesDashboard(page);
+            await page.waitForURL('**/d/**');
             await waitForExpectedRequests();
             await page.waitForLoadState('networkidle');
 
@@ -128,7 +143,9 @@ test.describe(
             expect(checkDashboardReloadBehavior(requests)).toBe(true);
 
             //all values are set after dashboard switch
-            await expect(markdownContent).toContainText(`GroupByVar: dev\n\nAdHocVar: ${processedPills}`);
+            await expect(markdownContent).toContainText(`AdHocVar: ${processedPills}`);
+            await expect(groupByPills.filter({ hasText: 'dev' })).toBeVisible();
+            await expectGroupByInUrl(page, 'dev');
           }
         );
       }
@@ -140,6 +157,7 @@ test.describe(
 
         await expect(scopeSelectorInput).toHaveAttribute('data-value', /.+/);
 
+        await expandAdHocFilters(page);
         const pillCount = await adhocFilterPills.count();
         const pillTexts = await adhocFilterPills.allTextContents();
         const processedPills = pillTexts
@@ -149,21 +167,18 @@ test.describe(
           })
           .join(',');
 
-        const groupByCount = await groupByValues.count();
-        const selectedValues = (await groupByValues.allTextContents()).join(', ');
+        const groupByCount = await groupByPills.count();
 
         // assert the panel is visible and has the correct value
         const markdownContent = await getMarkdownHTMLContent(dashboardPage, selectors);
+        await expect(markdownContent).toContainText(`AdHocVar: ${processedPills}`);
 
-        const oldFilters = `GroupByVar: ${selectedValues}\n\nAdHocVar: ${processedPills}`;
-        await expect(markdownContent).toContainText(oldFilters);
-
-        await expect(scopesDashboards.first()).toBeVisible();
-        await scopesDashboards.first().click();
+        await clickFirstScopesDashboard(page);
         await page.waitForURL('**/d/**');
 
+        await expandAdHocFilters(page);
         const newPillCount = await adhocFilterPills.count();
-        const newGroupByCount = await groupByValues.count();
+        const newGroupByCount = await groupByPills.count();
 
         expect(newPillCount).not.toEqual(pillCount);
         expect(newGroupByCount).not.toEqual(groupByCount);

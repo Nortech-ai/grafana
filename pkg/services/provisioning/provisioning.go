@@ -6,8 +6,14 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+	"time"
 
+	"github.com/grafana/dskit/backoff"
 	"github.com/grafana/dskit/services"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
 	"github.com/grafana/grafana/pkg/infra/db"
 	"github.com/grafana/grafana/pkg/infra/log"
 	"github.com/grafana/grafana/pkg/infra/serverlock"
@@ -18,13 +24,19 @@ import (
 	dashboardservice "github.com/grafana/grafana/pkg/services/dashboards"
 	datasourceservice "github.com/grafana/grafana/pkg/services/datasources"
 	"github.com/grafana/grafana/pkg/services/encryption"
+	"github.com/grafana/grafana/pkg/services/featuremgmt"
 	"github.com/grafana/grafana/pkg/services/folder"
 	alertingauthz "github.com/grafana/grafana/pkg/services/ngalert/accesscontrol"
 	ngmodels "github.com/grafana/grafana/pkg/services/ngalert/models"
 	"github.com/grafana/grafana/pkg/services/ngalert/notifier"
 	"github.com/grafana/grafana/pkg/services/ngalert/notifier/legacy_storage"
+	v1 "github.com/grafana/grafana/pkg/services/ngalert/notifier/legacy_storage/v1"
+	"github.com/grafana/grafana/pkg/services/ngalert/notifier/routes"
 	"github.com/grafana/grafana/pkg/services/ngalert/provisioning"
+	"github.com/grafana/grafana/pkg/services/ngalert/provisioning/validation"
 	alertstore "github.com/grafana/grafana/pkg/services/ngalert/store"
+	"github.com/grafana/grafana/pkg/services/ngalert/store/provenance"
+	rulestore "github.com/grafana/grafana/pkg/services/ngalert/store/rules"
 	"github.com/grafana/grafana/pkg/services/notifications"
 	"github.com/grafana/grafana/pkg/services/org"
 	"github.com/grafana/grafana/pkg/services/pluginsintegration/pluginsettings"
@@ -35,20 +47,34 @@ import (
 	"github.com/grafana/grafana/pkg/services/provisioning/datasources"
 	"github.com/grafana/grafana/pkg/services/provisioning/plugins"
 	"github.com/grafana/grafana/pkg/services/quota"
-	"github.com/grafana/grafana/pkg/services/searchV2"
 	"github.com/grafana/grafana/pkg/services/secrets"
+	"github.com/grafana/grafana/pkg/services/user"
 	"github.com/grafana/grafana/pkg/setting"
 	"github.com/grafana/grafana/pkg/storage/legacysql/dualwrite"
 )
 
 const ServiceName = "provisioning"
 
+// Dashboard provisioning can transiently fail at startup when the folder API is
+// not yet available (e.g. an aggregated folder.grafana.app that is still coming
+// up). Retry a bounded number of times before falling back to the allow-list, so
+// a brief folder outage does not silently leave dashboards unprovisioned until
+// the next restart.
+const (
+	defaultDashboardProvisionRetries      = 5
+	defaultDashboardProvisionRetryBackoff = 15 * time.Second
+)
+
 func ProvideService(
 	ac accesscontrol.AccessControl,
+	ruleMutationValidator provisioning.RuleMutationValidator,
 	cfg *setting.Cfg,
+	features featuremgmt.FeatureToggles,
 	sqlStore db.DB,
 	pluginStore pluginstore.Store,
 	alertingStore *alertstore.DBstore,
+	ruleStore *rulestore.RuleStore,
+	provenanceStore *provenance.ProvenanceStore,
 	encryptionService encryption.Internal,
 	notificatonService *notifications.NotificationService,
 	dashboardProvisioningService dashboardservice.DashboardProvisioningService,
@@ -57,22 +83,27 @@ func ProvideService(
 	dashboardService dashboardservice.DashboardService,
 	folderService folder.Service,
 	pluginSettings pluginsettings.Service,
-	searchService searchV2.SearchService,
 	quotaService quota.Service,
-	secrectService secrets.Service,
+	secrectService secrets.Service, //nolint:staticcheck // SA1019: Legacy envelope encryption for single-tenant feature
 	orgService org.Service,
+	userService user.Service,
 	resourcePermissions accesscontrol.ReceiverPermissionsService,
 	tracer tracing.Tracer,
 	dual dualwrite.Service,
 	promTypeMigrationProvider promtypemigration.PromTypeMigrationProvider,
 	serverLockService *serverlock.ServerLockService,
+	routesPermissions accesscontrol.RoutePermissionsService,
 ) (*ProvisioningServiceImpl, error) {
 	s := &ProvisioningServiceImpl{
+		ruleMutationValidator:        ruleMutationValidator,
 		Cfg:                          cfg,
+		features:                     features,
 		SQLStore:                     sqlStore,
 		ac:                           ac,
 		pluginStore:                  pluginStore,
 		alertingStore:                alertingStore,
+		ruleStore:                    ruleStore,
+		provenanceStore:              provenanceStore,
 		EncryptionService:            encryptionService,
 		NotificationService:          notificatonService,
 		newDashboardProvisioner:      dashboards.New,
@@ -84,17 +115,21 @@ func ProvideService(
 		datasourceService:            datasourceService,
 		correlationsService:          correlationsService,
 		pluginsSettings:              pluginSettings,
-		searchService:                searchService,
 		quotaService:                 quotaService,
 		secretService:                secrectService,
 		log:                          log.New("provisioning"),
 		orgService:                   orgService,
+		userService:                  userService,
 		folderService:                folderService,
 		resourcePermissions:          resourcePermissions,
 		tracer:                       tracer,
 		migratePrometheusType:        promTypeMigrationProvider.Run,
 		dual:                         dual,
 		serverLock:                   serverLockService,
+		routesPermissions:            routesPermissions,
+
+		dashboardProvisionRetries:      defaultDashboardProvisionRetries,
+		dashboardProvisionRetryBackoff: defaultDashboardProvisionRetryBackoff,
 	}
 
 	s.NamedService = services.NewBasicService(s.starting, s.running, nil).WithName(ServiceName)
@@ -130,7 +165,7 @@ func (ps *ProvisioningServiceImpl) starting(ctx context.Context) error {
 		return err
 	}
 
-	if err := ps.ProvisionDashboards(ctx); err != nil {
+	if err := ps.provisionDashboardsWithRetry(ctx); err != nil {
 		ps.log.Error("Failed to provision dashboard", "error", err)
 		// Consider the allow list of errors for which running the provisioning service should not
 		// fail. For now this includes only dashboards.ErrGetOrCreateFolder.
@@ -138,10 +173,66 @@ func (ps *ProvisioningServiceImpl) starting(ctx context.Context) error {
 			return err
 		}
 	}
-	if ps.dashboardProvisioner.HasDashboardSources() {
-		ps.searchService.TriggerReIndex()
-	}
 	return nil
+}
+
+// isRetriableFolderError reports whether a dashboard provisioning failure is a
+// transient folder-API condition worth retrying (e.g. the aggregated folder API
+// not yet available at startup), as opposed to a permanent configuration error
+// (invalid folder UID, path deeper than the max nested depth) that waiting cannot fix.
+func isRetriableFolderError(err error) bool {
+	if !errors.Is(err, dashboards.ErrGetOrCreateFolder) {
+		return false
+	}
+	if apierrors.IsServiceUnavailable(err) || apierrors.IsServerTimeout(err) ||
+		apierrors.IsTimeout(err) || apierrors.IsTooManyRequests(err) {
+		return true
+	}
+	// Folder lookups over unified storage surface raw gRPC status errors from the
+	// search client that the Kubernetes apierrors predicates above do not match.
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted:
+		return true
+	default:
+		return false
+	}
+}
+
+// provisionDashboardsWithRetry retries dashboard provisioning while it fails
+// because the folder API is transiently unavailable. Any other error (including
+// permanent folder configuration errors) returns immediately. The final error is
+// returned to the caller, which allow-lists ErrGetOrCreateFolder so a folder
+// outage does not block startup.
+func (ps *ProvisioningServiceImpl) provisionDashboardsWithRetry(ctx context.Context) error {
+	bo := backoff.New(ctx, backoff.Config{
+		// Min==Max keeps the historical fixed backoff between attempts.
+		MinBackoff: ps.dashboardProvisionRetryBackoff,
+		MaxBackoff: ps.dashboardProvisionRetryBackoff,
+		MaxRetries: ps.dashboardProvisionRetries,
+	})
+	var err error
+	for {
+		err = ps.ProvisionDashboards(ctx)
+		if err == nil || !isRetriableFolderError(err) {
+			return err
+		}
+		if !bo.Ongoing() {
+			// Ongoing() is also false when the context is cancelled; surface the
+			// cancellation rather than the allow-listed folder error in that case.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return err
+		}
+		ps.log.Warn("Failed to provision dashboards, folder API unavailable; retrying",
+			"attempt", bo.NumRetries()+1, "maxRetries", ps.dashboardProvisionRetries, "error", err)
+		bo.Wait()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// Return the cancellation, not the folder error, so an aborted startup
+			// is not allow-listed and reported as success by the caller.
+			return ctxErr
+		}
+	}
 }
 
 func (ps *ProvisioningServiceImpl) running(ctx context.Context) error {
@@ -169,7 +260,7 @@ func (ps *ProvisioningServiceImpl) running(ctx context.Context) error {
 
 func (ps *ProvisioningServiceImpl) setDashboardProvisioner() error {
 	dashboardPath := filepath.Join(ps.Cfg.ProvisioningPath, "dashboards")
-	dashProvisioner, err := ps.newDashboardProvisioner(context.Background(), dashboardPath, ps.dashboardProvisioningService, ps.Cfg, ps.orgService, ps.dashboardService, ps.folderService, ps.dual, ps.serverLock)
+	dashProvisioner, err := ps.newDashboardProvisioner(context.Background(), dashboardPath, ps.dashboardProvisioningService, ps.Cfg, ps.orgService, ps.dashboardService, ps.folderService, ps.serverLock)
 	if err != nil {
 		return fmt.Errorf("%v: %w", "Failed to create provisioner", err)
 	}
@@ -194,16 +285,18 @@ func newProvisioningServiceImpl(
 	provisionDatasources func(context.Context, string, datasources.BaseDataSourceService, datasources.CorrelationsStore, org.Service) error,
 	provisionPlugins func(context.Context, string, pluginstore.Store, pluginsettings.Service, org.Service) error,
 	migratePrometheusType func(context.Context) error,
-	searchService searchV2.SearchService,
 ) (*ProvisioningServiceImpl, error) {
 	s := &ProvisioningServiceImpl{
+		ruleMutationValidator:   provisioning.NoopRuleMutationValidator{},
 		log:                     log.New("provisioning"),
 		newDashboardProvisioner: newDashboardProvisioner,
 		provisionDatasources:    provisionDatasources,
 		provisionPlugins:        provisionPlugins,
 		Cfg:                     setting.NewCfg(),
-		searchService:           searchService,
 		migratePrometheusType:   migratePrometheusType,
+
+		dashboardProvisionRetries:      defaultDashboardProvisionRetries,
+		dashboardProvisionRetryBackoff: defaultDashboardProvisionRetryBackoff,
 	}
 
 	s.NamedService = services.NewBasicService(s.starting, s.running, nil).WithName(ServiceName)
@@ -218,11 +311,16 @@ func newProvisioningServiceImpl(
 type ProvisioningServiceImpl struct {
 	services.NamedService
 	Cfg                          *setting.Cfg
+	features                     featuremgmt.FeatureToggles
 	SQLStore                     db.DB
 	orgService                   org.Service
+	userService                  user.Service
 	ac                           accesscontrol.AccessControl
+	ruleMutationValidator        provisioning.RuleMutationValidator
 	pluginStore                  pluginstore.Store
 	alertingStore                *alertstore.DBstore
+	ruleStore                    *rulestore.RuleStore
+	provenanceStore              *provenance.ProvenanceStore
 	EncryptionService            encryption.Internal
 	NotificationService          *notifications.NotificationService
 	log                          log.Logger
@@ -238,15 +336,18 @@ type ProvisioningServiceImpl struct {
 	datasourceService            datasourceservice.DataSourceService
 	correlationsService          correlations.Service
 	pluginsSettings              pluginsettings.Service
-	searchService                searchV2.SearchService
 	quotaService                 quota.Service
-	secretService                secrets.Service
+	secretService                secrets.Service //nolint:staticcheck // SA1019: Legacy envelope encryption for single-tenant feature
 	folderService                folder.Service
 	resourcePermissions          accesscontrol.ReceiverPermissionsService
+	routesPermissions            accesscontrol.RoutePermissionsService
 	tracer                       tracing.Tracer
 	dual                         dualwrite.Service
 	serverLock                   *serverlock.ServerLockService
 	migratePrometheusType        func(context.Context) error
+
+	dashboardProvisionRetries      int
+	dashboardProvisionRetryBackoff time.Duration
 }
 
 func (ps *ProvisioningServiceImpl) RunInitProvisioners(ctx context.Context) error {
@@ -312,8 +413,8 @@ func (ps *ProvisioningServiceImpl) ProvisionDashboards(ctx context.Context) erro
 func (ps *ProvisioningServiceImpl) ProvisionAlerting(ctx context.Context) error {
 	alertingPath := filepath.Join(ps.Cfg.ProvisioningPath, "alerting")
 	ruleService := provisioning.NewAlertRuleService(
-		ps.alertingStore,
-		ps.alertingStore,
+		ps.ruleStore,
+		ps.provenanceStore,
 		ps.folderService,
 		// ps.dashboardService,
 		ps.quotaService,
@@ -324,26 +425,45 @@ func (ps *ProvisioningServiceImpl) ProvisionAlerting(ctx context.Context) error 
 		ps.log,
 		notifier.NewCachedNotificationSettingsValidationService(ps.alertingStore),
 		alertingauthz.NewRuleService(ps.ac),
+		ps.ruleMutationValidator,
 	)
-	configStore := legacy_storage.NewAlertmanagerConfigStore(ps.alertingStore, notifier.NewExtraConfigsCrypto(ps.secretService))
-	receiverSvc := notifier.NewReceiverService(
-		alertingauthz.NewReceiverAccess[*ngmodels.Receiver](ps.ac, true),
+	configStore := legacy_storage.NewAlertmanagerConfigStore(ps.alertingStore, notifier.NewExtraConfigsCrypto(ps.secretService), ps.features)
+	routeService := routes.NewService(
 		configStore,
+		ps.provenanceStore,
 		ps.alertingStore,
-		ps.alertingStore,
+		ps.Cfg.UnifiedAlerting,
+		ps.features,
+		ps.log,
+		validation.ValidateProvenanceRelaxed,
+		ps.tracer,
+		alertingauthz.NewRouteAccess[*v1.ManagedRoute](ps.ac, ps.routesPermissions, true),
+	)
+	receiverAuthz := alertingauthz.NewReceiverAccess[*ngmodels.Receiver](ps.ac, true)
+	emailValidator := notifier.NewEmailValidator(ps.orgService, ps.Cfg.UnifiedAlerting.LimitEmailToOrgMembers)
+	receiverSvc := notifier.NewReceiverService(
+		receiverAuthz,
+		configStore,
+		ps.provenanceStore,
+		ps.ruleStore,
+		routeService,
 		ps.secretService,
 		ps.SQLStore,
 		ps.log,
 		ps.resourcePermissions,
 		ps.tracer,
+		validation.ValidateProvenanceRelaxed,
 		false,
+		ps.Cfg.UnifiedAlerting.AllowedIntegrations,
+		emailValidator,
+		notifier.NoopReceiverStatusFetcher{},
 	)
-	contactPointService := provisioning.NewContactPointService(configStore, ps.secretService,
-		ps.alertingStore, ps.SQLStore, receiverSvc, ps.log, ps.alertingStore, ps.resourcePermissions)
+	contactPointService := provisioning.NewContactPointService(receiverAuthz, configStore, ps.secretService,
+		ps.provenanceStore, ps.SQLStore, receiverSvc, ps.log, ps.ruleStore, ps.resourcePermissions, ps.Cfg.UnifiedAlerting.AllowedIntegrations, emailValidator)
 	notificationPolicyService := provisioning.NewNotificationPolicyService(configStore,
-		ps.alertingStore, ps.SQLStore, ps.Cfg.UnifiedAlerting, ps.log)
-	mutetimingsService := provisioning.NewMuteTimingService(configStore, ps.alertingStore, ps.alertingStore, ps.log, ps.alertingStore)
-	templateService := provisioning.NewTemplateService(configStore, ps.alertingStore, ps.alertingStore, ps.log)
+		ps.provenanceStore, ps.SQLStore, routeService, ps.Cfg.UnifiedAlerting, ps.log, validation.ValidateProvenanceRelaxed)
+	mutetimingsService := provisioning.NewMuteTimingService(configStore, ps.provenanceStore, ps.alertingStore, ps.log, ps.ruleStore, routeService, validation.ValidateProvenanceRelaxed)
+	templateService := provisioning.NewTemplateService(configStore, ps.provenanceStore, ps.alertingStore, ps.log, validation.ValidateProvenanceRelaxed)
 	cfg := prov_alerting.ProvisionerConfig{
 		Path:                       alertingPath,
 		RuleService:                *ruleService,

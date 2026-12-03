@@ -7,8 +7,8 @@ aliases:
   - ../../sharing/playlists/ # /docs/grafana/next/sharing/playlists/
   - ../../sharing/share-dashboard/ # /docs/grafana/next/sharing/share-dashboard/
   - ../../sharing/share-panel/ # /docs/grafana/next/sharing/share-panel/
-  - ../../dashboards/share-dashboard/ # /docs/grafana/next/dashboards/share-dashboard/
   - ../../dashboards/share-dashboards-panels/ # /docs/grafana/next/dashboards/share-dashboards-panels/
+  - ../../visualizations/dashboards/share-dashboard/ # /docs/grafana/next/visualizations/dashboards/share-dashboard/
 keywords:
   - grafana
   - dashboard
@@ -27,47 +27,6 @@ menuTitle: Sharing
 title: Share dashboards and panels
 description: Share Grafana dashboards and panels within your organization and publicly
 weight: 650
-refs:
-  image-rendering:
-    - pattern: /docs/grafana/
-      destination: /docs/grafana/<GRAFANA_VERSION>/setup-grafana/image-rendering/
-    - pattern: /docs/grafana-cloud/
-      destination: /docs/grafana/<GRAFANA_VERSION>/setup-grafana/image-rendering/
-  grafana-enterprise:
-    - pattern: /docs/grafana/
-      destination: /docs/grafana/<GRAFANA_VERSION>/introduction/grafana-enterprise/
-    - pattern: /docs/grafana-cloud/
-      destination: /docs/grafana/<GRAFANA_VERSION>/introduction/grafana-enterprise/
-  shared-dashboards:
-    - pattern: /docs/grafana/
-      destination: /docs/grafana/<GRAFANA_VERSION>/dashboards/share-dashboards-panels/shared-dashboards/
-    - pattern: /docs/grafana-cloud/
-      destination: /docs/grafana-cloud/visualizations/dashboards/share-dashboards-panels/shared-dashboards/
-  configure-report:
-    - pattern: /docs/grafana/
-      destination: /docs/grafana/<GRAFANA_VERSION>/dashboards/create-reports/#create-a-report
-    - pattern: /docs/grafana-cloud/
-      destination: /docs/grafana-cloud/visualizations/dashboards/create-reports/#create-a-report
-  image-rendering-config:
-    - pattern: /docs/grafana/
-      destination: /docs/grafana/<GRAFANA_VERSION>/setup-grafana/image-rendering/#configuration
-    - pattern: /docs/grafana-cloud/
-      destination: /docs/grafana/<GRAFANA_VERSION>/setup-grafana/image-rendering/#configuration
-  max-width:
-    - pattern: /docs/grafana/
-      destination: /docs/grafana/<GRAFANA_VERSION>/setup-grafana/image-rendering/#viewport-maximum-width
-    - pattern: /docs/grafana-cloud/
-      destination: /docs/grafana/<GRAFANA_VERSION>/setup-grafana/image-rendering/#viewport-maximum-width
-  max-height:
-    - pattern: /docs/grafana/
-      destination: /docs/grafana/<GRAFANA_VERSION>/setup-grafana/image-rendering/#viewport-maximum-height
-    - pattern: /docs/grafana-cloud/
-      destination: /docs/grafana/<GRAFANA_VERSION>/setup-grafana/image-rendering/#viewport-maximum-height
-  max-scale:
-    - pattern: /docs/grafana/
-      destination: /docs/grafana/<GRAFANA_VERSION>/setup-grafana/image-rendering/#maximum-device-scale-factor
-    - pattern: /docs/grafana-cloud/
-      destination: /docs/grafana/<GRAFANA_VERSION>/setup-grafana/image-rendering/#maximum-device-scale-factor
 ---
 
 # Share dashboards and panels
@@ -89,7 +48,7 @@ You must have an authorized viewer permission to see an image rendered by a dire
 Anonymous access permission is not available in Grafana Cloud. This feature is only supported for Grafana Enterprise and Grafana Open Source.
 {{< /admonition >}}
 
-## Share dashboards {#share-a-dashboard}
+## Share dashboards
 
 You can share dashboards in the following ways:
 
@@ -98,7 +57,7 @@ You can share dashboards in the following ways:
 - [As a report](#schedule-a-report)
 - [As a snapshot](#share-a-snapshot)
 - [As a PDF export](#export-a-dashboard-as-pdf)
-- [As a JSON file export](#export-a-dashboard-as-json)
+- [As a JSON file export](#export-a-dashboard-as-code)
 - [As an image export](#export-a-dashboard-as-an-image)
 
 When you share a dashboard externally as a link or by email, those dashboards are included in a list of your shared dashboards. To view the list and manage these dashboards, navigate to **Dashboards > Shared dashboards**.
@@ -124,7 +83,7 @@ To share a customized, direct link to your dashboard within your organization, f
 
 #### Quick-share an internal link
 
-Once you've customized an internal link, you can share it quickly by following these steps:
+After you've customized an internal link, you can share it quickly by following these steps:
 
 1. Click **Dashboards** in the main menu.
 1. Click the dashboard you want to share.
@@ -136,7 +95,7 @@ This link has any customizations, like time range locking or theme, that you've 
 
 Externally shared dashboards allow you to share your Grafana dashboard with anyone. This is useful when you want to make your dashboard available to the world without requiring access to your Grafana organization.
 
-Learn how to configure and manage externally shared dashboards in [Externally shared dashboards](ref:shared-dashboards).
+Learn how to configure and manage externally shared dashboards in [Externally shared dashboards](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/visualizations/dashboards/share-dashboards-panels/shared-dashboards/).
 
 ### Schedule a report
 
@@ -149,7 +108,7 @@ To share your dashboard as a report, follow these steps:
 1. Click **Dashboards** in the main menu.
 1. Click the dashboard you want to share.
 1. Click the **Share** drop-down list in the top-right corner and select **Schedule a report**.
-1. [Configure the report](ref:configure-report).
+1. [Configure the report](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/visualizations/dashboards/create-reports/#create-a-report).
 1. Depending on your schedule settings, you'll have different options at this step. Click either **Schedule send** or **Send now**.
 
 You can also save the report as a draft.
@@ -186,9 +145,9 @@ To share your dashboard with anyone as a snapshot, follow these steps:
 1. Click **Copy link**, and share it either within your organization or publicly on the web.
 1. Click the **X** at the top-right corner to close the share drawer.
 
-#### Delete a snapshot
+#### Delete a dashboard snapshot
 
-To delete existing snapshots, follow these steps:
+To delete dashboard snapshots, follow these steps:
 
 1. Navigate to **Dashboards > Snapshots** in the main menu.
 1. To confirm which snapshot you're about to delete, click **View** on the snapshot row.
@@ -213,7 +172,7 @@ To export a dashboard in its current state as a PDF, follow these steps:
 
 1. Click **Dashboards** in the main menu.
 1. Open the dashboard you want to export.
-1. Click the **Export** drop-down in the top-right corner and select **Export as PDF**.
+1. Click the **Export** drop-down in the toolbar and select **Export as PDF**.
 1. In the **Export dashboard PDF** drawer that opens, select either **Landscape** or **Portrait** for the PDF orientation.
 1. Select either **Grid** or **Simple** for the PDF layout.
 1. Set the **Zoom** level; zoom in to enlarge text, or zoom out to see more data (like table columns) per panel.
@@ -223,31 +182,42 @@ To export a dashboard in its current state as a PDF, follow these steps:
 
 1. Click the **X** at the top-right corner to close the share drawer.
 
-### Export a dashboard as JSON
+### Export a dashboard as code
 
-Export a Grafana JSON file that contains everything you need, including layout, variables, styles, data sources, queries, and so on, so that you can later import the dashboard. To export a JSON file, follow these steps:
+Export a Grafana JSON file that contains everything you need, including layout, variables, styles, data sources, queries, and so on, so that you can later import the dashboard.
+To export a JSON file, follow these steps:
 
 1. Click **Dashboards** in the main menu.
 1. Open the dashboard you want to export.
-1. Click the **Export** drop-down list in the top-right corner and select **Export as JSON**.
+1. In the toolbar, click the **Export** icon and select **Export as code**.
 
-   The **Export dashboard JSON** drawer opens.
+   The **Export dashboard** drawer opens.
 
-1. Toggle the **Export the dashboard to use in another instance** switch to generate the JSON with a different data source UID.
+1. (Optional) Click **Advanced options** to expand the section, and then make the following selections:
+   - **Model**: Choose from **Classic** or **V2 Resource**
+   - **Format**: For the V2 Resource only, choose from **JSON** or **YAML**
+
+1. (Optional) Toggle the **Share dashboard with another instance** switch to remove details specific to your Grafana instance.
 1. Click **Download file** or **Copy to clipboard**.
+1. Paste the JSON in another location.
 1. Click the **X** at the top-right corner to close the share drawer.
+
+{{< admonition type="note" >}}
+To publish a dashboard to the Grafana community catalog, you must export it using the **Classic** model.
+For steps on how to add dashboards to the Grafana community catalog, refer to the [Publish a community dashboard](#publish-a-community-dashboard).
+{{< /admonition >}}
 
 ### Export a dashboard as an image
 
 {{< admonition type="note">}}
-You must have the [Grafana image renderer plugin](https://grafana.com/grafana/plugins/grafana-image-renderer/) installed to export a dashboard as an image.
+You must have the [Grafana Image Renderer service](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/setup-grafana/image-rendering/) configured to export a dashboard as an image.
 {{< /admonition >}}
 
 To export a dashboard in its current state as a PNG image file, follow these steps:
 
 1. Click **Dashboards** in the main menu.
 1. Open the dashboard you want to export.
-1. Click the **Export** drop-down list in the top-right corner and select **Export as image**.
+1. Click the **Export** drop-down list in the toolbar and select **Export as image**.
 
    The **Export as image** drawer opens.
 
@@ -261,13 +231,37 @@ To export a dashboard in its current state as a PNG image file, follow these ste
 The generated image reflects how the dashboard appears in your browser.
 To change it, make changes to the dashboard or browser, like zooming in or out or resizing.
 
+## Publish a community dashboard
+
+You can share dashboards publicly by publishing them to the [Grafana community catalog](https://grafana.com/grafana/dashboards/).
+Published dashboards are available for anyone to discover and import.
+
+To publish a dashboard to the community catalog, follow these steps:
+
+1. [Export your dashboard](#export-a-dashboard-as-code) using the **Classic** model.
+1. Go to [Grafana](https://grafana.com/auth/sign-in) and sign in to your Grafana Cloud account.
+1. Navigate to **My dashboards** and click **Upload dashboard**.
+1. Upload the Classic JSON file you exported from Grafana.
+1. Fill in the required metadata fields, then click **Save and Publish**.
+
+{{< admonition type="note" >}}
+After you select **Save and Publish**, it might take several hours for the public dashboard page to become available.
+During this time, the dashboard link might generate a 404 error.
+If the dashboard is still unavailable the following day, contact Grafana Support.
+{{< /admonition >}}
+
+### Metadata updates for published dashboards
+
+After you've published a dashboard, the catalog shows a **Submit** button instead of **Save and Publish**.
+Clicking **Submit** saves and publishes your metadata changes, including screenshots, a logo, and the README content.
+
 ## Share panels {#share-a-panel}
 
 You can share a panels in the following ways:
 
 - [Internally with a link](#share-an-internal-link)
 - [As an embed](#share-an-embed)
-- [As a snapshot](#panel-snapshot)
+- [As a snapshot](#share-a-snapshot)
 
 {{< admonition type="note" >}}
 If you change a panel, ensure that you save the changes before sharing.
@@ -285,12 +279,12 @@ To share a personalized, direct link to your panel within your organization, fol
 1. Select the theme for the dashboard. Choose from **Current**, **Dark**, or **Light**.
 1. Click **Copy link**.
 1. Send the copied link to a Grafana user with authorization to view it.
-1. (Optional) To [generate an image of the panel as a PNG file](ref:image-rendering), customize the image settings:
-   - **Width** - In pixels. The default is 1000.
-   - **Height** - In pixels. The default is 500.
+1. (Optional) To [generate an image of the panel as a PNG file](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/setup-grafana/image-rendering/), customize the image settings:
+   - **Width** - In pixels. The default and minimum is 1000.
+   - **Height** - In pixels. The default and minimum is 500.
    - **Scale factor** - The default is 1.
 
-   There are maximums for [width](ref:max-width), [height](ref:max-height), and [scale factor](ref:max-scale) in the image renderer configuration that you can customize if needed.
+   There are minimums and maximums for width, height, and scale factor in the image renderer [configuration options](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/setup-grafana/image-rendering/troubleshooting/#available-configuration-options) that you can customize if needed.
 
 1. (Optional) Click **Generate image** to see a preview of the panel image.
 1. (Optional) Click **Download image**.
@@ -303,18 +297,22 @@ When you click **Generate image** in the panel link settings, Grafana generates 
 
 | Parameter | Description                                                                                                                    |
 | --------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| width     | Width in pixels. Default is 1000.                                                                                              |
-| height    | Height in pixels. Default is 500.                                                                                              |
+| width     | Width in pixels. Default and minimum is 1000.                                                                                  |
+| height    | Height in pixels. Default and minimum is 500.                                                                                  |
 | tz        | Timezone in the format `UTC%2BHH%3AMM` where HH and MM are offset in hours and minutes after UTC.                              |
 | timeout   | Number of seconds. The timeout can be increased if the query for the panel needs more than the default 30 seconds.             |
 | scale     | Numeric value to configure device scale factor. Default is 1. Use a higher value to produce more detailed images (higher DPI). |
 
-You can also update these parameters in the [image rendering configuration](ref:image-rendering-config).
+{{< admonition type="note" >}}
+The image renderer enforces minimum dimensions of 1000px for width and 500px for height. You can customize these minimums in self-managed Grafana installations through the [image renderer configuration](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/setup-grafana/image-rendering/#configuration). In Grafana Cloud, the configuration is managed by Grafana and can't be modified. If you encounter size-related errors when rendering images using the API, ensure your dimensions meet the minimum requirements.
+{{< /admonition >}}
+
+You can also update these parameters in the [image rendering configuration](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/setup-grafana/image-rendering/#configuration).
 
 The following example shows a link to a server-side rendered PNG:
 
 ```bash
-https://play.grafana.org/render/d-solo/ktMs4D6Mk?from=2024-09-03T11:55:44.442Z&to=2024-09-03T17:55:44.442Z&panelId=panel-13&__feature.dashboardSceneSolo&width=1000&height=500&tz=UTC
+https://play.grafana.org/render/d-solo/ktMs4D6Mk?from=2024-09-03T11:55:44.442Z&to=2024-09-03T17:55:44.442Z&panelId=panel-13&width=1000&height=500&tz=UTC
 ```
 
 ### Share an embed
@@ -322,7 +320,7 @@ https://play.grafana.org/render/d-solo/ktMs4D6Mk?from=2024-09-03T11:55:44.442Z&t
 You can share a panel by embedding it on another website using an iframe. Users must be signed into Grafana to view the panel unless you have anonymous access permission enabled for your Grafana instance.
 
 {{< admonition type="note" >}}
-Panel embedding and anonymous access permissions are not available in Grafana Cloud, even for panels in [externally shared dashboards](ref:shared-dashboards). These capabilities are only supported in Grafana Enterprise and Grafana Open Source.
+Panel embedding and anonymous access permissions are not available in Grafana Cloud, even for panels in [externally shared dashboards](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/visualizations/dashboards/share-dashboards-panels/shared-dashboards/). These capabilities are only supported in Grafana Enterprise and Grafana Open Source.
 {{< /admonition >}}
 
 To create a panel that can be embedded, follow these steps:
@@ -352,7 +350,7 @@ Here's an example of what the HTML code might look like:
 
 The result is an interactive Grafana visualization embedded in an iframe.
 
-### Share a snapshot {#panel-snapshot}
+### Share a snapshot
 
 A panel snapshot shares an interactive panel publicly while removing sensitive data such as queries and panel links, leaving only visible metrics and series names. Anyone with the link can access the snapshot.
 
@@ -381,9 +379,9 @@ To share your panel with anyone as a snapshot, follow these steps:
 1. Click **Copy link**, and share it either within your organization or publicly on the web.
 1. Click the **X** at the top-right corner to close the share drawer.
 
-#### Delete a snapshot
+#### Delete a panel snapshot
 
-To delete existing snapshots, follow these steps:
+To delete panel snapshots, follow these steps:
 
 1. Navigate to **Dashboards > Snapshots** in the main menu.
 1. To confirm which snapshot you're about to delete, click **View** on the snapshot row.

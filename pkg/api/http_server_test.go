@@ -1,12 +1,19 @@
 package api
 
 import (
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
 
-	"github.com/grafana/grafana/pkg/setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/grafana/grafana/pkg/api/webassets"
+	"github.com/grafana/grafana/pkg/setting"
+	"github.com/grafana/grafana/pkg/web"
 )
 
 func TestHTTPServer_MetricsBasicAuth(t *testing.T) {
@@ -327,3 +334,85 @@ ZXEiT0mcWOdtRV5WfkkSrjE0BtWUW6r+eW/0ZSLPESnGqBIpTgzDEk29bWbbMdwh
 dsdSPwCrdg9wYOPr1CNjfoA6GjX5SipJ6rU1hOzcOF8SQh0Oh9a5kpfkVD+ktHxr
 +eLHA9/oarks8uDsI8ZzsPI=
 -----END CERTIFICATE-----`)
+
+func TestHTTPServer_getListeners(t *testing.T) {
+	t.Run("protocol=http, serve_on_socket=false", func(t *testing.T) {
+		cfg := setting.NewCfg()
+		cfg.Protocol = setting.HTTPScheme
+		cfg.HTTPPort = "0"
+
+		hs := &HTTPServer{
+			Cfg:     cfg,
+			httpSrv: &http.Server{}, //nolint:gosec
+		}
+		hs.httpSrv.Addr = net.JoinHostPort(cfg.HTTPAddr, cfg.HTTPPort)
+
+		listeners, err := hs.getListeners()
+		require.NoError(t, err)
+		assert.Len(t, listeners, 1)
+		_ = listeners[0].Close()
+	})
+
+	t.Run("protocol=http, serve_on_socket=true", func(t *testing.T) {
+		cfg := setting.NewCfg()
+		cfg.Protocol = setting.HTTPScheme
+		cfg.HTTPPort = "0"
+		cfg.ServeOnSocket = true
+		cfg.SocketGid = -1
+		cfg.SocketPath = os.TempDir() + "/grafana_test.sock"
+		t.Cleanup(func() { _ = os.Remove(cfg.SocketPath) })
+
+		hs := &HTTPServer{
+			Cfg:     cfg,
+			httpSrv: &http.Server{}, //nolint:gosec
+		}
+		hs.httpSrv.Addr = net.JoinHostPort(cfg.HTTPAddr, cfg.HTTPPort)
+
+		listeners, err := hs.getListeners()
+		require.NoError(t, err)
+		assert.Len(t, listeners, 2)
+		for _, l := range listeners {
+			_ = l.Close()
+		}
+	})
+
+	t.Run("protocol=socket, serve_on_socket=false", func(t *testing.T) {
+		cfg := setting.NewCfg()
+		cfg.Protocol = setting.SocketScheme
+		cfg.SocketGid = -1
+		cfg.SocketPath = os.TempDir() + "/grafana_test_only.sock"
+		t.Cleanup(func() { _ = os.Remove(cfg.SocketPath) })
+
+		hs := &HTTPServer{
+			Cfg:     cfg,
+			httpSrv: &http.Server{}, //nolint:gosec
+		}
+
+		listeners, err := hs.getListeners()
+		require.NoError(t, err)
+		assert.Len(t, listeners, 1)
+		_ = listeners[0].Close()
+	})
+}
+
+func TestHTTPServer_mapStaticBuildDir(t *testing.T) {
+	staticRoot := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(staticRoot, webassets.BuildDir), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(staticRoot, webassets.BuildDir, "app.js"), []byte("rspack"), 0o644))
+
+	cfg := setting.NewCfg()
+	cfg.Env = setting.Prod
+	cfg.StaticRootPath = staticRoot
+
+	hs := &HTTPServer{Cfg: cfg}
+
+	m := web.New()
+	hs.mapStatic(m, cfg.StaticRootPath, webassets.BuildDir, "public/build")
+
+	recorder := httptest.NewRecorder()
+	m.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/public/build/app.js", nil))
+
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Equal(t, "rspack", recorder.Body.String())
+	require.Equal(t, "public, max-age=31536000", recorder.Header().Get("Cache-Control"))
+}

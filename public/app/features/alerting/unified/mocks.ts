@@ -1,64 +1,65 @@
-import { produce } from 'immer';
 import { isEmpty, pick } from 'lodash';
 
 import {
-  DataSourceInstanceSettings,
-  DataSourceJsonData,
-  DataSourcePluginMeta,
-  PluginExtensionLink,
+  type DataSourceInstanceSettings,
+  type DataSourceJsonData,
+  type DataSourcePluginMeta,
+  type PluginExtensionLink,
   PluginExtensionTypes,
   ReducerID,
 } from '@grafana/data';
-import { DataQuery, defaultDashboard } from '@grafana/schema';
+import { type DataQuery, defaultDashboard } from '@grafana/schema';
+import { type Spec as DashboardV2Spec, defaultSpec } from '@grafana/schema/apis/dashboard.grafana.app/v2';
 import { contextSrv } from 'app/core/services/context_srv';
 import { MOCK_GRAFANA_ALERT_RULE_TITLE } from 'app/features/alerting/unified/mocks/server/handlers/grafanaRuler';
-import { NotifiersState, ReceiversState } from 'app/features/alerting/unified/types/alerting';
-import { ExpressionQuery, ExpressionQueryType, ReducerMode } from 'app/features/expressions/types';
+import { type NotifiersState, type ReceiversState } from 'app/features/alerting/unified/types/alerting';
+import { AnnoKeyFolderTitle } from 'app/features/apiserver/types';
+import { type DashboardWithAccessInfo } from 'app/features/dashboard/api/types';
+import { type ExpressionQuery, ExpressionQueryType, ReducerMode } from 'app/features/expressions/types';
 import {
-  AlertManagerCortexConfig,
+  type AlertManagerCortexConfig,
   AlertState,
-  AlertmanagerAlert,
-  AlertmanagerGroup,
-  AlertmanagerStatus,
-  GrafanaManagedReceiverConfig,
-  MatcherOperator,
-  Silence,
+  type AlertmanagerAlert,
+  type AlertmanagerGroup,
+  type AlertmanagerStatus,
+  type Silence,
   SilenceState,
 } from 'app/plugins/datasource/alertmanager/types';
 import { configureStore } from 'app/store/configureStore';
-import { AccessControlAction } from 'app/types/accessControl';
-import { DashboardDTO } from 'app/types/dashboard';
-import { FolderDTO } from 'app/types/folders';
-import { StoreState } from 'app/types/store';
+import { type AccessControlAction } from 'app/types/accessControl';
+import { type DashboardDTO } from 'app/types/dashboard';
+import { type FolderDTO } from 'app/types/folders';
+import { type StoreState } from 'app/types/store';
 import {
-  Alert,
-  AlertingRule,
-  CombinedRule,
-  CombinedRuleGroup,
-  CombinedRuleNamespace,
-  RecordingRule,
-  RuleGroup,
-  RuleNamespace,
-  RuleWithLocation,
+  type Alert,
+  type AlertingRule,
+  type CombinedRule,
+  type CombinedRuleGroup,
+  type CombinedRuleNamespace,
+  type RecordingRule,
+  type RuleGroup,
+  type RuleNamespace,
+  type RuleWithLocation,
 } from 'app/types/unified-alerting';
 import {
-  AlertDataQuery,
-  AlertQuery,
-  GrafanaAlertState,
+  type AlertDataQuery,
+  type AlertQuery,
+  type GrafanaAlertState,
   GrafanaAlertStateDecision,
-  GrafanaPromAlertingRuleDTO,
-  GrafanaRuleDefinition,
+  type GrafanaPromAlertingRuleDTO,
+  type GrafanaPromRuleGroupDTO,
+  type GrafanaRuleDefinition,
   PromAlertingRuleState,
   PromRuleType,
-  RulerAlertingRuleDTO,
-  RulerGrafanaRuleDTO,
-  RulerRecordingRuleDTO,
-  RulerRuleDTO,
-  RulerRuleGroupDTO,
-  RulerRulesConfigDTO,
+  type RulerAlertingRuleDTO,
+  type RulerGrafanaRuleDTO,
+  type RulerRecordingRuleDTO,
+  type RulerRuleDTO,
+  type RulerRuleGroupDTO,
+  type RulerRulesConfigDTO,
 } from 'app/types/unified-alerting-dto';
 
-import { DashboardSearchItem, DashboardSearchItemType } from '../../search/types';
+import { type DashboardSearchItem, DashboardSearchItemType } from '../../search/types';
 
 import { GRAFANA_RULES_SOURCE_NAME } from './utils/datasource';
 import { parsePromQLStyleMatcherLooseSafe } from './utils/matchers';
@@ -241,6 +242,15 @@ export const mockGrafanaPromAlertingRule = (
   };
 };
 
+export const mockGrafanaPromRuleGroup = (partial: Partial<GrafanaPromRuleGroupDTO> = {}): GrafanaPromRuleGroupDTO => ({
+  name: 'my-group',
+  file: 'my-folder',
+  folderUid: 'NAMESPACE_UID',
+  interval: 60,
+  rules: [mockGrafanaPromAlertingRule()],
+  ...partial,
+});
+
 export const mockGrafanaRulerRule = (partial: Partial<GrafanaRuleDefinition> = {}): RulerGrafanaRuleDTO => {
   return {
     for: '',
@@ -353,8 +363,10 @@ export const mockSilence = (partial: Partial<Silence> = {}): Silence => {
 
 export const MOCK_SILENCE_ID_EXISTING = 'f209e273-0e4e-434f-9f66-e72f092025a2';
 export const MOCK_SILENCE_ID_EXISTING_ALERT_RULE_UID = '5f7d08cd-ac62-432e-8449-8c20c95c19b6';
-export const MOCK_SILENCE_ID_EXPIRED = '145884a8-ee20-4864-9f84-661305fb7d82';
+const MOCK_SILENCE_ID_EXPIRED = '145884a8-ee20-4864-9f84-661305fb7d82';
 export const MOCK_SILENCE_ID_LACKING_PERMISSIONS = '31063317-f0d2-4d98-baf3-ec9febc1fa83';
+const MOCK_SILENCE_ID_DANGLING_ALERT_RULE = '8d2c3d6a-3e2c-4d44-9b8e-5e5fa3ab2f9c';
+const MOCK_DANGLING_ALERT_RULE_UID = 'deleted-rule-uid-0001';
 
 export const mockSilences = [
   mockSilence({ id: MOCK_SILENCE_ID_EXISTING, comment: 'Happy path silence' }),
@@ -368,6 +380,7 @@ export const mockSilences = [
     matchers: parsePromQLStyleMatcherLooseSafe(`__alert_rule_uid__=${MOCK_SILENCE_ID_EXISTING_ALERT_RULE_UID}`),
     comment: 'Silence with alert rule UID matcher',
     metadata: {
+      rule_uid: MOCK_SILENCE_ID_EXISTING_ALERT_RULE_UID,
       rule_title: MOCK_GRAFANA_ALERT_RULE_TITLE,
     },
   }),
@@ -382,9 +395,17 @@ export const mockSilences = [
     status: { state: SilenceState.Expired },
     comment: 'Silence which is expired',
   }),
+  mockSilence({
+    id: MOCK_SILENCE_ID_DANGLING_ALERT_RULE,
+    matchers: parsePromQLStyleMatcherLooseSafe(`__alert_rule_uid__=${MOCK_DANGLING_ALERT_RULE_UID}`),
+    comment: 'Silence pointing to a deleted alert rule',
+    metadata: {
+      rule_uid: MOCK_DANGLING_ALERT_RULE_UID,
+    },
+  }),
 ];
 
-export const mockNotifiersState = (partial: Partial<NotifiersState> = {}): NotifiersState => {
+const mockNotifiersState = (partial: Partial<NotifiersState> = {}): NotifiersState => {
   return {
     email: [
       {
@@ -407,46 +428,6 @@ export const mockReceiversState = (partial: Partial<ReceiversState> = {}): Recei
     },
     ...partial,
   };
-};
-
-export const mockGrafanaReceiver = (
-  type: string,
-  overrides: Partial<GrafanaManagedReceiverConfig> = {}
-): GrafanaManagedReceiverConfig => ({
-  type: type,
-  name: type,
-  disableResolveMessage: false,
-  settings: {},
-  ...overrides,
-});
-
-export const someGrafanaAlertManagerConfig: AlertManagerCortexConfig = {
-  template_files: {
-    'first template': 'first template content',
-    'second template': 'second template content',
-    'third template': 'third template',
-  },
-  alertmanager_config: {
-    route: {
-      receiver: 'default',
-      routes: [
-        {
-          receiver: 'critical',
-          object_matchers: [['severity', MatcherOperator.equal, 'critical']],
-        },
-      ],
-    },
-    receivers: [
-      {
-        name: 'default',
-        grafana_managed_receiver_configs: [mockGrafanaReceiver('email')],
-      },
-      {
-        name: 'critical',
-        grafana_managed_receiver_configs: [mockGrafanaReceiver('slack'), mockGrafanaReceiver('pagerduty')],
-      },
-    ],
-  },
 };
 
 /** @deprecated Move into alertmanager status entities */
@@ -659,12 +640,6 @@ export function mockUnifiedAlertingStore(unifiedAlerting?: Partial<StoreState['u
   });
 }
 
-export function mockStore(recipe: (state: StoreState) => void) {
-  const defaultState = configureStore().getState();
-
-  return configureStore(produce(defaultState, recipe));
-}
-
 export function mockAlertQuery(query: Partial<AlertQuery> = {}): AlertQuery {
   return {
     datasourceUid: '--uid--',
@@ -789,6 +764,56 @@ export function mockDashboardDto(
   };
 }
 
+interface MockV2Panel {
+  id: number;
+  title?: string;
+  type?: string;
+  libraryPanel?: { uid: string; name: string };
+}
+
+export function mockDashboardV2Dto(dashboard: {
+  uid?: string;
+  title?: string;
+  folderTitle?: string;
+  panels?: MockV2Panel[];
+}): DashboardWithAccessInfo<DashboardV2Spec> {
+  const elements: DashboardV2Spec['elements'] = {};
+  for (const { id, title = '', type = 'timeseries', libraryPanel } of dashboard.panels ?? []) {
+    elements[`panel-${id}`] = libraryPanel
+      ? { kind: 'LibraryPanel', spec: { id, title, libraryPanel } }
+      : {
+          kind: 'Panel',
+          spec: {
+            id,
+            title,
+            description: '',
+            links: [],
+            data: { kind: 'QueryGroup', spec: { queries: [], transformations: [], queryOptions: {} } },
+            vizConfig: {
+              kind: 'VizConfig',
+              group: type,
+              version: '1.0.0',
+              spec: { options: {}, fieldConfig: { defaults: {}, overrides: [] } },
+            },
+          },
+        };
+  }
+
+  return {
+    apiVersion: 'dashboard.grafana.app/v2beta1',
+    kind: 'DashboardWithAccessInfo',
+    metadata: {
+      name: dashboard.uid ?? 'dashboard-test',
+      generation: 1,
+      resourceVersion: '1',
+      creationTimestamp: new Date().toISOString(),
+      annotations: dashboard.folderTitle ? { [AnnoKeyFolderTitle]: dashboard.folderTitle } : {},
+    },
+    access: {},
+    spec: { ...defaultSpec(), title: dashboard.title ?? 'Dashboard test', elements },
+  };
+}
+
 export const mockDataQuery = (partial: Partial<AlertDataQuery> = {}): AlertQuery<AlertDataQuery> => ({
   refId: partial?.refId ?? 'A',
   datasourceUid: 'abc123',
@@ -816,6 +841,20 @@ export const mockThresholdExpression = (partial: Partial<ExpressionQuery> = {}):
   model: {
     type: ExpressionQueryType.threshold,
     refId: 'C',
+    ...partial,
+  },
+});
+
+export const mockResampleExpression = (partial: Partial<ExpressionQuery> = {}): AlertQuery<ExpressionQuery> => ({
+  refId: 'B',
+  queryType: 'expression',
+  datasourceUid: '__expr__',
+  model: {
+    type: ExpressionQueryType.resample,
+    refId: 'B',
+    window: '10s',
+    downsampler: 'mean',
+    upsampler: 'fillna',
     ...partial,
   },
 });

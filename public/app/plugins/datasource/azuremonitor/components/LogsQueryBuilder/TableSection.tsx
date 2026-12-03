@@ -1,16 +1,26 @@
 import React from 'react';
 
-import { SelectableValue } from '@grafana/data';
+import { type SelectableValue } from '@grafana/data';
 import { t } from '@grafana/i18n';
 import { EditorField, EditorFieldGroup, EditorRow, InputGroup } from '@grafana/plugin-ui';
 import { Button, Select } from '@grafana/ui';
 
 import { BuilderQueryEditorExpressionType, BuilderQueryEditorPropertyType } from '../../dataquery.gen';
-import { AzureLogAnalyticsMetadataColumn, AzureLogAnalyticsMetadataTable } from '../../types/logAnalyticsMetadata';
-import { AzureMonitorQuery } from '../../types/query';
+import {
+  type AzureLogAnalyticsMetadataColumn,
+  type AzureLogAnalyticsMetadataTable,
+} from '../../types/logAnalyticsMetadata';
+import { type AzureMonitorQuery } from '../../types/query';
 import { TablePlan } from '../../types/types';
+import { getSelectedLogTier, type SelectedLogTier } from '../LogsQueryEditor/utils';
 
-import { BuildAndUpdateOptions, inputFieldSize } from './utils';
+import { type BuildAndUpdateOptions, inputFieldSize } from './utils';
+
+export type TierAutoSwitchInfo = {
+  tableName: string;
+  fromTier: SelectedLogTier;
+  toTier: SelectedLogTier;
+};
 
 interface TableSectionProps {
   allColumns: AzureLogAnalyticsMetadataColumn[];
@@ -20,19 +30,67 @@ interface TableSectionProps {
   templateVariableOptions?: SelectableValue<string>;
   onQueryChange: (newQuery: AzureMonitorQuery) => void;
   isLoadingSchema: boolean;
+  basicLogsEnabled?: boolean;
+  auxiliaryLogsEnabled?: boolean;
+  onTierAutoSwitch?: (info: TierAutoSwitchInfo) => void;
 }
 
 export const TableSection: React.FC<TableSectionProps> = (props) => {
-  const { allColumns, query, tables, buildAndUpdateQuery, templateVariableOptions, isLoadingSchema } = props;
+  const {
+    allColumns,
+    query,
+    tables,
+    buildAndUpdateQuery,
+    templateVariableOptions,
+    isLoadingSchema,
+    basicLogsEnabled,
+    auxiliaryLogsEnabled,
+    onTierAutoSwitch,
+  } = props;
+  const ALL_COLUMNS_VALUE = '__all_columns__';
 
   const builderQuery = query.azureLogAnalytics?.builderQuery;
   const selectedColumns = query.azureLogAnalytics?.builderQuery?.columns?.columns || [];
 
-  const tableOptions: Array<SelectableValue<string>> = tables.map((t) => ({
-    label: t.name,
-    value: t.name,
-    description: t.plan === TablePlan.Basic ? 'Selecting this table will switch the query mode to Basic Logs' : '',
-  }));
+  const tableOptions: Array<SelectableValue<string>> = tables.map((table) => {
+    const hasUnknownPlan = table.plan === undefined;
+    const isBasic = table.plan === TablePlan.Basic;
+    const isAux = table.plan === TablePlan.Auxiliary;
+    const disabled = hasUnknownPlan || (isBasic && !basicLogsEnabled) || (isAux && !auxiliaryLogsEnabled);
+    let description = '';
+    if (hasUnknownPlan) {
+      description = t(
+        'components.logs-table-section.description-plan-unavailable',
+        'This table cannot be selected because its Logs plan could not be determined.'
+      );
+    } else if (isBasic) {
+      description = disabled
+        ? t(
+            'components.logs-table-section.description-basic-disabled',
+            'This table is on the Basic Logs plan. Enable "Basic Logs" in the data source settings to query it.'
+          )
+        : t(
+            'components.logs-table-section.description-basic-enabled',
+            'Selecting this table will switch the query mode to Basic Logs'
+          );
+    } else if (isAux) {
+      description = disabled
+        ? t(
+            'components.logs-table-section.description-auxiliary-disabled',
+            'This table is on the Auxiliary Logs plan. Enable "Auxiliary Logs" in the data source settings to query it.'
+          )
+        : t(
+            'components.logs-table-section.description-auxiliary-enabled',
+            'Selecting this table will switch the query mode to Auxiliary Logs'
+          );
+    }
+    return {
+      label: table.name,
+      value: table.name,
+      description,
+      isDisabled: disabled,
+    };
+  });
 
   const columnOptions: Array<SelectableValue<string>> = allColumns.map((col) => ({
     label: col.name,
@@ -41,8 +99,8 @@ export const TableSection: React.FC<TableSectionProps> = (props) => {
   }));
 
   const selectAllOption: SelectableValue<string> = {
-    label: 'All Columns',
-    value: '__all_columns__',
+    label: t('components.logs-table-section.label-all-columns', 'All Columns'),
+    value: ALL_COLUMNS_VALUE,
   };
 
   const selectableOptions: Array<SelectableValue<string>> = [
@@ -57,8 +115,20 @@ export const TableSection: React.FC<TableSectionProps> = (props) => {
 
   const handleTableChange = (selected: SelectableValue<string>) => {
     const selectedTable = tables.find((t) => t.name === selected.value);
-    if (!selectedTable) {
+    if (!selectedTable || selectedTable.plan === undefined) {
       return;
+    }
+    const isBasic = selectedTable.plan === TablePlan.Basic;
+    const isAux = selectedTable.plan === TablePlan.Auxiliary;
+    if ((isBasic && !basicLogsEnabled) || (isAux && !auxiliaryLogsEnabled)) {
+      return;
+    }
+    const logTier = isBasic ? 'Basic' : isAux ? 'Auxiliary' : undefined;
+
+    const fromTier = getSelectedLogTier(query);
+    const toTier: SelectedLogTier = logTier ?? 'Analytics';
+    if (fromTier !== toTier && onTierAutoSwitch) {
+      onTierAutoSwitch({ tableName: selectedTable.name, fromTier, toTier });
     }
 
     buildAndUpdateQuery({
@@ -75,7 +145,8 @@ export const TableSection: React.FC<TableSectionProps> = (props) => {
       groupBy: [],
       orderBy: [],
       columns: [],
-      basicLogsQuery: selectedTable.plan === TablePlan.Basic,
+      basicLogsQuery: logTier !== undefined,
+      logTier,
     });
   };
 
@@ -87,18 +158,18 @@ export const TableSection: React.FC<TableSectionProps> = (props) => {
       return;
     }
 
-    const includesAll = selectedArray.some((opt) => opt.value === '__all_columns__');
+    const includesAll = selectedArray.some((opt) => opt.value === ALL_COLUMNS_VALUE);
     const lastSelected = selectedArray[selectedArray.length - 1];
 
-    if (includesAll && lastSelected.value === '__all_columns__') {
+    if (includesAll && lastSelected.value === ALL_COLUMNS_VALUE) {
       buildAndUpdateQuery({
-        columns: allColumns.map((col) => col.name),
+        columns: [ALL_COLUMNS_VALUE],
       });
       return;
     }
 
     if (includesAll && selectedArray.length > 1) {
-      const filtered = selectedArray.filter((opt) => opt.value !== '__all_columns__');
+      const filtered = selectedArray.filter((opt) => opt.value !== ALL_COLUMNS_VALUE);
       buildAndUpdateQuery({
         columns: filtered.map((opt) => opt.value!),
       });
@@ -123,15 +194,9 @@ export const TableSection: React.FC<TableSectionProps> = (props) => {
     });
   };
 
-  const allColumnNames = allColumns.length > 0 ? allColumns.map((col) => col.name) : [];
+  const allColumnsSelected = selectedColumns.length === 1 && selectedColumns[0] === ALL_COLUMNS_VALUE;
 
-  const areAllColumnsSelected =
-    allColumnNames.length > 0 &&
-    selectedColumns.length > 0 &&
-    selectedColumns.length === allColumnNames.length &&
-    allColumnNames.every((col) => selectedColumns.includes(col));
-
-  const columnSelectValue: Array<SelectableValue<string>> = areAllColumnsSelected
+  const columnSelectValue: Array<SelectableValue<string>> = allColumnsSelected
     ? [selectAllOption]
     : selectedColumns.map((col) => ({ label: col, value: col }));
 

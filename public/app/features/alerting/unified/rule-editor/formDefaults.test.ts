@@ -1,6 +1,4 @@
-import { testWithFeatureToggles } from 'test/test-utils';
-
-import { config, getDataSourceSrv } from '@grafana/runtime';
+import { config } from '@grafana/runtime';
 
 import { mockAlertQuery, mockDataSource, mockReduceExpression, mockThresholdExpression } from '../mocks';
 import { RuleFormType } from '../types/rule-form';
@@ -10,7 +8,7 @@ import { MANUAL_ROUTING_KEY, getDefaultQueries } from '../utils/rule-form';
 
 jest.mock('@grafana/runtime', () => ({
   ...jest.requireActual('@grafana/runtime'),
-  getDataSourceSrv: jest.fn(),
+  getDataSourceSrv: () => ({ getInstanceSettings: () => undefined }),
 }));
 
 import {
@@ -50,6 +48,22 @@ describe('formValuesFromQueryParams', () => {
     expect(result).toEqual(defaultFormValues);
   });
 
+  it('should preserve evaluateEvery when provided', () => {
+    // "Continue in Alerting" from the panel drawer passes the rule's interval through this param;
+    // it must not be overwritten with the default.
+    const ruleDefinition = JSON.stringify({ evaluateEvery: '5m' });
+
+    const result = formValuesFromQueryParams(ruleDefinition, RuleFormType.grafana);
+
+    expect(result.evaluateEvery).toBe('5m');
+  });
+
+  it('should fall back to the default evaluateEvery when not provided', () => {
+    const result = formValuesFromQueryParams(JSON.stringify({}), RuleFormType.grafana);
+
+    expect(result.evaluateEvery).toBe(defaultFormValues.evaluateEvery);
+  });
+
   it('should normalize annotations', () => {
     const ruleDefinition = JSON.stringify({
       annotations: [
@@ -74,16 +88,7 @@ describe('formValuesFromQueryParams', () => {
     expect(rest).toContainEqual({ key: 'custom-3', value: 'custom annotation v3' });
   });
 
-  it('should disable simplified query editor when query switch mode is disabled', () => {
-    const result = formValuesFromQueryParams(JSON.stringify({}), RuleFormType.grafana);
-
-    expect(result.editorSettings).toBeDefined();
-    expect(result.editorSettings!.simplifiedQueryEditor).toBe(false);
-  });
-
   describe('when simplified query editor is enabled', () => {
-    testWithFeatureToggles({ enable: ['alertingQueryAndExpressionsStepMode'] });
-
     it('should enable simplified query editor if queries are transformable to simple condition', () => {
       const result = formValuesFromQueryParams(
         JSON.stringify({
@@ -206,95 +211,14 @@ describe('getDefaultManualRouting', () => {
 });
 
 describe('getDefaultFormValues', () => {
-  const grafanaConfig = config;
-  const uaConfig = grafanaConfig.unifiedAlerting;
-
-  const mockGetInstanceSettings = jest.fn();
-
-  beforeEach(() => {
-    (getDataSourceSrv as jest.Mock).mockReturnValue({
-      getInstanceSettings: mockGetInstanceSettings,
-    });
-  });
-
   afterEach(() => {
-    uaConfig.defaultRecordingRulesTargetDatasourceUID = undefined;
-    jest.clearAllMocks();
+    config.unifiedAlerting.defaultRecordingRulesTargetDatasourceUID = undefined;
   });
 
-  it('should set targetDatasourceUid from config when datasource is valid for recording rules', () => {
-    const expectedDatasourceUid = 'test-datasource-uid';
-    uaConfig.defaultRecordingRulesTargetDatasourceUID = expectedDatasourceUid;
+  it('leaves the target data source unset, because only the recording rule form knows the valid targets', () => {
+    config.unifiedAlerting.defaultRecordingRulesTargetDatasourceUID = 'configured-target-uid';
 
-    const validDataSource = mockDataSource({
-      uid: expectedDatasourceUid,
-      type: DataSourceType.Prometheus,
-      jsonData: {
-        allowAsRecordingRulesTarget: true,
-      },
-    });
-    mockGetInstanceSettings.mockReturnValue(validDataSource);
-
-    const result = getDefaultFormValues();
-
-    expect(result.targetDatasourceUid).toBe(expectedDatasourceUid);
-    expect(mockGetInstanceSettings).toHaveBeenCalledWith(expectedDatasourceUid);
-  });
-
-  it('should set targetDatasourceUid to undefined when datasource has allowAsRecordingRulesTarget disabled', () => {
-    const datasourceUid = 'test-datasource-uid';
-    uaConfig.defaultRecordingRulesTargetDatasourceUID = datasourceUid;
-
-    const invalidDataSource = mockDataSource({
-      uid: datasourceUid,
-      type: DataSourceType.Prometheus,
-      jsonData: {
-        allowAsRecordingRulesTarget: false,
-      },
-    });
-    mockGetInstanceSettings.mockReturnValue(invalidDataSource);
-
-    const result = getDefaultFormValues();
-
-    expect(result.targetDatasourceUid).toBeUndefined();
-    expect(mockGetInstanceSettings).toHaveBeenCalledWith(datasourceUid);
-  });
-
-  it('should set targetDatasourceUid to undefined when datasource type is not supported', () => {
-    const datasourceUid = 'test-datasource-uid';
-    uaConfig.defaultRecordingRulesTargetDatasourceUID = datasourceUid;
-
-    const nonPrometheusDataSource = mockDataSource({
-      uid: datasourceUid,
-      type: DataSourceType.Loki,
-      jsonData: {
-        allowAsRecordingRulesTarget: true,
-      },
-    });
-    mockGetInstanceSettings.mockReturnValue(nonPrometheusDataSource);
-
-    const result = getDefaultFormValues();
-
-    expect(result.targetDatasourceUid).toBeUndefined();
-    expect(mockGetInstanceSettings).toHaveBeenCalledWith(datasourceUid);
-  });
-
-  it('should set targetDatasourceUid to undefined when datasource does not exist', () => {
-    const datasourceUid = 'non-existent-datasource-uid';
-    uaConfig.defaultRecordingRulesTargetDatasourceUID = datasourceUid;
-
-    mockGetInstanceSettings.mockReturnValue(null);
-
-    const result = getDefaultFormValues();
-
-    expect(result.targetDatasourceUid).toBeUndefined();
-    expect(mockGetInstanceSettings).toHaveBeenCalledWith(datasourceUid);
-  });
-
-  it('should set targetDatasourceUid to undefined when defaultRecordingRulesTargetDatasourceUID is not provided', () => {
-    const result = getDefaultFormValues();
-    expect(result.targetDatasourceUid).toBeUndefined();
-    expect(mockGetInstanceSettings).not.toHaveBeenCalled();
+    expect(getDefaultFormValues(RuleFormType.grafanaRecording).targetDatasourceUid).toBeUndefined();
   });
 });
 
@@ -570,5 +494,16 @@ describe('formValuesFromPrefill', () => {
     expect(query.model).not.toHaveProperty('range');
     expect(query.model).not.toHaveProperty('expression');
     expect(query.model).not.toHaveProperty('queryType');
+  });
+
+  it('should preserve missingSeriesEvalsToResolve when duplicating a rule', () => {
+    const prefillData = {
+      type: RuleFormType.grafana,
+      missingSeriesEvalsToResolve: 5,
+    };
+
+    const result = formValuesFromPrefill(prefillData);
+
+    expect(result.missingSeriesEvalsToResolve).toBe(5);
   });
 });

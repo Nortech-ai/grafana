@@ -3,16 +3,22 @@ package pullrequest
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
 
+	authlib "github.com/grafana/authlib/types"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	provisioning "github.com/grafana/grafana/apps/provisioning/pkg/apis/provisioning/v0alpha1"
+	"github.com/grafana/grafana/pkg/apimachinery/identity"
 	"github.com/grafana/grafana/pkg/models"
 	"github.com/grafana/grafana/pkg/services/rendering"
 	"github.com/grafana/grafana/pkg/storage/unified/resourcepb"
@@ -37,6 +43,46 @@ func setupTempFile(t *testing.T) (string, func()) {
 	}
 
 	return tmpFile, cleanup
+}
+
+func TestScreenshotRenderer_PutBlobErrors(t *testing.T) {
+	result := &resourcepb.ErrorResult{
+		Code: http.StatusForbidden, Reason: string(metav1.StatusReasonForbidden), Message: "blob write denied",
+		Details: &resourcepb.ErrorDetails{
+			Group: provisioning.GROUP, Kind: "repositories", Name: "repo",
+			Causes: []*resourcepb.ErrorCause{{Reason: "FieldValueForbidden", Field: "value", Message: "not allowed"}},
+		},
+	}
+	st, err := status.New(codes.PermissionDenied, result.Message).WithDetails(result)
+	require.NoError(t, err)
+	transportErr := errors.New("transport failed")
+	for _, tc := range []struct {
+		name     string
+		response *resourcepb.PutBlobResponse
+		err      error
+	}{
+		{name: "embedded", response: &resourcepb.PutBlobResponse{Error: result, Url: "https://example.com/invalid.png", Uid: "invalid"}},
+		{name: "grpc details", err: st.Err()},
+		{name: "ordinary transport", err: transportErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file, cleanup := setupTempFile(t)
+			t.Cleanup(cleanup)
+			render := rendering.NewMockService(gomock.NewController(t))
+			render.EXPECT().Render(gomock.Any(), rendering.RenderPNG, gomock.Any()).Return(&rendering.RenderResult{FilePath: file}, nil)
+			blobstore := NewMockBlobStoreClient(t)
+			blobstore.EXPECT().PutBlob(mock.Anything, mock.Anything).Return(tc.response, tc.err).Once()
+
+			url, err := NewScreenshotRenderer(render, blobstore).RenderScreenshot(context.Background(), provisioning.ResourceRepositoryInfo{
+				Namespace: "default", Name: "repo",
+			}, "dashboard", nil)
+			require.Error(t, err)
+			require.Empty(t, url)
+			if tc.err != nil {
+				require.Same(t, tc.err, err)
+			}
+		})
+	}
 }
 
 func TestScreenshotRenderer_IsAvailable(t *testing.T) {
@@ -122,11 +168,11 @@ func TestScreenshotRenderer_RenderScreenshot(t *testing.T) {
 			path: "test",
 			setupRender: func(ctrl *gomock.Controller) rendering.Service {
 				render := rendering.NewMockService(ctrl)
-				render.EXPECT().Render(gomock.Any(), rendering.RenderPNG, gomock.Any(), gomock.Any()).
-					DoAndReturn(func(_ context.Context, _ rendering.RenderType, opts rendering.Opts, _ rendering.AuthOpts) (*rendering.RenderResult, error) {
+				render.EXPECT().Render(gomock.Any(), rendering.RenderPNG, gomock.Any()).
+					DoAndReturn(func(_ context.Context, _ rendering.RenderType, opts rendering.Opts) (*rendering.RenderResult, error) {
 						require.Equal(t, "test?kiosk", opts.Path)
 						require.Equal(t, int64(1), opts.OrgID)
-						require.Equal(t, int64(1), opts.UserID)
+						require.Equal(t, int64(0), opts.UserID)
 						require.Equal(t, 1024, opts.Width)
 						require.Equal(t, -1, opts.Height)
 						require.Equal(t, models.ThemeDark, opts.Theme)
@@ -144,7 +190,7 @@ func TestScreenshotRenderer_RenderScreenshot(t *testing.T) {
 			path: "test",
 			setupRender: func(ctrl *gomock.Controller) rendering.Service {
 				render := rendering.NewMockService(ctrl)
-				render.EXPECT().Render(gomock.Any(), rendering.RenderPNG, gomock.Any(), gomock.Any()).
+				render.EXPECT().Render(gomock.Any(), rendering.RenderPNG, gomock.Any()).
 					Return(&rendering.RenderResult{
 						FilePath: "/non/existent/file.png",
 					}, nil)
@@ -162,7 +208,7 @@ func TestScreenshotRenderer_RenderScreenshot(t *testing.T) {
 				tmpFile, cleanup := setupTempFile(t)
 				t.Cleanup(cleanup)
 				render := rendering.NewMockService(ctrl)
-				render.EXPECT().Render(gomock.Any(), rendering.RenderPNG, gomock.Any(), gomock.Any()).
+				render.EXPECT().Render(gomock.Any(), rendering.RenderPNG, gomock.Any()).
 					Return(&rendering.RenderResult{
 						FilePath: tmpFile,
 					}, nil)
@@ -191,7 +237,7 @@ func TestScreenshotRenderer_RenderScreenshot(t *testing.T) {
 				tmpFile, cleanup := setupTempFile(t)
 				t.Cleanup(cleanup)
 				render := rendering.NewMockService(ctrl)
-				render.EXPECT().Render(gomock.Any(), rendering.RenderPNG, gomock.Any(), gomock.Any()).
+				render.EXPECT().Render(gomock.Any(), rendering.RenderPNG, gomock.Any()).
 					Return(&rendering.RenderResult{
 						FilePath: tmpFile,
 					}, nil)
@@ -218,7 +264,7 @@ func TestScreenshotRenderer_RenderScreenshot(t *testing.T) {
 				tmpFile, cleanup := setupTempFile(t)
 				t.Cleanup(cleanup)
 				render := rendering.NewMockService(ctrl)
-				render.EXPECT().Render(gomock.Any(), rendering.RenderPNG, gomock.Any(), gomock.Any()).
+				render.EXPECT().Render(gomock.Any(), rendering.RenderPNG, gomock.Any()).
 					Return(&rendering.RenderResult{
 						FilePath: tmpFile,
 					}, nil)
@@ -235,6 +281,72 @@ func TestScreenshotRenderer_RenderScreenshot(t *testing.T) {
 			expectedURL: "apis/provisioning.grafana.app/v0alpha1/namespaces/test-ns/repositories/test-repo/render/test-uid",
 		},
 		{
+			name: "should render as the render-service identity in the org that owns the repository namespace",
+			path: "test",
+			repoInfo: provisioning.ResourceRepositoryInfo{
+				Name:      "test-repo",
+				Namespace: "org-3",
+			},
+			setupRender: func(ctrl *gomock.Controller) rendering.Service {
+				tmpFile, cleanup := setupTempFile(t)
+				t.Cleanup(cleanup)
+				render := rendering.NewMockService(ctrl)
+				render.EXPECT().Render(gomock.Any(), rendering.RenderPNG, gomock.Any()).
+					DoAndReturn(func(_ context.Context, _ rendering.RenderType, opts rendering.Opts) (*rendering.RenderResult, error) {
+						require.Equal(t, int64(3), opts.OrgID)
+						// UserID 0 selects the synthetic render-service identity
+						// rather than a real user, so OrgRedirect never fires.
+						require.Equal(t, int64(0), opts.UserID)
+						require.Equal(t, identity.RoleAdmin, opts.OrgRole)
+						return &rendering.RenderResult{
+							FilePath: tmpFile,
+						}, nil
+					})
+				return render
+			},
+			setupBlobstore: func(t *testing.T) BlobStoreClient {
+				blobstore := NewMockBlobStoreClient(t)
+				blobstore.On("PutBlob", mock.Anything, mock.Anything).
+					Return(&resourcepb.PutBlobResponse{
+						Uid: "test-uid",
+					}, nil)
+				return blobstore
+			},
+			expectedURL: "apis/provisioning.grafana.app/v0alpha1/namespaces/org-3/repositories/test-repo/render/test-uid",
+		},
+		{
+			name: "should render in org 1 as the render-service identity for the default namespace",
+			path: "test",
+			repoInfo: provisioning.ResourceRepositoryInfo{
+				Name:      "test-repo",
+				Namespace: "default",
+			},
+			setupRender: func(ctrl *gomock.Controller) rendering.Service {
+				tmpFile, cleanup := setupTempFile(t)
+				t.Cleanup(cleanup)
+				render := rendering.NewMockService(ctrl)
+				render.EXPECT().Render(gomock.Any(), rendering.RenderPNG, gomock.Any()).
+					DoAndReturn(func(_ context.Context, _ rendering.RenderType, opts rendering.Opts) (*rendering.RenderResult, error) {
+						require.Equal(t, int64(1), opts.OrgID)
+						require.Equal(t, int64(0), opts.UserID)
+						require.Equal(t, identity.RoleAdmin, opts.OrgRole)
+						return &rendering.RenderResult{
+							FilePath: tmpFile,
+						}, nil
+					})
+				return render
+			},
+			setupBlobstore: func(t *testing.T) BlobStoreClient {
+				blobstore := NewMockBlobStoreClient(t)
+				blobstore.On("PutBlob", mock.Anything, mock.Anything).
+					Return(&resourcepb.PutBlobResponse{
+						Uid: "test-uid",
+					}, nil)
+				return blobstore
+			},
+			expectedURL: "apis/provisioning.grafana.app/v0alpha1/namespaces/default/repositories/test-repo/render/test-uid",
+		},
+		{
 			name: "should append query parameters correctly",
 			path: "test",
 			queryParams: url.Values{
@@ -245,8 +357,8 @@ func TestScreenshotRenderer_RenderScreenshot(t *testing.T) {
 				tmpFile, cleanup := setupTempFile(t)
 				t.Cleanup(cleanup)
 				render := rendering.NewMockService(ctrl)
-				render.EXPECT().Render(gomock.Any(), rendering.RenderPNG, gomock.Any(), gomock.Any()).
-					DoAndReturn(func(_ context.Context, _ rendering.RenderType, opts rendering.Opts, _ rendering.AuthOpts) (*rendering.RenderResult, error) {
+				render.EXPECT().Render(gomock.Any(), rendering.RenderPNG, gomock.Any()).
+					DoAndReturn(func(_ context.Context, _ rendering.RenderType, opts rendering.Opts) (*rendering.RenderResult, error) {
 						require.Equal(t, "test?param1=value1&param2=value2&kiosk", opts.Path)
 						return &rendering.RenderResult{
 							FilePath: tmpFile,
@@ -273,8 +385,15 @@ func TestScreenshotRenderer_RenderScreenshot(t *testing.T) {
 			render := tc.setupRender(ctrl)
 			blobstore := tc.setupBlobstore(t)
 
+			// Mirror production: the job driver stamps the worker identity for the
+			// repository's org onto the context before the renderer runs.
+			ctx := context.Background()
+			if identityCtx, _, idErr := identity.WithProvisioningIdentity(ctx, tc.repoInfo.Namespace); idErr == nil {
+				ctx = identityCtx
+			}
+
 			renderer := NewScreenshotRenderer(render, blobstore)
-			url, err := renderer.RenderScreenshot(context.Background(), tc.repoInfo, tc.path, tc.queryParams)
+			url, err := renderer.RenderScreenshot(ctx, tc.repoInfo, tc.path, tc.queryParams)
 
 			if tc.expectedError != "" {
 				require.Error(t, err)
@@ -291,4 +410,55 @@ func TestScreenshotRenderer_RenderScreenshot(t *testing.T) {
 			}
 		})
 	}
+}
+
+// PutBlob on the unified storage server requires a user in ctx; a refactor
+// that drops the ctx between the renderer boundary and PutBlob would 401
+// every PR screenshot in production. Identity is stamped two callers
+// upstream (jobs/driver.go), so this test only verifies the renderer
+// doesn't strip it.
+func TestScreenshotRenderer_PropagatesIdentity(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	tmpFile, cleanup := setupTempFile(t)
+	t.Cleanup(cleanup)
+
+	render := rendering.NewMockService(ctrl)
+	render.EXPECT().Render(gomock.Any(), rendering.RenderPNG, gomock.Any()).
+		Return(&rendering.RenderResult{FilePath: tmpFile}, nil)
+
+	user := &identity.StaticRequester{
+		Type:      authlib.TypeUser,
+		Login:     "worker",
+		UserID:    1,
+		UserUID:   "u1",
+		Namespace: "test-ns",
+	}
+	inCtx := authlib.WithAuthInfo(context.Background(), user)
+
+	// Assert outside the mock callback: require.* inside MatchedBy calls
+	// runtime.Goexit on failure and deadlocks the test waiting on a PutBlob
+	// that never returns.
+	var capturedCtx context.Context
+	blobstore := NewMockBlobStoreClient(t)
+	blobstore.On("PutBlob", mock.MatchedBy(func(callCtx context.Context) bool {
+		capturedCtx = callCtx
+		return true
+	}), mock.Anything).Return(&resourcepb.PutBlobResponse{Uid: "blob-uid"}, nil)
+
+	renderer := NewScreenshotRenderer(render, blobstore)
+	_, err := renderer.RenderScreenshot(inCtx, provisioning.ResourceRepositoryInfo{
+		Name:      "test-repo",
+		Namespace: "test-ns",
+	}, "test", nil)
+	require.NoError(t, err)
+
+	require.NotNil(t, capturedCtx, "PutBlob was never called")
+	got, ok := authlib.AuthInfoFrom(capturedCtx)
+	require.True(t, ok, "PutBlob received ctx with no AuthInfo -- identity was dropped by the renderer")
+	require.NotNil(t, got)
+	require.Equal(t, "test-ns", got.GetNamespace(), "AuthInfo namespace must survive the renderer")
+	// GetIdentifier returns the raw UID; GetUID is the type-prefixed form.
+	require.Equal(t, user.UserUID, got.GetIdentifier(), "AuthInfo UID must survive the renderer")
 }

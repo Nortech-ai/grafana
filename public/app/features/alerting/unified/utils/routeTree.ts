@@ -5,14 +5,11 @@
 import { produce } from 'immer';
 import { omit } from 'lodash';
 
+import { type RoutingTree, type RoutingTreeRoute } from '@grafana/api-clients/rtkq/notifications.alerting/v1beta1';
 import { arrayUtils } from '@grafana/data';
-import { ROUTES_META_SYMBOL, Route, RouteWithID } from 'app/plugins/datasource/alertmanager/types';
+import { ROUTES_META_SYMBOL, type Route, type RouteWithID } from 'app/plugins/datasource/alertmanager/types';
 
-import {
-  ComGithubGrafanaGrafanaPkgApisAlertingNotificationsV0Alpha1Route,
-  ComGithubGrafanaGrafanaPkgApisAlertingNotificationsV0Alpha1RoutingTree,
-} from '../openapi/routesApi.gen';
-import { FormAmRoute } from '../types/amroutes';
+import { type FormAmRoute } from '../types/amroutes';
 
 import { formAmRouteToAmRoute } from './amroutes';
 import { ERROR_NEWER_CONFIGURATION } from './k8s/errors';
@@ -151,22 +148,19 @@ export function findRouteInTree(
   return [matchingRoute, matchingRouteParent, matchingRoutePositionInParent];
 }
 
-export function cleanRouteIDs<
-  T extends RouteWithID | Route | ComGithubGrafanaGrafanaPkgApisAlertingNotificationsV0Alpha1Route,
->(route: T): Omit<T, 'id'> {
+export function cleanRouteIDs<T extends RouteWithID | Route | RoutingTreeRoute>(route: T): Omit<T, 'id' | 'name'> {
   return omit(
     {
       ...route,
       routes: route.routes?.map((route) => cleanRouteIDs(route)),
     },
-    'id'
+    'id',
+    'name'
   );
 }
 
 // remove IDs from the Kubernetes routes
-export function cleanKubernetesRouteIDs(
-  routingTree: ComGithubGrafanaGrafanaPkgApisAlertingNotificationsV0Alpha1RoutingTree
-): ComGithubGrafanaGrafanaPkgApisAlertingNotificationsV0Alpha1RoutingTree {
+export function cleanKubernetesRouteIDs(routingTree: RoutingTree): RoutingTree {
   return produce(routingTree, (draft) => {
     draft.spec.routes = draft.spec.routes.map(cleanRouteIDs);
   });
@@ -174,6 +168,12 @@ export function cleanKubernetesRouteIDs(
 
 export function findExistingRoute(id: string, routeTree: RouteWithID): RouteWithID | undefined {
   return routeTree.id === id ? routeTree : routeTree.routes?.find((route) => findExistingRoute(id, route));
+}
+
+// counts every route nested under this one, so callers can warn before removing a route with children
+export function countChildRoutes(route: RouteWithID): number {
+  const children = route.routes ?? [];
+  return children.reduce((total, child) => total + 1 + countChildRoutes(child), 0);
 }
 
 /**
@@ -198,6 +198,7 @@ export function hashRoute(route: Route): string {
  */
 export function stabilizeRoute(route: Route): Required<Route> {
   const result: Required<Route> = {
+    name: route.name ?? '',
     receiver: route.receiver ?? '',
     group_by: route.group_by ? [...route.group_by].sort() : [],
     continue: route.continue ?? false,

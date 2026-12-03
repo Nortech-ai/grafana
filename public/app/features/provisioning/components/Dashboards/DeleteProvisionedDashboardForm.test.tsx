@@ -1,126 +1,69 @@
-import { render, screen, waitFor } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import { HttpResponse, delay, http } from 'msw';
+import { act, render, screen, waitFor } from 'test/test-utils';
 
-import { AppEvents } from '@grafana/data';
-import { getAppEvents } from '@grafana/runtime';
-import {
-  useCreateRepositoryJobsMutation,
-  useDeleteRepositoryFilesWithPathMutation,
-} from 'app/api/clients/provisioning/v0alpha1';
+import { store } from '@grafana/data';
+import { PROVISIONING_API_BASE as BASE } from '@grafana/test-utils/handlers';
+import server from '@grafana/test-utils/server';
 import { DashboardScene } from 'app/features/dashboard-scene/scene/DashboardScene';
 
-import { ProvisionedDashboardData, useProvisionedDashboardData } from '../../hooks/useProvisionedDashboardData';
+import { createJob } from '../../mocks/factories';
+import { setupProvisioningMswServer } from '../../mocks/server';
 
-import { DeleteProvisionedDashboardDrawer, Props } from './DeleteProvisionedDashboardDrawer';
+import { DeleteProvisionedDashboardForm, type Props } from './DeleteProvisionedDashboardForm';
 
-jest.mock('../../hooks/useProvisionedDashboardData', () => ({
-  useProvisionedDashboardData: jest.fn(),
-}));
+setupProvisioningMswServer();
 
-jest.mock('app/api/clients/provisioning/v0alpha1', () => ({
-  useDeleteRepositoryFilesWithPathMutation: jest.fn(),
-  useCreateRepositoryJobsMutation: jest.fn(),
-  provisioningAPIv0alpha1: {
-    endpoints: {
-      listRepository: {
-        select: jest.fn(() => () => ({ data: { items: [] } })),
-      },
-    },
-  },
-}));
-jest.mock('react-redux', () => {
-  const actual = jest.requireActual('react-redux');
-  return {
-    ...actual,
-    useDispatch: jest.fn(),
-  };
-});
-jest.mock('../../hooks/useProvisionedRequestHandler', () => ({
-  useProvisionedRequestHandler: jest.fn(({ request, handlers }) => {
-    if (request.isError && handlers.onError) {
-      handlers.onError(request.error, { repoType: 'github', resourceType: 'dashboard', workflow: 'branch' });
-    }
-  }),
-}));
-jest.mock('@grafana/runtime', () => ({
-  ...jest.requireActual('@grafana/runtime'),
-  getAppEvents: jest.fn(),
-}));
+const mockNavigate = jest.fn();
 jest.mock('react-router-dom-v5-compat', () => ({
   ...jest.requireActual('react-router-dom-v5-compat'),
   useNavigate: () => mockNavigate,
 }));
-// Add this variable declaration near your other mock variables
-const mockNavigate = jest.fn();
 
-// Mock shared form components
 jest.mock('../Shared/ResourceEditFormSharedFields', () => ({
   ResourceEditFormSharedFields: ({ disabled }: { disabled: boolean }) => (
     <textarea data-testid="shared-fields" disabled={disabled} />
   ),
 }));
 
-const mockDeleteRepoFile = jest.fn();
-const mockCreateJob = jest.fn();
-const mockPublish = jest.fn();
-const mockUseDeleteRepositoryFiles = useDeleteRepositoryFilesWithPathMutation as jest.MockedFunction<
-  typeof useDeleteRepositoryFilesWithPathMutation
->;
-const mockUseCreateRepositoryJobs = useCreateRepositoryJobsMutation as jest.MockedFunction<
-  typeof useCreateRepositoryJobsMutation
->;
-const mockUseProvisionedDashboardData = useProvisionedDashboardData as jest.MockedFunction<
-  typeof useProvisionedDashboardData
->;
-
-// Mock request state helper
-type MockRequestState = {
-  isLoading: boolean;
-  isSuccess: boolean;
-  isError: boolean;
-  error?: Error;
-  reset: () => void;
+type DeleteJobBody = {
+  message?: string;
+  delete?: { ref?: string; resources?: Array<{ name: string; group: string; kind: string }> };
 };
 
-const createMockRequestState = (overrides: Partial<MockRequestState> = {}): MockRequestState => ({
-  isLoading: false,
-  isSuccess: false,
-  isError: false,
-  reset: jest.fn(),
-  ...overrides,
-});
-
-interface SetupOptions extends Partial<Props> {
-  provisionedData?: Partial<ProvisionedDashboardData>;
-  requestState?: Partial<MockRequestState>;
+/** Captures the posted delete job and answers the job watch with `job`. */
+function mockDeleteJob(job = createJob()) {
+  const posted: { body: DeleteJobBody | null } = { body: null };
+  server.use(
+    http.post(`${BASE}/repositories/:name/jobs`, async ({ request }) => {
+      posted.body = (await request.json()) as DeleteJobBody;
+      return HttpResponse.json(job);
+    }),
+    http.get(`${BASE}/jobs`, () => HttpResponse.json({ items: [job], metadata: { resourceVersion: '1' } }))
+  );
+  return posted;
 }
 
-function setup(options: SetupOptions = {}) {
-  const { provisionedData = {}, requestState = {}, ...props } = options;
-  const user = userEvent.setup();
-
+function setup(props: Partial<Props> = {}) {
   const defaultDashboard = new DashboardScene({
     title: 'Test Dashboard',
     uid: 'test-uid',
-    meta: { slug: 'test-slug' },
+    meta: { slug: 'test-slug', uid: 'test-uid' },
   });
 
-  const defaultProvisionedData: ProvisionedDashboardData = {
-    isReady: true,
-    isLoading: false,
-    setIsLoading: jest.fn(),
+  const defaultProps: Props = {
+    dashboard: defaultDashboard,
+    canPushToConfiguredBranch: true,
+    readOnly: false,
+    isNew: false,
+    onDismiss: jest.fn(),
     defaultValues: {
       repo: 'test-repo',
-      ref: 'main',
-      workflow: 'branch' as const,
+      ref: 'feature/delete',
       path: 'dashboards/test.json',
       comment: '',
       title: 'Test Dashboard',
       description: 'Test Description',
-      folder: {
-        uid: 'test-folder',
-        title: 'Test Folder',
-      },
+      folder: { uid: 'test-folder', title: 'Test Folder' },
     },
     repository: {
       name: 'test-repo',
@@ -128,50 +71,34 @@ function setup(options: SetupOptions = {}) {
       title: 'Test Repository',
       type: 'github' as const,
       workflows: ['branch', 'write'] as Array<'branch' | 'write'>,
+      branch: 'main',
     },
-    loadedFromRef: 'main',
-    readOnly: false,
-    workflowOptions: [
-      { label: 'Branch', value: 'branch' },
-      { label: 'Write', value: 'write' },
-    ],
-    isNew: false,
-    ...provisionedData,
-  };
-
-  const defaultProps: Props = {
-    dashboard: defaultDashboard,
-    onDismiss: jest.fn(),
     ...props,
   };
 
-  // Set up mocks with the merged data
-  mockUseProvisionedDashboardData.mockReturnValue(defaultProvisionedData);
-  mockUseDeleteRepositoryFiles.mockReturnValue([
-    mockDeleteRepoFile,
-    createMockRequestState(requestState) as ReturnType<typeof useDeleteRepositoryFilesWithPathMutation>[1],
-  ]);
-  mockUseCreateRepositoryJobs.mockReturnValue([
-    mockCreateJob,
-    createMockRequestState(requestState) as ReturnType<typeof useCreateRepositoryJobsMutation>[1],
-  ]);
-
   return {
-    user,
     props: defaultProps,
-    defaultProvisionedData,
-    ...render(<DeleteProvisionedDashboardDrawer {...defaultProps} />),
+    ...render(<DeleteProvisionedDashboardForm {...defaultProps} />),
   };
 }
 
-describe('DeleteProvisionedDashboardDrawer', () => {
+function withRef(ref: string): Pick<Props, 'defaultValues'> {
+  return {
+    defaultValues: {
+      repo: 'test-repo',
+      ref,
+      path: 'dashboards/test.json',
+      comment: '',
+      title: 'Test Dashboard',
+      description: 'Test Description',
+      folder: { uid: 'test-folder', title: 'Test Folder' },
+    },
+  };
+}
+
+describe('DeleteProvisionedDashboardForm', () => {
   beforeEach(() => {
     jest.clearAllMocks();
-
-    // Mock getAppEvents
-    (getAppEvents as jest.Mock).mockReturnValue({
-      publish: mockPublish,
-    });
   });
 
   describe('Rendering', () => {
@@ -180,16 +107,6 @@ describe('DeleteProvisionedDashboardDrawer', () => {
 
       expect(screen.getByRole('heading', { name: 'Delete Provisioned Dashboard' })).toBeInTheDocument();
       expect(screen.getByText('Test Dashboard')).toBeInTheDocument();
-    });
-
-    it('should return null when defaultValues are not provided', () => {
-      setup({
-        provisionedData: {
-          defaultValues: null,
-        },
-      });
-
-      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     });
 
     it('should render shared form fields correctly', () => {
@@ -207,104 +124,150 @@ describe('DeleteProvisionedDashboardDrawer', () => {
   });
 
   describe('Form Submission', () => {
-    it('should successfully delete dashboard with branch workflow', async () => {
-      const { user } = setup();
+    it.each([
+      ['the configured branch', 'main', undefined],
+      ['another branch', 'feature/delete', 'feature/delete'],
+    ])('runs a delete job targeting %s', async (_label, ref, expectedRef) => {
+      const posted = mockDeleteJob();
+      const { user } = setup(withRef(ref));
 
-      const deleteButton = screen.getByRole('button', { name: /delete dashboard/i });
-      await user.click(deleteButton);
+      await user.click(screen.getByRole('button', { name: /delete dashboard/i }));
+
+      await waitFor(() => expect(posted.body).not.toBeNull());
+      expect(posted.body!.delete?.ref).toBe(expectedRef);
+      // The job names the dashboard, so authorization runs against that resource rather than its folder
+      expect(posted.body!.delete?.resources).toEqual([
+        { name: 'test-uid', group: 'dashboard.grafana.app', kind: 'Dashboard' },
+      ]);
+      expect(posted.body!.message).toBe('Delete dashboard: Test Dashboard');
+    });
+
+    it('holds submission until the refs classify the branch, so the job gets the template branch', async () => {
+      // The template fills only once the refs confirm the generated placeholder is new. Submitting
+      // before that would commit the placeholder instead.
+      server.use(
+        http.get(`${BASE}/repositories/:name/refs`, async () => {
+          await delay(100);
+          return HttpResponse.json({ items: [{ name: 'main' }] });
+        })
+      );
+      const posted = mockDeleteJob();
+      const { user } = setup({
+        ...withRef('dashboard/2026-10-22-abc12'),
+        repository: {
+          name: 'test-repo',
+          target: 'folder',
+          title: 'Test Repository',
+          type: 'github',
+          workflows: ['branch', 'write'],
+          branch: 'main',
+          branchOptions: { nameTemplate: 'grafana/{{action}}-{{title}}' },
+        },
+      });
+
+      const button = screen.getByRole('button', { name: /delete dashboard/i });
+      expect(button).toBeDisabled();
+      await waitFor(() => expect(button).toBeEnabled());
+      await user.click(button);
+
+      await waitFor(() => expect(posted.body).not.toBeNull());
+      expect(posted.body!.delete?.ref).toBe('grafana/delete-test-dashboard');
+    });
+
+    it('redirects to the dashboard list with the PR link once a branch delete job finishes', async () => {
+      mockDeleteJob(
+        createJob({
+          status: {
+            state: 'success',
+            url: { newPullRequestURL: 'https://github.com/test/repo/compare/main...feature/delete' },
+          },
+        })
+      );
+      const { user, props } = setup();
+      // An edit-mode dashboard with pending changes would otherwise block the redirect with the unsaved-changes prompt
+      act(() => props.dashboard.setState({ isDirty: true }));
+
+      await user.click(screen.getByRole('button', { name: /delete dashboard/i }));
 
       await waitFor(() => {
-        expect(mockDeleteRepoFile).toHaveBeenCalledWith({
-          name: 'test-repo',
-          path: 'dashboards/test.json',
-          ref: 'main',
-          message: 'Delete dashboard: Test Dashboard',
-        });
+        expect(mockNavigate).toHaveBeenCalledWith(
+          '/dashboards?new_pull_request_url=https%3A%2F%2Fgithub.com%2Ftest%2Frepo%2Fcompare%2Fmain...feature%2Fdelete&repo_type=github&action=delete'
+        );
       });
+      expect(props.dashboard.state.isDirty).toBe(false);
+      // The next form offers this branch as "last used", as the /files-based forms do
+      expect(store.get('grafana.provisioning.lastBranch.test-repo')).toBe('feature/delete');
+    });
+
+    it('redirects to the dashboard list once a configured-branch delete job finishes', async () => {
+      mockDeleteJob(createJob({ status: { state: 'success' } }));
+      server.use(
+        // The finished job view links back to the repository, which it looks up by the job's label
+        http.get(`${BASE}/repositories/:name`, ({ params }) =>
+          HttpResponse.json({ metadata: { name: params.name }, spec: { type: 'github', github: {} }, status: {} })
+        )
+      );
+      const { user } = setup(withRef('main'));
+
+      await user.click(screen.getByRole('button', { name: /delete dashboard/i }));
+
+      await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith('/dashboards'));
+    });
+
+    it('renders the message from the repo commit template when comment is empty', async () => {
+      const posted = mockDeleteJob();
+      const { user } = setup({
+        repository: {
+          name: 'test-repo',
+          target: 'folder' as const,
+          title: 'Test Repository',
+          type: 'github' as const,
+          workflows: ['branch', 'write'] as Array<'branch' | 'write'>,
+          branch: 'main',
+          commit: { singleResourceMessageTemplate: 'chore({{resourceKind}}s): {{action}} {{title}}' },
+        },
+      });
+
+      await user.click(screen.getByRole('button', { name: /delete dashboard/i }));
+
+      await waitFor(() => expect(posted.body).not.toBeNull());
+      expect(posted.body!.message).toBe('chore(dashboards): delete Test Dashboard');
     });
 
     it('should handle missing repository name', async () => {
-      const { user } = setup({
-        provisionedData: {
-          defaultValues: {
-            repo: '',
-            ref: 'main',
-            workflow: 'branch' as const,
-            path: 'dashboards/test.json',
-            comment: '',
-            title: 'Test Dashboard',
-            description: 'Test Description',
-            folder: { uid: 'test-folder', title: 'Test Folder' },
-          },
-          repository: undefined,
-        },
+      const { user } = setup({ ...withRef('main'), repository: undefined });
+
+      await user.click(screen.getByRole('button', { name: /delete dashboard/i }));
+
+      await waitFor(() => {
+        expect(screen.getByRole('alert')).toHaveTextContent('Missing required repository for deletion');
       });
-
-      const consoleSpy = jest.spyOn(console, 'error').mockImplementation();
-
-      const deleteButton = screen.getByRole('button', { name: /delete dashboard/i });
-      await user.click(deleteButton);
-
-      expect(consoleSpy).toHaveBeenCalledWith('Missing required repository for deletion:', {
-        repo: '',
-      });
-      expect(mockDeleteRepoFile).not.toHaveBeenCalled();
-      consoleSpy.mockRestore();
-    });
-
-    it('should handle missing path', async () => {
-      const { user } = setup({
-        provisionedData: {
-          defaultValues: {
-            repo: 'test-repo',
-            ref: 'main',
-            workflow: 'branch' as const,
-            path: '',
-            comment: '',
-            title: 'Test Dashboard',
-            description: 'Test Description',
-            folder: { uid: 'test-folder', title: 'Test Folder' },
-          },
-        },
-      });
-
-      const deleteButton = screen.getByRole('button', { name: /delete dashboard/i });
-      await user.click(deleteButton);
-
-      expect(mockDeleteRepoFile).toHaveBeenCalled();
     });
   });
 
   describe('Error Handling', () => {
-    it('should handle error state', async () => {
-      const error = new Error('API Error');
-      setup({
-        requestState: {
-          isError: true,
-          error,
-        },
-      });
+    it('should display error alert when the job cannot be created', async () => {
+      server.use(
+        http.post(`${BASE}/repositories/:name/jobs`, () =>
+          HttpResponse.json({ message: 'Something went wrong' }, { status: 500 })
+        )
+      );
+
+      const { user } = setup();
+
+      await user.click(screen.getByRole('button', { name: /delete dashboard/i }));
 
       await waitFor(() => {
-        expect(mockPublish).toHaveBeenCalledWith({
-          type: AppEvents.alertError.name,
-          payload: ['Failed to delete dashboard', error],
-        });
+        expect(screen.getByRole('alert')).toHaveTextContent('Something went wrong');
       });
     });
   });
 
-  describe('Loading State', () => {
-    it('should show loading state when deletion is in progress', () => {
-      setup({
-        requestState: {
-          isLoading: true,
-        },
-      });
+  describe('Read-only State', () => {
+    it('should disable delete button when read-only', () => {
+      setup({ readOnly: true });
 
-      const deleteButton = screen.getByRole('button', { name: /deleting/i });
-      expect(deleteButton).toBeDisabled();
-      expect(deleteButton).toHaveTextContent('Deleting...');
+      expect(screen.getByRole('button', { name: /delete dashboard/i })).toBeDisabled();
     });
   });
 

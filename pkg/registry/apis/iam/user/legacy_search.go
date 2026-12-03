@@ -1,168 +1,145 @@
 package user
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"log/slog"
 	"math"
+	"regexp"
+	"slices"
+	"strings"
 
-	"google.golang.org/grpc"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 
+	iamv0 "github.com/grafana/grafana/apps/iam/pkg/apis/iam/v0alpha1"
 	"github.com/grafana/grafana/pkg/apimachinery/identity"
-	"github.com/grafana/grafana/pkg/services/user"
-	res "github.com/grafana/grafana/pkg/storage/unified/resource"
-	"github.com/grafana/grafana/pkg/storage/unified/resourcepb"
-	"github.com/grafana/grafana/pkg/storage/unified/search/builders"
+	"github.com/grafana/grafana/pkg/registry/apis/iam/common"
+	"github.com/grafana/grafana/pkg/services/org"
+	"github.com/grafana/grafana/pkg/services/search/model"
+	"github.com/grafana/grafana/pkg/services/searchusers/sortopts"
+	"github.com/grafana/grafana/pkg/setting"
+	"github.com/grafana/grafana/pkg/util"
 )
 
-const (
-	UserResource      = "users"
-	UserResourceGroup = "iam.grafana.com"
-)
+var _ SearchBackend = (*legacySearchClient)(nil)
 
-var _ resourcepb.ResourceIndexClient = (*UserLegacySearchClient)(nil)
+var wildcardsMatcher = regexp.MustCompile(`[\*\?\\]`)
 
-// UserLegacySearchClient is a client for searching for users in the legacy search engine.
-type UserLegacySearchClient struct {
-	resourcepb.ResourceIndexClient
-	userService user.Service
-	log         *slog.Logger
+type legacySearchClient struct {
+	orgService org.Service
+	tracer     trace.Tracer
+	cfg        *setting.Cfg
 }
 
-// NewUserLegacySearchClient creates a new UserLegacySearchClient.
-func NewUserLegacySearchClient(userService user.Service) *UserLegacySearchClient {
-	return &UserLegacySearchClient{
-		userService: userService,
-		log:         slog.Default().With("logger", "legacy-user-search-client"),
+func NewUserLegacySearchClient(orgService org.Service, tracer trace.Tracer, cfg *setting.Cfg) *legacySearchClient {
+	return &legacySearchClient{
+		orgService: orgService,
+		tracer:     tracer,
+		cfg:        cfg,
 	}
 }
 
-// Search searches for users in the legacy search engine.
-// It only supports exact matching for title, login, or email.
-// FIXME: This implementation only supports a single field query and will be extended in the future.
-func (c *UserLegacySearchClient) Search(ctx context.Context, req *resourcepb.ResourceSearchRequest, _ ...grpc.CallOption) (*resourcepb.ResourceSearchResponse, error) {
+func (c *legacySearchClient) Search(ctx context.Context, req SearchQuery) (*iamv0.GetSearchUsersResponse, error) {
+	ctx, span := c.tracer.Start(ctx, "user.legacysearch")
+	defer span.End()
+
 	signedInUser, err := identity.GetRequester(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	if req.Limit > 100 {
-		req.Limit = 100
+	if req.Limit > common.MaxListLimit {
+		return nil, fmt.Errorf("limit cannot be greater than %d", common.MaxListLimit)
 	}
-	if req.Limit <= 0 {
-		req.Limit = 1
+	if req.Limit < 1 {
+		req.Limit = common.DefaultListLimit
 	}
-
 	if req.Page > math.MaxInt32 || req.Page < 0 {
 		return nil, fmt.Errorf("invalid page number: %d", req.Page)
 	}
-
-	query := &user.SearchUsersQuery{
-		SignedInUser: signedInUser,
-		Limit:        int(req.Limit),
-		Page:         int(req.Page),
+	if req.Page < 1 {
+		req.Page = 1
 	}
 
-	var title, login, email string
-	for _, field := range req.Options.Fields {
-		vals := field.GetValues()
-		if len(vals) != 1 {
-			c.log.Warn("only single value fields are supported for legacy search, using first value", "field", field.Key, "values", vals)
-		}
-		switch field.Key {
-		case res.SEARCH_FIELD_TITLE:
-			title = vals[0]
-		case "fields.login":
-			login = vals[0]
-		case "fields.email":
-			email = vals[0]
-		}
+	query := &org.SearchOrgUsersQuery{
+		OrgID:              signedInUser.GetOrgID(),
+		Limit:              int(req.Limit),
+		Page:               int(req.Page),
+		SortOpts:           legacyUserSortOptions(req.Sort),
+		User:               signedInUser,
+		ExcludeHiddenUsers: true,
+	}
+	if req.Email != nil {
+		query.Query = *req.Email
+	}
+	if req.Login != nil && *req.Login != "" {
+		query.Query = *req.Login
+	}
+	if req.Query != "" {
+		// Preserve legacy matching, which ignores these characters in free-text queries.
+		query.Query = wildcardsMatcher.ReplaceAllString(req.Query, "")
 	}
 
-	if title == "" && login == "" && email == "" {
-		return nil, fmt.Errorf("at least one of title, login, or email must be provided for the query")
-	}
-
-	// The user store's Search method combines these into an OR.
-	// For legacy search we can only supply one.
-	if title != "" {
-		query.Query = title
-	} else if login != "" {
-		query.Query = login
-	} else {
-		query.Query = email
-	}
-
-	columns := getColumns(req.Fields)
-	list := &resourcepb.ResourceSearchResponse{
-		Results: &resourcepb.ResourceTable{
-			Columns: columns,
-		},
-	}
-
-	res, err := c.userService.Search(ctx, query)
+	res, err := c.orgService.SearchOrgUsers(ctx, query)
 	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "user legacy search failed")
 		return nil, err
 	}
 
-	for _, u := range res.Users {
-		cells := createBaseCells(u, req.Fields)
-		list.Results.Rows = append(list.Results.Rows, &resourcepb.ResourceTableRow{
-			Key:   getResourceKey(u, req.Options.Key.Namespace),
-			Cells: cells,
+	result := iamv0.NewGetSearchUsersResponse()
+	result.TotalHits = res.TotalCount
+	result.Hits = make([]iamv0.GetSearchUsersUserHit, 0, len(res.OrgUsers))
+	for _, u := range res.OrgUsers {
+		result.Hits = append(result.Hits, iamv0.GetSearchUsersUserHit{
+			Name:          u.UID,
+			Title:         u.Name,
+			Email:         u.Email,
+			Login:         u.Login,
+			Role:          u.Role,
+			LastSeenAt:    u.LastSeenAt.Unix(),
+			LastSeenAtAge: util.GetAgeString(u.LastSeenAt),
+			Disabled:      u.IsDisabled,
+			InternalId:    u.UserID,
+			Created:       u.Created.UnixMilli(),
 		})
 	}
-
-	list.TotalHits = res.TotalCount
-	return list, nil
+	return result, nil
 }
 
-func getResourceKey(item *user.UserSearchHitDTO, namespace string) *resourcepb.ResourceKey {
-	return &resourcepb.ResourceKey{
-		Namespace: namespace,
-		Group:     UserResourceGroup,
-		Resource:  UserResource,
-		Name:      item.UID,
+// UserSortFieldMapping maps user-search sort fields to legacy SQL sort keys.
+func UserSortFieldMapping() map[string]string {
+	return map[string]string{
+		"lastSeenAt": "lastSeenAtAge",
+		"title":      "name",
+		"login":      "login",
+		"email":      "email",
 	}
 }
 
-func getColumns(fields []string) []*resourcepb.ResourceTableColumnDefinition {
-	columns := defaultColumns()
-	for _, field := range fields {
-		switch field {
-		case "email":
-			columns = append(columns, builders.UserTableColumnDefinitions[builders.USER_EMAIL])
-		case "login":
-			columns = append(columns, builders.UserTableColumnDefinitions[builders.USER_LOGIN])
+func legacyUserSortOptions(sortBy []string) []model.SortOption {
+	mapping := UserSortFieldMapping()
+	opts := []model.SortOption{}
+	for _, field := range sortBy {
+		direction := "asc"
+		if strings.HasPrefix(field, "-") {
+			field = field[1:]
+			direction = "desc"
+		}
+		field = strings.TrimPrefix(field, "fields.")
+		if mapped, ok := mapping[field]; ok {
+			field = mapped
+		}
+		if opt, ok := sortopts.SortOptionsByQueryParam[field+"-"+direction]; ok {
+			opts = append(opts, opt)
 		}
 	}
-	return columns
-}
-
-func createBaseCells(u *user.UserSearchHitDTO, fields []string) [][]byte {
-	cells := createDefaultCells(u)
-	for _, field := range fields {
-		switch field {
-		case "email":
-			cells = append(cells, []byte(u.Email))
-		case "login":
-			cells = append(cells, []byte(u.Login))
+	slices.SortFunc(opts, func(a, b model.SortOption) int {
+		if order := cmp.Compare(a.Index, b.Index); order != 0 {
+			return order
 		}
-	}
-	return cells
-}
-
-func createDefaultCells(u *user.UserSearchHitDTO) [][]byte {
-	return [][]byte{
-		[]byte(u.UID),
-		[]byte(u.Name),
-	}
-}
-
-func defaultColumns() []*resourcepb.ResourceTableColumnDefinition {
-	searchFields := res.StandardSearchFields()
-	return []*resourcepb.ResourceTableColumnDefinition{
-		searchFields.Field(res.SEARCH_FIELD_NAME),
-		searchFields.Field(res.SEARCH_FIELD_TITLE),
-	}
+		return cmp.Compare(a.Name, b.Name)
+	})
+	return opts
 }

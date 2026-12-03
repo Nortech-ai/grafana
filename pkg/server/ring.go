@@ -17,13 +17,13 @@ import (
 	"github.com/grafana/grafana/pkg/storage/unified/resource"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/health/grpc_health_v1"
 )
-
-var metricsPrefix = resource.RingName + "_"
 
 func (ms *ModuleServer) initSearchServerRing() (services.Service, error) {
 	if !ms.cfg.EnableSharding {
@@ -32,11 +32,13 @@ func (ms *ModuleServer) initSearchServerRing() (services.Service, error) {
 
 	tracer := otel.Tracer(resource.RingKey)
 	logger := log.New(resource.RingKey)
-	reg := prometheus.WrapRegistererWithPrefix(metricsPrefix, ms.registerer)
 
 	grpcclientcfg := &grpcclient.Config{}
 	flagext.DefaultValues(grpcclientcfg)
-	pool := newClientPool(*grpcclientcfg, logger, reg, ms.cfg, ms.features, tracer)
+	pool := newClientPool(*grpcclientcfg, logger, ms.registerer, ms.cfg, ms.features, tracer)
+
+	// Only for dskit ring and KV metrics, whose names we don't choose. The pool metrics have full names.
+	reg := prometheus.WrapRegistererWithPrefix("grafana_search_server_ring_", ms.registerer)
 
 	ringStore, err := kv.NewClient(
 		ms.MemberlistKVConfig,
@@ -63,6 +65,10 @@ func (ms *ModuleServer) initSearchServerRing() (services.Service, error) {
 
 	startFn := func(ctx context.Context) error {
 		err = searchServerRing.StartAsync(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to start the ring: %s", err)
+		}
+		err = searchServerRing.AwaitRunning(ctx)
 		if err != nil {
 			return fmt.Errorf("failed to start the ring: %s", err)
 		}
@@ -103,21 +109,27 @@ func newClientPool(clientCfg grpcclient.Config, log log.Logger, reg prometheus.R
 		HealthCheckTimeout: 10 * time.Second,
 	}
 	clientsCount := promauto.With(reg).NewGauge(prometheus.GaugeOpts{
-		Name: "resource_server_clients",
+		Name: "grafana_search_server_ring_resource_server_clients",
 		Help: "The current number of resource server clients in the pool.",
 	})
 	factoryRequestDuration := promauto.With(reg).NewHistogramVec(prometheus.HistogramOpts{
-		Name:    "resource_server_client_request_duration_seconds",
+		Name:    "grafana_search_server_ring_resource_server_client_request_duration_seconds",
 		Help:    "Time spent executing requests to resource server.",
 		Buckets: prometheus.ExponentialBuckets(0.008, 4, 7),
 	}, []string{"operation", "status_code"})
 
 	factory := ringclient.PoolInstFunc(func(inst ring.InstanceDesc) (ringclient.PoolClient, error) {
+		// No retry interceptor here: retrying the same pod uses up the request's time
+		// budget before the distributor can fail over to another replica.
 		unaryInterceptors, streamInterceptors := grpcclient.Instrument(factoryRequestDuration)
+
 		opts, err := clientCfg.DialOption(unaryInterceptors, streamInterceptors, nil)
 		if err != nil {
 			return nil, err
 		}
+
+		opts = append(opts, grpc.WithStatsHandler(otelgrpc.NewClientHandler()))
+		opts = append(opts, connectionBackoffOptions())
 
 		conn, err := grpc.NewClient(inst.Addr, opts...)
 		if err != nil {
@@ -134,4 +146,18 @@ func newClientPool(clientCfg grpcclient.Config, log log.Logger, reg prometheus.R
 	})
 
 	return ringclient.NewPool(resource.RingName, poolCfg, nil, factory, clientsCount, log)
+}
+
+// connectionBackoffOptions configures connection backoff parameters for faster recovery from
+// transient connection failures (e.g., during pod restarts).
+func connectionBackoffOptions() grpc.DialOption {
+	return grpc.WithConnectParams(grpc.ConnectParams{
+		Backoff: backoff.Config{
+			BaseDelay:  100 * time.Millisecond,
+			Multiplier: 1.6,
+			Jitter:     0.2,
+			MaxDelay:   10 * time.Second,
+		},
+		MinConnectTimeout: 5 * time.Second,
+	})
 }

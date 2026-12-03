@@ -1,20 +1,25 @@
 package definitions
 
 import (
-	"github.com/prometheus/alertmanager/config"
+	"github.com/prometheus/alertmanager/config/common"
 )
 
 // swagger:route GET /v1/provisioning/policies provisioning stable RouteGetPolicyTree
 //
 // Get the notification policy tree.
 //
+// Deprecated: true
+//
 //     Responses:
 //       200: Route
 //         description: The currently active notification routing tree
+//       403: ForbiddenError
 
 // swagger:route PUT /v1/provisioning/policies provisioning stable RoutePutPolicyTree
 //
 // Sets the notification policy tree.
+//
+// Deprecated: true
 //
 //     Consumes:
 //     - application/json
@@ -22,16 +27,22 @@ import (
 //     Responses:
 //       202: Ack
 //       400: ValidationError
+//       403: ForbiddenError
+//       409: PublicError
 
 // swagger:route DELETE /v1/provisioning/policies provisioning stable RouteResetPolicyTree
 //
 // Clears the notification policy tree.
+//
+// Deprecated: true
 //
 //     Consumes:
 //     - application/json
 //
 //     Responses:
 //       202: Ack
+//       403: ForbiddenError
+//       409: PublicError
 
 // swagger:route GET /v1/provisioning/policies/export provisioning stable RouteGetPolicyTreeExport
 //
@@ -46,6 +57,7 @@ import (
 //
 //     Responses:
 //       200: AlertingFileExport
+//       403: ForbiddenError
 //       404: NotFound
 
 // swagger:parameters RoutePutPolicyTree
@@ -76,8 +88,8 @@ type RouteExport struct {
 	// Deprecated. Remove before v1.0 release.
 	Match map[string]string `yaml:"match,omitempty" json:"match,omitempty"`
 	// Deprecated. Remove before v1.0 release.
-	MatchRE             config.MatchRegexps `yaml:"match_re,omitempty" json:"match_re,omitempty"`
-	Matchers            config.Matchers     `yaml:"matchers,omitempty" json:"matchers,omitempty"`
+	MatchRE             common.MatchRegexps `yaml:"match_re,omitempty" json:"match_re,omitempty"`
+	Matchers            common.Matchers     `yaml:"matchers,omitempty" json:"matchers,omitempty"`
 	ObjectMatchers      ObjectMatchers      `yaml:"object_matchers,omitempty" json:"object_matchers,omitempty"`
 	ObjectMatchersSlice []*MatcherExport    `yaml:"-" json:"-" hcl:"matcher,block"`
 	MuteTimeIntervals   *[]string           `yaml:"mute_time_intervals,omitempty" json:"mute_time_intervals,omitempty" hcl:"mute_timings"`

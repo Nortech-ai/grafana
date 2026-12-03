@@ -1,30 +1,44 @@
 package teamapi
 
 import (
+	"github.com/open-feature/go-sdk/openfeature"
+
 	"github.com/grafana/grafana/pkg/api/routing"
 	"github.com/grafana/grafana/pkg/infra/log"
 	"github.com/grafana/grafana/pkg/middleware/requestmeta"
+	iamapi "github.com/grafana/grafana/pkg/registry/apis/iam"
 	"github.com/grafana/grafana/pkg/services/accesscontrol"
+	"github.com/grafana/grafana/pkg/services/apiserver"
 	"github.com/grafana/grafana/pkg/services/dashboards"
 	"github.com/grafana/grafana/pkg/services/featuremgmt"
 	"github.com/grafana/grafana/pkg/services/licensing"
 	pref "github.com/grafana/grafana/pkg/services/preference"
+	"github.com/grafana/grafana/pkg/services/preference/prefapi"
 	"github.com/grafana/grafana/pkg/services/team"
 	"github.com/grafana/grafana/pkg/services/user"
 	"github.com/grafana/grafana/pkg/setting"
+	"github.com/grafana/grafana/pkg/storage/unified/resource"
+	"github.com/grafana/grafana/pkg/storage/unified/resourcepb"
 )
 
 type TeamAPI struct {
 	teamService            team.Service
 	ac                     accesscontrol.Service
 	teamPermissionsService accesscontrol.TeamPermissionsService
-	userService            user.Service
-	license                licensing.Licensing
-	cfg                    *setting.Cfg
-	preferenceService      pref.Service
-	ds                     dashboards.DashboardService
-	logger                 log.Logger
-	features               featuremgmt.FeatureToggles
+	// FIXME: it's a legacy functionality and we should move to api calls in the future.
+	// https://github.com/grafana/identity-access-team/issues/1922
+	userService          user.Service
+	license              licensing.Licensing
+	cfg                  *setting.Cfg
+	preferenceService    pref.Service
+	preferenceK8sHandler *prefapi.K8sHandler
+	ds                   dashboards.DashboardService
+	logger               log.Logger
+	features             featuremgmt.FeatureToggles
+	iamFeatures          iamapi.Features
+	openFeatureClient    *openfeature.Client
+	teamClientFactory    teamClientFactory
+	folderSearcher       resourcepb.ResourceIndexClient
 }
 
 func ProvideTeamAPI(
@@ -37,8 +51,12 @@ func ProvideTeamAPI(
 	license licensing.Licensing,
 	cfg *setting.Cfg,
 	preferenceService pref.Service,
+	preferenceK8sHandler *prefapi.K8sHandler,
 	ds dashboards.DashboardService,
 	features featuremgmt.FeatureToggles,
+	resourceClient resource.ResourceClient,
+	clientConfigProvider apiserver.DirectRestConfigProvider,
+	iamFeatures iamapi.Features,
 ) *TeamAPI {
 	tapi := &TeamAPI{
 		teamService:            teamService,
@@ -48,13 +66,22 @@ func ProvideTeamAPI(
 		license:                license,
 		cfg:                    cfg,
 		preferenceService:      preferenceService,
+		preferenceK8sHandler:   preferenceK8sHandler,
 		ds:                     ds,
 		logger:                 log.New("team-api"),
 		features:               features,
+		iamFeatures:            iamFeatures,
+		openFeatureClient:      openfeature.NewDefaultClient(),
+		teamClientFactory:      &directRestConfigClientFactory{clientConfigProvider: clientConfigProvider},
+		folderSearcher:         resourceClient,
 	}
 
 	tapi.registerRoutes(routeRegister, acEvaluator)
 	return tapi
+}
+
+func (tapi *TeamAPI) usersAPIEnabled() bool {
+	return tapi.iamFeatures.UsersAPI
 }
 
 func (tapi *TeamAPI) registerRoutes(router routing.RouteRegister, ac accesscontrol.AccessControl) {

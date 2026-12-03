@@ -1,14 +1,16 @@
 import { useMemo } from 'react';
 import { useLocation } from 'react-router-dom-v5-compat';
 
-import { GrafanaPlugin, NavModelItem, PluginIncludeType, PluginType } from '@grafana/data';
+import { type GrafanaPlugin, type NavModelItem, PluginIncludeType, PluginType } from '@grafana/data';
 import { t } from '@grafana/i18n';
 import { config } from '@grafana/runtime';
+import { useFlagDatasourceConnectionsTab } from '@grafana/runtime/internal';
 import { contextSrv } from 'app/core/services/context_srv';
 import { AccessControlAction } from 'app/types/accessControl';
 
+import { ASSISTANT_PLUGIN_ID } from '../components/AssistantOverview/constants';
 import { usePluginConfig } from '../hooks/usePluginConfig';
-import { CatalogPlugin, PluginTabIds, PluginTabLabels } from '../types';
+import { type CatalogPlugin, PluginTabIds, PluginTabLabels } from '../types';
 
 type ReturnType = {
   error: Error | undefined;
@@ -18,9 +20,9 @@ type ReturnType = {
 };
 
 function getCurrentPageId(
-  pageId: PluginTabIds | undefined,
   isNarrowScreen: boolean | undefined,
-  defaultTab: string
+  defaultTab: string,
+  pageId?: PluginTabIds | string | null
 ): PluginTabIds | string {
   if (!isNarrowScreen && pageId === PluginTabIds.PLUGINDETAILS) {
     return defaultTab;
@@ -30,15 +32,16 @@ function getCurrentPageId(
 
 export const usePluginDetailsTabs = (
   plugin?: CatalogPlugin,
-  pageId?: PluginTabIds,
+  pageId?: PluginTabIds | string | null,
   isNarrowScreen?: boolean
 ): ReturnType => {
   const { loading, error, value: pluginConfig } = usePluginConfig(plugin);
   const { pathname } = useLocation();
   const defaultTab = useDefaultPage(plugin, pluginConfig);
   const isPublished = Boolean(plugin?.isPublished);
+  const isDatasourceConnectionsTabEnabled = useFlagDatasourceConnectionsTab();
 
-  const currentPageId = getCurrentPageId(pageId, isNarrowScreen, defaultTab);
+  const currentPageId = getCurrentPageId(isNarrowScreen, defaultTab, pageId);
 
   const navModelChildren = useMemo(() => {
     const canConfigurePlugins = plugin && contextSrv.hasPermissionInMetadata(AccessControlAction.PluginsWrite, plugin);
@@ -100,10 +103,7 @@ export const usePluginDetailsTabs = (
       });
     }
 
-    if (
-      config.featureToggles.panelTitleSearch &&
-      (pluginConfig.meta.type === PluginType.panel || pluginConfig.meta.type === PluginType.datasource)
-    ) {
+    if (pluginConfig.meta?.type === PluginType.panel || pluginConfig.meta?.type === PluginType.datasource) {
       navModelChildren.push({
         text: PluginTabLabels.USAGE,
         icon: 'list-ul',
@@ -113,7 +113,7 @@ export const usePluginDetailsTabs = (
       });
     }
 
-    if (config.featureToggles.datasourceConnectionsTab && plugin?.type === PluginType.datasource) {
+    if (isDatasourceConnectionsTabEnabled && plugin?.type === PluginType.datasource) {
       navModelChildren.push({
         text: PluginTabLabels.DATASOURCE_CONNECTIONS,
         icon: 'database',
@@ -152,7 +152,16 @@ export const usePluginDetailsTabs = (
     }
 
     return navModelChildren;
-  }, [plugin, pluginConfig, pathname, isPublished, currentPageId, isNarrowScreen, loading]);
+  }, [
+    plugin,
+    pluginConfig,
+    pathname,
+    isPublished,
+    currentPageId,
+    isNarrowScreen,
+    loading,
+    isDatasourceConnectionsTabEnabled,
+  ]);
 
   const navModel: NavModelItem = {
     text: plugin?.name ?? '',
@@ -180,6 +189,10 @@ export const usePluginDetailsTabs = (
 
 function useDefaultPage(plugin: CatalogPlugin | undefined, pluginConfig: GrafanaPlugin | undefined | null) {
   if (!plugin || !pluginConfig) {
+    return PluginTabIds.OVERVIEW;
+  }
+
+  if (plugin.id === ASSISTANT_PLUGIN_ID) {
     return PluginTabIds.OVERVIEW;
   }
 

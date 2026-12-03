@@ -1,36 +1,31 @@
-import { t } from '@grafana/i18n';
-import { RepositoryView } from 'app/api/clients/provisioning/v0alpha1';
+import { type RepositoryView } from 'app/api/clients/provisioning/v0alpha1';
 
-export function getDefaultWorkflow(config?: RepositoryView, loadedFromRef?: string) {
-  if (loadedFromRef && loadedFromRef !== config?.branch) {
-    return 'write'; // use write when the value targets an explicit ref
-  }
-  return config?.workflows?.[0];
+import { isBranchTemplateEnforced } from '../utils/branchName';
+
+import { generateNewBranchName } from './utils/newBranchName';
+
+export function getCanPushToConfiguredBranch(repository?: RepositoryView) {
+  return repository?.workflows?.includes('write') ?? false;
 }
 
-export function getWorkflowOptions(config?: RepositoryView) {
-  if (!config) {
-    return [];
+export function getDefaultRef(
+  repository: RepositoryView | undefined,
+  branchPrefix: string,
+  loadedFromRef?: string
+): string {
+  const canBranch = repository?.workflows?.includes('branch') ?? false;
+  // An enforced name template only ever names a new branch, so start on one; useBranchTemplate
+  // replaces this placeholder with the rendered template. It wins over an explicit preview ref.
+  if (isBranchTemplateEnforced(repository)) {
+    return generateNewBranchName(branchPrefix);
   }
-
-  if (config.type === 'local') {
-    return [{ label: `Save`, value: 'write' }];
+  // Opened from a branch preview: keep saving to that branch.
+  if (canBranch && loadedFromRef && loadedFromRef !== repository?.branch) {
+    return loadedFromRef;
   }
-
-  // Return the workflows in the configured order
-  return config.workflows.map((value) => {
-    switch (value) {
-      case 'write':
-        return {
-          label: t('provisioning.workflow-options-label.push-to-existing-branch', 'Push to an existing branch'),
-          value,
-        };
-      case 'branch':
-        return {
-          label: t('provisioning.workflow-options-label.push-to-a-new-branch', 'Push to a new branch'),
-          value,
-        };
-    }
-    return { label: value, value };
-  });
+  // The repository lists its preferred workflow first; branch-first repositories start on a new branch.
+  if (repository?.workflows?.[0] === 'branch') {
+    return generateNewBranchName(branchPrefix);
+  }
+  return repository?.branch ?? '';
 }

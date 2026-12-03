@@ -1,12 +1,13 @@
-import { ReplaySubject } from 'rxjs';
+import { type ReplaySubject } from 'rxjs';
 
-import { PluginExtensionAddedComponentConfig } from '@grafana/data';
+import { type AppPluginConfig, type PluginExtensionAddedComponentConfig } from '@grafana/data';
 
 import * as errors from '../errors';
-import { isGrafanaDevMode, wrapWithPluginContext } from '../utils';
+import { isGrafanaDevMode } from '../isGrafanaDevMode';
+import { wrapWithPluginContext } from '../utils';
 import { isAddedComponentMetaInfoMissing } from '../validators';
 
-import { PluginExtensionConfigs, Registry, RegistryType } from './Registry';
+import { type PluginExtensionConfigs, Registry, type RegistryType } from './Registry';
 
 const logPrefix = 'Could not register component extension. Reason:';
 
@@ -22,19 +23,20 @@ export class AddedComponentsRegistry extends Registry<
   PluginExtensionAddedComponentConfig
 > {
   constructor(
+    apps: AppPluginConfig[],
     options: {
       registrySubject?: ReplaySubject<RegistryType<AddedComponentRegistryItem[]>>;
       initialState?: RegistryType<AddedComponentRegistryItem[]>;
     } = {}
   ) {
-    super(options);
+    super(apps, options);
   }
 
   mapToRegistry(
     registry: RegistryType<AddedComponentRegistryItem[]>,
     item: PluginExtensionConfigs<PluginExtensionAddedComponentConfig>
   ): RegistryType<AddedComponentRegistryItem[]> {
-    const { pluginId, configs } = item;
+    const { pluginId, configs, pluginMeta } = item;
 
     for (const config of configs) {
       const configLog = this.logger.child({
@@ -51,7 +53,7 @@ export class AddedComponentsRegistry extends Registry<
       if (
         pluginId !== 'grafana' &&
         isGrafanaDevMode() &&
-        isAddedComponentMetaInfoMissing(pluginId, config, configLog)
+        isAddedComponentMetaInfoMissing(pluginId, config, configLog, this.apps)
       ) {
         continue;
       }
@@ -67,6 +69,7 @@ export class AddedComponentsRegistry extends Registry<
             extensionTitle: config.title,
             Component: config.component,
             log: pointIdLog,
+            pluginMeta,
           }),
           description: config.description,
           title: config.title,
@@ -85,7 +88,7 @@ export class AddedComponentsRegistry extends Registry<
 
   // Returns a read-only version of the registry.
   readOnly() {
-    return new AddedComponentsRegistry({
+    return new AddedComponentsRegistry(this.apps, {
       registrySubject: this.registrySubject,
     });
   }

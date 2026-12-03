@@ -2,9 +2,16 @@ package pluginconfig
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/open-feature/go-sdk/openfeature"
+	"github.com/open-feature/go-sdk/openfeature/memprovider"
+	oftesting "github.com/open-feature/go-sdk/openfeature/testing"
 	"gopkg.in/ini.v1"
 
 	"github.com/stretchr/testify/assert"
@@ -14,14 +21,99 @@ import (
 
 	"github.com/grafana/grafana/pkg/plugins"
 	"github.com/grafana/grafana/pkg/plugins/auth"
+	v3 "github.com/grafana/grafana/pkg/plugins/backendplugin/v3"
 	"github.com/grafana/grafana/pkg/plugins/config"
 	"github.com/grafana/grafana/pkg/plugins/envvars"
 	"github.com/grafana/grafana/pkg/plugins/manager/pluginfakes"
 	"github.com/grafana/grafana/pkg/services/featuremgmt"
+	"github.com/grafana/grafana/pkg/services/pluginsintegration/marketplacelicensing"
+	"github.com/grafana/grafana/pkg/services/pluginsintegration/pluginauth"
 	"github.com/grafana/grafana/pkg/setting"
 )
 
+// fakeMarketplaceLicensing supplies controllable marketplace licensing data for tests.
+type fakeMarketplaceLicensing struct {
+	appURL       string
+	token        string
+	prepareErr   error
+	prepareCalls int
+	preparedWith string
+}
+
+// newTestMarketplaceLicensing returns a fake marketplace environment with appURL.
+func newTestMarketplaceLicensing(appURL string) *fakeMarketplaceLicensing {
+	return &fakeMarketplaceLicensing{appURL: appURL}
+}
+
+// AppURL returns the fake application's URL.
+func (e *fakeMarketplaceLicensing) AppURL() string {
+	return e.appURL
+}
+
+// LicenseToken records the plugin ID and returns the configured token or error.
+func (e *fakeMarketplaceLicensing) LicenseToken(_ context.Context, pluginID string) (string, error) {
+	e.prepareCalls++
+	e.preparedWith = pluginID
+	return e.token, e.prepareErr
+}
+
+var _ marketplacelicensing.Licensing = (*fakeMarketplaceLicensing)(nil)
+
+// contextCheckingMarketplaceLicensing records the context error seen by LicenseToken.
+type contextCheckingMarketplaceLicensing struct {
+	*fakeMarketplaceLicensing
+	ctxErr error
+}
+
+func (e *contextCheckingMarketplaceLicensing) LicenseToken(ctx context.Context, pluginID string) (string, error) {
+	e.ctxErr = ctx.Err()
+	return e.fakeMarketplaceLicensing.LicenseToken(ctx, pluginID)
+}
+
+var flagProvider = oftesting.NewTestProvider()
+
+func TestMain(m *testing.M) {
+	if err := openfeature.SetProviderAndWait(flagProvider); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
+
+var (
+	marketplaceLicensingOn  = map[string]bool{featuremgmt.FlagPluginsMarketplaceLicensing: true}
+	marketplaceLicensingOff = map[string]bool{featuremgmt.FlagPluginsMarketplaceLicensing: false}
+)
+
+// setOpenFeatureFlags scopes flags to t and returns a context carrying them, for evaluations on other
+// goroutines. Flags that are not in the map fail to evaluate.
+func setOpenFeatureFlags(t *testing.T, flags map[string]bool) context.Context {
+	t.Helper()
+	inMemory := make(map[string]memprovider.InMemoryFlag, len(flags))
+	for key, enabled := range flags {
+		inMemory[key] = setting.NewInMemoryFlag(key, enabled)
+	}
+	return flagProvider.UsingFlags(t, inMemory)
+}
+
+// stackTargetedFlag returns a flag that is enabled only for evaluations targeting targetingKey.
+func stackTargetedFlag(key, targetingKey string) memprovider.InMemoryFlag {
+	evaluate := func(_ memprovider.InMemoryFlag, evalCtx openfeature.FlattenedContext) (any, openfeature.ProviderResolutionDetail) {
+		if evalCtx[openfeature.TargetingKey] == targetingKey {
+			return true, openfeature.ProviderResolutionDetail{Reason: openfeature.TargetingMatchReason, Variant: "on"}
+		}
+		return false, openfeature.ProviderResolutionDetail{Reason: openfeature.DefaultReason, Variant: "off"}
+	}
+	return memprovider.InMemoryFlag{
+		Key:              key,
+		State:            memprovider.Enabled,
+		DefaultVariant:   "off",
+		Variants:         map[string]any{"on": true, "off": false},
+		ContextEvaluator: &evaluate,
+	}
+}
+
 func TestPluginEnvVarsProvider_PluginEnvVars(t *testing.T) {
+	ctx := setOpenFeatureFlags(t, marketplaceLicensingOff)
 	t.Run("backend datasource with license", func(t *testing.T) {
 		p := &plugins.Plugin{
 			JSONData: plugins.JSONData{
@@ -46,8 +138,8 @@ func TestPluginEnvVarsProvider_PluginEnvVars(t *testing.T) {
 			Features:             featuremgmt.WithFeatures(),
 		}
 
-		provider := NewEnvVarsProvider(cfg, licensing, &fakeSSOSettingsProvider{})
-		envVars := provider.PluginEnvVars(context.Background(), p)
+		provider := NewEnvVarsProvider(cfg, licensing, &fakeSSOSettingsProvider{}, newTestMarketplaceLicensing(""))
+		envVars := provider.PluginEnvVars(ctx, p)
 		assert.Len(t, envVars, 6)
 		assert.Equal(t, "GF_VERSION=", envVars[0])
 		assert.Equal(t, "GF_EDITION=test", envVars[1])
@@ -58,7 +150,410 @@ func TestPluginEnvVarsProvider_PluginEnvVars(t *testing.T) {
 	})
 }
 
+func TestPluginEnvVarsProvider_insecureSkipAuthentication(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		devMode bool
+		want    bool
+	}{
+		{name: "passed on in development mode", devMode: true, want: true},
+		{name: "dropped outside development mode", devMode: false, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &PluginInstanceCfg{
+				PluginSettings: map[string]map[string]string{
+					"test": {"insecure_skip_authentication": "true", "custom_env_var": "customVal"},
+				},
+				DevMode:  tc.devMode,
+				Features: featuremgmt.WithFeatures(),
+			}
+			provider := NewEnvVarsProvider(cfg, nil, &fakeSSOSettingsProvider{}, newTestMarketplaceLicensing(""))
+			envVars := provider.pluginSettingsEnvVars("test")
+			assert.Contains(t, envVars, "GF_PLUGIN_CUSTOM_ENV_VAR=customVal")
+			if tc.want {
+				assert.Contains(t, envVars, "GF_PLUGIN_INSECURE_SKIP_AUTHENTICATION=true")
+			} else {
+				assert.NotContains(t, envVars, "GF_PLUGIN_INSECURE_SKIP_AUTHENTICATION=true")
+			}
+		})
+	}
+}
+
+func TestPluginEnvVarsProvider_signingKeysEnvVars(t *testing.T) {
+	ctx := setOpenFeatureFlags(t, marketplaceLicensingOff)
+	jwks, err := v3.LocalSigningKeys()
+	require.NoError(t, err)
+	want := v3.EnvVarSigningKeys + "=" + jwks
+
+	envVars := func(localTokens bool) []string {
+		cfg := &PluginInstanceCfg{LocalPluginTokens: localTokens, Features: featuremgmt.WithFeatures()}
+		provider := NewEnvVarsProvider(cfg, nil, &fakeSSOSettingsProvider{}, newTestMarketplaceLicensing(""))
+		return provider.PluginEnvVars(ctx, &plugins.Plugin{JSONData: plugins.JSONData{ID: "test"}})
+	}
+
+	assert.Contains(t, envVars(true), want, "passed on when Grafana signs tokens itself")
+	assert.NotContains(t, envVars(false), want, "not passed on with a token exchange or real signing keys")
+}
+
+func TestPluginEnvVarsProvider_apiAccessEnvVars(t *testing.T) {
+	ctx := setOpenFeatureFlags(t, marketplaceLicensingOff)
+	envVars := func(localTokens bool, plugin *plugins.Plugin) []string {
+		cfg := &PluginInstanceCfg{LocalPluginTokens: localTokens, GrafanaAppURL: "http://localhost:3000/", Features: featuremgmt.WithFeatures()}
+		// As ProvidePluginInstanceConfig sets it: only when Grafana signs tokens itself.
+		if localTokens {
+			cfg.LocalAPIURL = "http://localhost:3000"
+		}
+		provider := NewEnvVarsProvider(cfg, nil, &fakeSSOSettingsProvider{}, newTestMarketplaceLicensing(""))
+		return provider.PluginEnvVars(ctx, plugin)
+	}
+	// An app plugin's files, with an app-sdk manifest.
+	pluginDir := t.TempDir()
+	manifest := `{"apiVersion":"apps.grafana.app/v1alpha2","kind":"AppManifest","metadata":{"name":"example"},
+		"spec":{"appName":"example-app","group":"example.ext.grafana.app","versions":[],
+		"extraPermissions":{"accessKinds":[{"group":"dashboard.grafana.app","resource":"dashboards","actions":["list"]}]}}}`
+	require.NoError(t, os.WriteFile(filepath.Join(pluginDir, "app-sdk-manifest.json"), []byte(manifest), 0o600))
+	app := func(skipHostEnvVars bool) *plugins.Plugin {
+		return &plugins.Plugin{JSONData: plugins.JSONData{ID: "example-app", Type: plugins.TypeApp}, SkipHostEnvVars: skipHostEnvVars, FS: plugins.NewLocalFS(pluginDir)}
+	}
+	hasAPIAccess := func(env []string) bool {
+		return slices.ContainsFunc(env, func(v string) bool { return strings.HasPrefix(v, "API_ACCESS_") })
+	}
+	capToken := v3.LocalAccessPolicyTokenFromEnv
+
+	t.Run("passed to app plugins when Grafana signs tokens itself", func(t *testing.T) {
+		env := envVars(true, app(false))
+		assert.Contains(t, env, "API_ACCESS_ROUTER_URL=http://localhost:3000")
+		assert.Contains(t, env, "API_ACCESS_TOKEN_EXCHANGE_URL=http://localhost:3000"+pluginauth.TokenExchangePath)
+		pluginID, _, ok := v3.LookupLocalAccessPolicyToken(capToken(env))
+		require.True(t, ok)
+		assert.Equal(t, "example-app", pluginID)
+	})
+	t.Run("prefers this process on loopback", func(t *testing.T) {
+		cfg := &PluginInstanceCfg{LocalPluginTokens: true, LocalAPIURL: "http://127.0.0.1:3000", GrafanaAppURL: "https://grafana.example.com/", Features: featuremgmt.WithFeatures()}
+		provider := NewEnvVarsProvider(cfg, nil, &fakeSSOSettingsProvider{}, newTestMarketplaceLicensing(""))
+		env := provider.PluginEnvVars(ctx, app(false))
+		assert.Contains(t, env, "API_ACCESS_ROUTER_URL=http://127.0.0.1:3000")
+		assert.Contains(t, env, "API_ACCESS_TOKEN_EXCHANGE_URL=http://127.0.0.1:3000"+pluginauth.TokenExchangePath)
+	})
+	t.Run("does not fall back to the public URL", func(t *testing.T) {
+		cfg := &PluginInstanceCfg{LocalPluginTokens: true, GrafanaAppURL: "https://load-balancer.example.com/", Features: featuremgmt.WithFeatures()}
+		provider := NewEnvVarsProvider(cfg, nil, &fakeSSOSettingsProvider{}, newTestMarketplaceLicensing(""))
+		require.False(t, hasAPIAccess(provider.PluginEnvVars(ctx, app(false))))
+	})
+	t.Run("preserves override and joins exchange path", func(t *testing.T) {
+		cfg := &PluginInstanceCfg{LocalPluginTokens: true, LocalAPIURL: "https://grafana.internal:8443/grafana/", Features: featuremgmt.WithFeatures()}
+		provider := NewEnvVarsProvider(cfg, nil, &fakeSSOSettingsProvider{}, newTestMarketplaceLicensing(""))
+		env := provider.PluginEnvVars(ctx, app(false))
+		require.Contains(t, env, "API_ACCESS_ROUTER_URL=https://grafana.internal:8443/grafana")
+		require.Contains(t, env, "API_ACCESS_TOKEN_EXCHANGE_URL=https://grafana.internal:8443/grafana"+pluginauth.TokenExchangePath)
+	})
+	t.Run("binds the started plugin's own manifest to its token", func(t *testing.T) {
+		pluginID, manifest, ok := v3.LookupLocalAccessPolicyToken(capToken(envVars(true, app(false))))
+		require.True(t, ok)
+		require.Equal(t, "example-app", pluginID)
+		require.Equal(t, "example.ext.grafana.app", manifest.Group)
+		require.Equal(t, "dashboards", manifest.ExtraPermissions.AccessKinds[0].Resource)
+	})
+	t.Run("not passed to app plugins without a manifest", func(t *testing.T) {
+		// A token on behalf of its caller would still carry the caller's org role.
+		empty := app(false)
+		empty.FS = plugins.NewLocalFS(t.TempDir())
+		assert.False(t, hasAPIAccess(envVars(true, empty)))
+
+		invalid := app(false)
+		invalidDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(invalidDir, "app-sdk-manifest.json"), []byte(`{`), 0o600))
+		invalid.FS = plugins.NewLocalFS(invalidDir)
+		assert.False(t, hasAPIAccess(envVars(true, invalid)))
+
+		noFiles := app(false)
+		noFiles.FS = nil
+		assert.False(t, hasAPIAccess(envVars(true, noFiles)))
+	})
+	t.Run("each process start gets its own access policy token", func(t *testing.T) {
+		assert.NotEqual(t, capToken(envVars(true, app(false))), capToken(envVars(true, app(false))))
+	})
+	t.Run("not passed on with a token exchange or real signing keys", func(t *testing.T) {
+		assert.False(t, hasAPIAccess(envVars(false, app(false))))
+	})
+	t.Run("not passed to other plugins", func(t *testing.T) {
+		assert.False(t, hasAPIAccess(envVars(true, &plugins.Plugin{JSONData: plugins.JSONData{ID: "example-datasource", Type: plugins.TypeDataSource}})))
+	})
+	t.Run("host basic-auth credentials don't block local API access", func(t *testing.T) {
+		// The app SDK prefers token exchange over basic auth, so Grafana's
+		// credentials work alongside forwarded ones.
+		t.Setenv("API_ACCESS_USERNAME", "admin")
+		t.Setenv("API_ACCESS_PASSWORD", "admin")
+		assert.NotEmpty(t, capToken(envVars(true, app(false))))
+	})
+	t.Run("host API access takes precedence", func(t *testing.T) {
+		t.Setenv("API_ACCESS_ROUTER_URL", "https://grafana.example.com")
+		assert.False(t, hasAPIAccess(envVars(true, app(false))), "the host environment is forwarded")
+		assert.NotEmpty(t, capToken(envVars(true, app(true))), "the host environment is not forwarded")
+	})
+}
+
+func TestPluginEnvVarsProvider_marketplaceLicenseEnvVars(t *testing.T) {
+	const grafanaAppURL = "https://grafana.example.com/"
+	marketplaceLicenseDirectory := mustAbs(t, "marketplace-license-test")
+
+	for _, tc := range []struct {
+		name        string
+		flags       map[string]bool
+		directory   string
+		pluginID    string
+		appURL      string
+		license     plugins.Licensing
+		wantLicense string
+		wantAppURL  string
+	}{
+		{
+			name:      "feature disabled",
+			flags:     map[string]bool{featuremgmt.FlagPluginsMarketplaceLicensing: false},
+			directory: marketplaceLicenseDirectory,
+			pluginID:  "acme-widget",
+		},
+		{
+			name:      "feature flag evaluation fails",
+			directory: marketplaceLicenseDirectory,
+			pluginID:  "acme-widget",
+		},
+		{
+			name:     "empty directory",
+			flags:    marketplaceLicensingOn,
+			pluginID: "acme-widget",
+		},
+		{
+			name:      "no licensing",
+			flags:     marketplaceLicensingOn,
+			directory: marketplaceLicenseDirectory,
+			pluginID:  "acme-widget",
+			appURL:    grafanaAppURL,
+		},
+		{
+			name:      "license is not valid",
+			flags:     marketplaceLicensingOn,
+			directory: marketplaceLicenseDirectory,
+			pluginID:  "acme-widget",
+			appURL:    grafanaAppURL,
+			license:   &pluginfakes.FakeLicensingService{},
+		},
+		{
+			name:        "valid license",
+			flags:       marketplaceLicensingOn,
+			directory:   marketplaceLicenseDirectory,
+			pluginID:    "acme-datasource",
+			appURL:      grafanaAppURL,
+			license:     &pluginfakes.FakeLicensingService{ValidLicense: true},
+			wantLicense: filepath.Join(marketplaceLicenseDirectory, "license-acme-datasource.jwt"),
+			wantAppURL:  grafanaAppURL,
+		},
+		{
+			name:        "relative directory becomes absolute",
+			flags:       marketplaceLicensingOn,
+			directory:   "marketplace-licenses",
+			pluginID:    "acme-widget",
+			appURL:      grafanaAppURL,
+			license:     &pluginfakes.FakeLicensingService{ValidLicense: true},
+			wantLicense: filepath.Join(mustAbs(t, "marketplace-licenses"), "license-acme-widget.jwt"),
+			wantAppURL:  grafanaAppURL,
+		},
+		{
+			name:        "safe ID without known suffix",
+			flags:       marketplaceLicensingOn,
+			directory:   marketplaceLicenseDirectory,
+			pluginID:    "acme-widget",
+			appURL:      grafanaAppURL,
+			license:     &pluginfakes.FakeLicensingService{ValidLicense: true},
+			wantLicense: filepath.Join(marketplaceLicenseDirectory, "license-acme-widget.jwt"),
+			wantAppURL:  grafanaAppURL,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := setOpenFeatureFlags(t, tc.flags)
+			provider := NewEnvVarsProvider(&PluginInstanceCfg{
+				MarketplaceLicenseDirectory: tc.directory,
+				GrafanaAppURL:               tc.appURL,
+			}, tc.license, &fakeSSOSettingsProvider{}, newTestMarketplaceLicensing(tc.appURL))
+
+			envVars := provider.PluginEnvVars(ctx, &plugins.Plugin{JSONData: plugins.JSONData{ID: tc.pluginID}})
+			license, hasLicense := getEnvVarWithExists(envVars, "GF_MARKETPLACE_LICENSE_PATH")
+			appURL, hasAppURL := getEnvVarWithExists(envVars, "GF_MARKETPLACE_APP_URL")
+
+			if tc.wantLicense == "" {
+				require.False(t, hasLicense)
+				require.False(t, hasAppURL)
+				return
+			}
+			require.True(t, hasLicense)
+			require.Equal(t, tc.wantLicense, license)
+			require.True(t, hasAppURL)
+			require.Equal(t, tc.wantAppURL, appURL)
+		})
+	}
+}
+
+// TestPluginEnvVarsProvider_marketplaceLicensing verifies marketplace environment variables.
+func TestPluginEnvVarsProvider_marketplaceLicensing(t *testing.T) {
+	// Subtests evaluate on their own goroutines, so they find these flags through ctx.
+	ctx := setOpenFeatureFlags(t, marketplaceLicensingOn)
+	newProvider := func(environment marketplacelicensing.Licensing) *EnvVarsProvider {
+		return NewEnvVarsProvider(&PluginInstanceCfg{
+			MarketplaceLicenseDirectory: "marketplace-licenses",
+			GrafanaAppURL:               "https://configured.example.com/",
+		}, &pluginfakes.FakeLicensingService{ValidLicense: true}, &fakeSSOSettingsProvider{}, environment)
+	}
+
+	t.Run("prepares the environment for the plugin and uses its identity", func(t *testing.T) {
+		environment := newTestMarketplaceLicensing("hmac:marketplace-environment")
+		envVars := newProvider(environment).PluginEnvVars(ctx, &plugins.Plugin{JSONData: plugins.JSONData{ID: "acme-widget"}})
+
+		require.Equal(t, "acme-widget", environment.preparedWith)
+		require.Equal(t, 1, environment.prepareCalls)
+		require.Equal(t, "hmac:marketplace-environment", getEnvVar(envVars, "GF_MARKETPLACE_APP_URL"))
+		_, hasText := getEnvVarWithExists(envVars, "GF_MARKETPLACE_LICENSE_TEXT")
+		require.False(t, hasText)
+	})
+
+	t.Run("nested plugin uses the parent's license", func(t *testing.T) {
+		environment := newTestMarketplaceLicensing("hmac:marketplace-environment")
+		environment.token = "parent-token"
+		parent := &plugins.Plugin{JSONData: plugins.JSONData{ID: "acme-app"}}
+		child := &plugins.Plugin{JSONData: plugins.JSONData{ID: "acme-datasource"}, Parent: parent}
+		envVars := newProvider(environment).PluginEnvVars(ctx, child)
+
+		require.Equal(t, "acme-app", environment.preparedWith)
+		require.Equal(t, "parent-token", getEnvVar(envVars, "GF_MARKETPLACE_LICENSE_TEXT"))
+		require.Equal(t, filepath.Join(mustAbs(t, "marketplace-licenses"), "license-acme-app.jwt"), getEnvVar(envVars, "GF_MARKETPLACE_LICENSE_PATH"))
+	})
+
+	t.Run("passes selected token verbatim with path when available", func(t *testing.T) {
+		environment := newTestMarketplaceLicensing("hmac:marketplace-environment")
+		environment.token = " token\n"
+		envVars := newProvider(environment).PluginEnvVars(ctx, &plugins.Plugin{JSONData: plugins.JSONData{ID: "acme-widget"}})
+
+		require.Equal(t, " token\n", getEnvVar(envVars, "GF_MARKETPLACE_LICENSE_TEXT"))
+		require.NotEmpty(t, getEnvVar(envVars, "GF_MARKETPLACE_LICENSE_PATH"))
+		require.Equal(t, "hmac:marketplace-environment", getEnvVar(envVars, "GF_MARKETPLACE_APP_URL"))
+	})
+
+	t.Run("uses a live context when the initialization context is canceled", func(t *testing.T) {
+		environment := &contextCheckingMarketplaceLicensing{fakeMarketplaceLicensing: newTestMarketplaceLicensing("hmac:marketplace-environment")}
+		environment.token = "database-token"
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		envVars := newProvider(environment).PluginEnvVars(canceledCtx, &plugins.Plugin{JSONData: plugins.JSONData{ID: "acme-widget"}})
+
+		require.NoError(t, environment.ctxErr)
+		require.Equal(t, "database-token", getEnvVar(envVars, "GF_MARKETPLACE_LICENSE_TEXT"))
+	})
+
+	t.Run("evaluates the flag for the plugin's stack after the initialization context is canceled", func(t *testing.T) {
+		ctx := flagProvider.UsingFlags(t, map[string]memprovider.InMemoryFlag{
+			featuremgmt.FlagPluginsMarketplaceLicensing: stackTargetedFlag(featuremgmt.FlagPluginsMarketplaceLicensing, "stacks-1"),
+		})
+		for stack, wantLicense := range map[string]bool{"stacks-1": true, "stacks-2": false} {
+			stackCtx, cancel := context.WithCancel(openfeature.WithTransactionContext(ctx, openfeature.NewEvaluationContext(stack, nil)))
+			cancel()
+			environment := newTestMarketplaceLicensing("hmac:marketplace-environment")
+			environment.token = "database-token"
+			envVars := newProvider(environment).PluginEnvVars(stackCtx, &plugins.Plugin{JSONData: plugins.JSONData{ID: "acme-widget"}})
+
+			_, hasText := getEnvVarWithExists(envVars, "GF_MARKETPLACE_LICENSE_TEXT")
+			require.Equal(t, wantLicense, hasText, stack)
+		}
+	})
+
+	t.Run("passes token without a configured directory", func(t *testing.T) {
+		environment := newTestMarketplaceLicensing("hmac:marketplace-environment")
+		environment.token = "database-token"
+		provider := NewEnvVarsProvider(&PluginInstanceCfg{}, &pluginfakes.FakeLicensingService{ValidLicense: true}, &fakeSSOSettingsProvider{}, environment)
+		envVars := provider.PluginEnvVars(ctx, &plugins.Plugin{JSONData: plugins.JSONData{ID: "acme-widget"}})
+
+		require.Equal(t, "database-token", getEnvVar(envVars, "GF_MARKETPLACE_LICENSE_TEXT"))
+		require.Equal(t, 1, environment.prepareCalls)
+		_, hasPath := getEnvVarWithExists(envVars, "GF_MARKETPLACE_LICENSE_PATH")
+		require.False(t, hasPath)
+	})
+
+	t.Run("preparation failure falls back to disk license", func(t *testing.T) {
+		environment := newTestMarketplaceLicensing("https://grafana.example.com/")
+		environment.token = "partial-token"
+		environment.prepareErr = errors.New("prepare environment")
+		envVars := newProvider(environment).PluginEnvVars(ctx, &plugins.Plugin{JSONData: plugins.JSONData{ID: "acme-widget"}})
+
+		licensePath, hasLicense := getEnvVarWithExists(envVars, "GF_MARKETPLACE_LICENSE_PATH")
+		appURL, hasAppURL := getEnvVarWithExists(envVars, "GF_MARKETPLACE_APP_URL")
+		_, hasText := getEnvVarWithExists(envVars, "GF_MARKETPLACE_LICENSE_TEXT")
+		require.True(t, hasLicense)
+		require.Equal(t, filepath.Join(mustAbs(t, "marketplace-licenses"), "license-acme-widget.jwt"), licensePath)
+		require.True(t, hasAppURL)
+		require.Equal(t, "https://grafana.example.com/", appURL)
+		require.False(t, hasText)
+	})
+
+	t.Run("does not prepare when a marketplace gate fails", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			flags     map[string]bool
+			directory string
+			license   plugins.Licensing
+			pluginID  string
+		}{
+			{
+				name:      "feature disabled",
+				flags:     map[string]bool{featuremgmt.FlagPluginsMarketplaceLicensing: false},
+				directory: "marketplace-licenses",
+				license:   &pluginfakes.FakeLicensingService{ValidLicense: true},
+				pluginID:  "acme-widget",
+			},
+			{
+				name:      "feature flag evaluation fails",
+				directory: "marketplace-licenses",
+				license:   &pluginfakes.FakeLicensingService{ValidLicense: true},
+				pluginID:  "acme-widget",
+			},
+			{
+				name:      "missing host license",
+				flags:     marketplaceLicensingOn,
+				directory: "marketplace-licenses",
+				pluginID:  "acme-widget",
+			},
+			{
+				name:      "invalid host license",
+				flags:     marketplaceLicensingOn,
+				directory: "marketplace-licenses",
+				license:   &pluginfakes.FakeLicensingService{},
+				pluginID:  "acme-widget",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := setOpenFeatureFlags(t, tc.flags)
+				environment := newTestMarketplaceLicensing("hmac:marketplace-environment")
+				provider := NewEnvVarsProvider(&PluginInstanceCfg{
+					MarketplaceLicenseDirectory: tc.directory,
+				}, tc.license, &fakeSSOSettingsProvider{}, environment)
+
+				envVars := provider.PluginEnvVars(ctx, &plugins.Plugin{JSONData: plugins.JSONData{ID: tc.pluginID}})
+				require.Zero(t, environment.prepareCalls)
+				_, hasLicense := getEnvVarWithExists(envVars, "GF_MARKETPLACE_LICENSE_PATH")
+				_, hasAppURL := getEnvVarWithExists(envVars, "GF_MARKETPLACE_APP_URL")
+				require.False(t, hasLicense)
+				require.False(t, hasAppURL)
+			})
+		}
+	})
+}
+
+func mustAbs(t *testing.T, path string) string {
+	t.Helper()
+	abs, err := filepath.Abs(path)
+	require.NoError(t, err)
+	return abs
+}
+
 func TestPluginEnvVarsProvider_skipHostEnvVars(t *testing.T) {
+	ctx := setOpenFeatureFlags(t, marketplaceLicensingOff)
 	const (
 		envVarName  = "HTTP_PROXY"
 		envVarValue = "lorem ipsum"
@@ -73,12 +568,12 @@ func TestPluginEnvVarsProvider_skipHostEnvVars(t *testing.T) {
 	}
 
 	t.Run("without FlagPluginsSkipHostEnvVars should not populate host env vars", func(t *testing.T) {
-		cfg := setting.NewCfg()
-		pCfg, err := ProvidePluginInstanceConfig(cfg, setting.ProvideProvider(cfg), featuremgmt.WithFeatures())
+		cfg := newTestServerConfig()
+		pCfg, err := ProvidePluginInstanceConfig(cfg, setting.ProvideProvider(cfg), featuremgmt.WithFeatures(), nil)
 		require.NoError(t, err)
 
-		provider := NewEnvVarsProvider(pCfg, nil, &fakeSSOSettingsProvider{})
-		envVars := provider.PluginEnvVars(context.Background(), p)
+		provider := NewEnvVarsProvider(pCfg, nil, &fakeSSOSettingsProvider{}, newTestMarketplaceLicensing(""))
+		envVars := provider.PluginEnvVars(ctx, p)
 
 		// We want to test that the envvars.Provider does not add any of the host env vars.
 		// When starting the plugin via go-plugin, ALL host env vars will be added by go-plugin,
@@ -90,17 +585,17 @@ func TestPluginEnvVarsProvider_skipHostEnvVars(t *testing.T) {
 	t.Run("with SkipHostEnvVars = true", func(t *testing.T) {
 		p.SkipHostEnvVars = true
 
-		cfg := setting.NewCfg()
-		pCfg, err := ProvidePluginInstanceConfig(cfg, setting.ProvideProvider(cfg), featuremgmt.WithFeatures())
+		cfg := newTestServerConfig()
+		pCfg, err := ProvidePluginInstanceConfig(cfg, setting.ProvideProvider(cfg), featuremgmt.WithFeatures(), nil)
 		require.NoError(t, err)
-		provider := NewEnvVarsProvider(pCfg, nil, &fakeSSOSettingsProvider{})
+		provider := NewEnvVarsProvider(pCfg, nil, &fakeSSOSettingsProvider{}, newTestMarketplaceLicensing(""))
 
 		t.Run("should populate allowed host env vars", func(t *testing.T) {
 			// Set all allowed variables
 			for _, ev := range envvars.PermittedHostEnvVarNames() {
 				t.Setenv(ev, envVarValue)
 			}
-			envVars := provider.PluginEnvVars(context.Background(), p)
+			envVars := provider.PluginEnvVars(ctx, p)
 
 			// Test against each variable
 			for _, expEvName := range envvars.PermittedHostEnvVarNames() {
@@ -118,7 +613,7 @@ func TestPluginEnvVarsProvider_skipHostEnvVars(t *testing.T) {
 			// ...and an extra one, which should not leak
 			const superSecretEnvVariableName = "SUPER_SECRET_VALUE"
 			t.Setenv(superSecretEnvVariableName, "01189998819991197253")
-			envVars := provider.PluginEnvVars(context.Background(), p)
+			envVars := provider.PluginEnvVars(ctx, p)
 
 			// Super secret should not leak
 			_, ok := getEnvVarWithExists(envVars, superSecretEnvVariableName)
@@ -136,6 +631,7 @@ func TestPluginEnvVarsProvider_skipHostEnvVars(t *testing.T) {
 }
 
 func TestPluginEnvVarsProvider_tracingEnvironmentVariables(t *testing.T) {
+	ctx := setOpenFeatureFlags(t, marketplaceLicensingOff)
 	const pluginID = "plugin_id"
 
 	defaultPlugin := &plugins.Plugin{
@@ -418,9 +914,61 @@ func TestPluginEnvVarsProvider_tracingEnvironmentVariables(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := NewEnvVarsProvider(tc.cfg, nil, &fakeSSOSettingsProvider{})
-			envVars := p.PluginEnvVars(context.Background(), tc.plugin)
+			p := NewEnvVarsProvider(tc.cfg, nil, &fakeSSOSettingsProvider{}, newTestMarketplaceLicensing(""))
+			envVars := p.PluginEnvVars(ctx, tc.plugin)
 			tc.exp(t, envVars)
+		})
+	}
+}
+
+func TestEnvVarNames(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		envVars []string
+		want    []string
+	}{
+		{
+			name: "nil input",
+			want: []string{},
+		},
+		{
+			name:    "empty input",
+			envVars: []string{},
+			want:    []string{},
+		},
+		{
+			name:    "assignment",
+			envVars: []string{"KEY=value"},
+			want:    []string{"KEY"},
+		},
+		{
+			name:    "empty value",
+			envVars: []string{"KEY="},
+			want:    []string{"KEY"},
+		},
+		{
+			name:    "value contains equals sign",
+			envVars: []string{"KEY=value=with=equals"},
+			want:    []string{"KEY"},
+		},
+		{
+			name:    "bare key",
+			envVars: []string{"KEY"},
+			want:    []string{"KEY"},
+		},
+		{
+			name:    "empty and malformed entries",
+			envVars: []string{"", "=value"},
+			want:    []string{"", ""},
+		},
+		{
+			name:    "multiple ordered entries including duplicates",
+			envVars: []string{"FIRST=one", "SECOND=two=three", "FIRST=four", "BARE"},
+			want:    []string{"FIRST", "SECOND", "FIRST", "BARE"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, envVarNames(tc.envVars))
 		})
 	}
 }
@@ -452,6 +1000,7 @@ func getEnvVar(vars []string, wanted string) string {
 }
 
 func TestPluginEnvVarsProvider_authEnvVars(t *testing.T) {
+	ctx := setOpenFeatureFlags(t, marketplaceLicensingOff)
 	t.Run("backend datasource with auth registration", func(t *testing.T) {
 		p := &plugins.Plugin{
 			JSONData: plugins.JSONData{
@@ -465,16 +1014,16 @@ func TestPluginEnvVarsProvider_authEnvVars(t *testing.T) {
 			},
 		}
 
-		cfg := &setting.Cfg{
+		cfg := &setting.Cfg{Protocol: setting.HTTPScheme, HTTPPort: "3000",
 			Raw:    ini.Empty(),
 			AppURL: "https://myorg.com/",
 		}
 
-		pCfg, err := ProvidePluginInstanceConfig(cfg, setting.ProvideProvider(cfg), featuremgmt.WithFeatures())
+		pCfg, err := ProvidePluginInstanceConfig(cfg, setting.ProvideProvider(cfg), featuremgmt.WithFeatures(), nil)
 		require.NoError(t, err)
 
-		provider := NewEnvVarsProvider(pCfg, nil, &fakeSSOSettingsProvider{})
-		envVars := provider.PluginEnvVars(context.Background(), p)
+		provider := NewEnvVarsProvider(pCfg, nil, &fakeSSOSettingsProvider{}, newTestMarketplaceLicensing(""))
+		envVars := provider.PluginEnvVars(ctx, p)
 		assert.Equal(t, "GF_VERSION=", envVars[0])
 		assert.Equal(t, "GF_APP_URL=https://myorg.com/", envVars[1])
 		assert.Equal(t, "GF_PLUGIN_APP_CLIENT_ID=clientID", envVars[2])
@@ -484,28 +1033,90 @@ func TestPluginEnvVarsProvider_authEnvVars(t *testing.T) {
 }
 
 func TestPluginEnvVarsProvider_awsEnvVars(t *testing.T) {
-	t.Run("backend datasource with aws settings", func(t *testing.T) {
-		tcs := []struct {
-			name             string
-			pluginID         string
-			forwardToPlugins []string
-			expected         []string
-		}{
-			{
-				name:             "Will generate AWS env vars for plugin as long as is in the forwardToPlugins list",
-				forwardToPlugins: []string{"foobar-datasource", "cloudwatch", "prometheus"},
-				pluginID:         "cloudwatch",
-				expected:         []string{"GF_VERSION=", "AWS_AUTH_AssumeRoleEnabled=false", "AWS_AUTH_AllowedAuthProviders=grafana_assume_role,keys", "AWS_AUTH_EXTERNAL_ID=mock_external_id", "AWS_AUTH_SESSION_DURATION=10m", "AWS_CW_LIST_METRICS_PAGE_LIMIT=100"},
+	ctx := setOpenFeatureFlags(t, marketplaceLicensingOff)
+	tcs := []struct {
+		name             string
+		pluginID         string
+		forwardToPlugins []string
+		hostEnvVars      map[string]string
+		expected         []string
+		unexpectedKeys   []string
+	}{
+		{
+			name:             "generates AWS auth settings for whitelisted plugin",
+			forwardToPlugins: []string{"foobar-datasource", "cloudwatch", "prometheus"},
+			pluginID:         "cloudwatch",
+			expected:         []string{"GF_VERSION=", "AWS_AUTH_AssumeRoleEnabled=false", "AWS_AUTH_AllowedAuthProviders=grafana_assume_role,keys", "AWS_AUTH_EXTERNAL_ID=mock_external_id", "AWS_AUTH_SESSION_DURATION=10m", "AWS_CW_LIST_METRICS_PAGE_LIMIT=100"},
+		},
+		{
+			name:             "does not generate AWS env vars for non-whitelisted plugin",
+			forwardToPlugins: []string{"cloudwatch", "foobar-datasource"},
+			pluginID:         "prometheus",
+			expected:         []string{"GF_VERSION="},
+		},
+		{
+			name:             "forwards AWS SDK credential chain env vars for whitelisted plugin",
+			forwardToPlugins: []string{"cloudwatch"},
+			pluginID:         "cloudwatch",
+			hostEnvVars: map[string]string{
+				"AWS_ROLE_ARN":                           "arn:aws:iam::123456789012:role/test-role",
+				"AWS_WEB_IDENTITY_TOKEN_FILE":            "/var/run/secrets/token",
+				"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "/v2/credentials/uuid",
+				"AWS_REGION":                             "us-east-1",
 			},
-			{
-				name:             "Will not generate AWS env vars for plugin as long as is in not the forwardToPlugins list",
-				forwardToPlugins: []string{"cloudwatch", "foobar-datasource"},
-				pluginID:         "prometheus",
-				expected:         []string{"GF_VERSION="},
+			expected: []string{
+				"GF_VERSION=",
+				"AWS_AUTH_AssumeRoleEnabled=false", "AWS_AUTH_AllowedAuthProviders=grafana_assume_role,keys",
+				"AWS_AUTH_EXTERNAL_ID=mock_external_id", "AWS_AUTH_SESSION_DURATION=10m", "AWS_CW_LIST_METRICS_PAGE_LIMIT=100",
+				"AWS_ROLE_ARN=arn:aws:iam::123456789012:role/test-role",
+				"AWS_WEB_IDENTITY_TOKEN_FILE=/var/run/secrets/token",
+				"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=/v2/credentials/uuid",
+				"AWS_REGION=us-east-1",
 			},
-		}
+		},
+		{
+			name:             "does not forward AWS SDK credential chain env vars for non-whitelisted plugin",
+			forwardToPlugins: []string{"cloudwatch"},
+			pluginID:         "some-other-plugin",
+			hostEnvVars: map[string]string{
+				"AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/test-role",
+				"AWS_REGION":   "us-east-1",
+			},
+			expected:       []string{"GF_VERSION="},
+			unexpectedKeys: []string{"AWS_ROLE_ARN", "AWS_REGION"},
+		},
+		{
+			name:             "only forwards AWS SDK env vars that are set in the host environment",
+			forwardToPlugins: []string{"cloudwatch"},
+			pluginID:         "cloudwatch",
+			hostEnvVars: map[string]string{
+				"AWS_REGION": "eu-west-1",
+			},
+			expected: []string{
+				"GF_VERSION=",
+				"AWS_AUTH_AssumeRoleEnabled=false", "AWS_AUTH_AllowedAuthProviders=grafana_assume_role,keys",
+				"AWS_AUTH_EXTERNAL_ID=mock_external_id", "AWS_AUTH_SESSION_DURATION=10m", "AWS_CW_LIST_METRICS_PAGE_LIMIT=100",
+				"AWS_REGION=eu-west-1",
+			},
+			unexpectedKeys: []string{"AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"},
+		},
+	}
 
-		for _, tc := range tcs {
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			// Clear any pre-existing AWS host env vars (e.g., from CI) that aren't
+			// explicitly set by this test case, so they don't leak into results.
+			for _, envVarName := range awsHostEnvVarNames {
+				if _, ok := tc.hostEnvVars[envVarName]; !ok {
+					t.Setenv(envVarName, "")
+					require.NoError(t, os.Unsetenv(envVarName))
+				}
+			}
+
+			for k, v := range tc.hostEnvVars {
+				t.Setenv(k, v)
+			}
+
 			p := &plugins.Plugin{
 				JSONData: plugins.JSONData{
 					ID: tc.pluginID,
@@ -521,14 +1132,20 @@ func TestPluginEnvVarsProvider_awsEnvVars(t *testing.T) {
 				Features:                  featuremgmt.WithFeatures(),
 			}
 
-			provider := NewEnvVarsProvider(cfg, nil, &fakeSSOSettingsProvider{})
-			envVars := provider.PluginEnvVars(context.Background(), p)
+			provider := NewEnvVarsProvider(cfg, nil, &fakeSSOSettingsProvider{}, newTestMarketplaceLicensing(""))
+			envVars := provider.PluginEnvVars(ctx, p)
 			assert.ElementsMatch(t, tc.expected, envVars)
-		}
-	})
+
+			for _, key := range tc.unexpectedKeys {
+				_, ok := getEnvVarWithExists(envVars, key)
+				assert.False(t, ok, "env var %s should not be present", key)
+			}
+		})
+	}
 }
 
 func TestPluginEnvVarsProvider_featureToggleEnvVar(t *testing.T) {
+	ctx := setOpenFeatureFlags(t, marketplaceLicensingOff)
 	t.Run("backend datasource with feature toggle", func(t *testing.T) {
 		expectedFeatures := []string{"feat-1", "feat-2"}
 		featuresLookup := map[string]bool{
@@ -540,8 +1157,8 @@ func TestPluginEnvVarsProvider_featureToggleEnvVar(t *testing.T) {
 			Features: featuremgmt.WithFeatures(expectedFeatures[0], true, expectedFeatures[1], true),
 		}
 
-		p := NewEnvVarsProvider(cfg, nil, &fakeSSOSettingsProvider{})
-		envVars := p.PluginEnvVars(context.Background(), &plugins.Plugin{})
+		p := NewEnvVarsProvider(cfg, nil, &fakeSSOSettingsProvider{}, newTestMarketplaceLicensing(""))
+		envVars := p.PluginEnvVars(ctx, &plugins.Plugin{})
 		assert.Equal(t, 2, len(envVars))
 
 		toggleExpression := strings.Split(envVars[1], "=")
@@ -563,8 +1180,9 @@ func TestPluginEnvVarsProvider_featureToggleEnvVar(t *testing.T) {
 }
 
 func TestPluginEnvVarsProvider_azureEnvVars(t *testing.T) {
+	ctx := setOpenFeatureFlags(t, marketplaceLicensingOff)
 	t.Run("backend datasource with azure settings", func(t *testing.T) {
-		cfg := &setting.Cfg{
+		cfg := &setting.Cfg{Protocol: setting.HTTPScheme, HTTPPort: "3000",
 			Raw: ini.Empty(),
 			Azure: &azsettings.AzureSettings{
 				AzureAuthEnabled:        true,
@@ -588,11 +1206,12 @@ func TestPluginEnvVarsProvider_azureEnvVars(t *testing.T) {
 			},
 		}
 
-		pCfg, err := ProvidePluginInstanceConfig(cfg, setting.ProvideProvider(cfg), featuremgmt.WithFeatures())
+		pCfg, err := ProvidePluginInstanceConfig(cfg, setting.ProvideProvider(cfg), featuremgmt.WithFeatures(), nil)
 		require.NoError(t, err)
+		pCfg.LocalPluginTokens = false
 
-		provider := NewEnvVarsProvider(pCfg, nil, &fakeSSOSettingsProvider{})
-		envVars := provider.PluginEnvVars(context.Background(), &plugins.Plugin{})
+		provider := NewEnvVarsProvider(pCfg, nil, &fakeSSOSettingsProvider{}, newTestMarketplaceLicensing(""))
+		envVars := provider.PluginEnvVars(ctx, &plugins.Plugin{})
 		assert.ElementsMatch(t, []string{"GF_VERSION=", "GFAZPL_AZURE_CLOUD=AzureCloud", "GFAZPL_AZURE_AUTH_ENABLED=true",
 			"GFAZPL_MANAGED_IDENTITY_ENABLED=true",
 			"GFAZPL_MANAGED_IDENTITY_CLIENT_ID=mock_managed_identity_client_id",
@@ -610,7 +1229,7 @@ func TestPluginEnvVarsProvider_azureEnvVars(t *testing.T) {
 	})
 
 	t.Run("sets user token endpoint settings from SSO settings for an Azure plugin", func(t *testing.T) {
-		cfg := &setting.Cfg{
+		cfg := &setting.Cfg{Protocol: setting.HTTPScheme, HTTPPort: "3000",
 			Raw: ini.Empty(),
 			Azure: &azsettings.AzureSettings{
 				AzureAuthEnabled:        true,
@@ -634,13 +1253,14 @@ func TestPluginEnvVarsProvider_azureEnvVars(t *testing.T) {
 			},
 		}
 
-		pCfg, err := ProvidePluginInstanceConfig(cfg, setting.ProvideProvider(cfg), featuremgmt.WithFeatures())
+		pCfg, err := ProvidePluginInstanceConfig(cfg, setting.ProvideProvider(cfg), featuremgmt.WithFeatures(), nil)
 		require.NoError(t, err)
+		pCfg.LocalPluginTokens = false
 
 		provider := NewEnvVarsProvider(pCfg, nil, &fakeSSOSettingsProvider{
 			GetForProviderFunc: getAzureSSOSettings,
-		})
-		envVars := provider.PluginEnvVars(context.Background(), &plugins.Plugin{})
+		}, newTestMarketplaceLicensing(""))
+		envVars := provider.PluginEnvVars(ctx, &plugins.Plugin{})
 		assert.ElementsMatch(t, []string{"GF_VERSION=", "GFAZPL_AZURE_CLOUD=AzureCloud", "GFAZPL_AZURE_AUTH_ENABLED=true",
 			"GFAZPL_MANAGED_IDENTITY_ENABLED=true",
 			"GFAZPL_MANAGED_IDENTITY_CLIENT_ID=mock_managed_identity_client_id",
@@ -661,7 +1281,7 @@ func TestPluginEnvVarsProvider_azureEnvVars(t *testing.T) {
 	})
 
 	t.Run("does not use SSO settings if overrides have been set for an Azure plugin", func(t *testing.T) {
-		cfg := &setting.Cfg{
+		cfg := &setting.Cfg{Protocol: setting.HTTPScheme, HTTPPort: "3000",
 			Raw: ini.Empty(),
 			Azure: &azsettings.AzureSettings{
 				AzureAuthEnabled:        true,
@@ -693,13 +1313,14 @@ func TestPluginEnvVarsProvider_azureEnvVars(t *testing.T) {
 			},
 		}
 
-		pCfg, err := ProvidePluginInstanceConfig(cfg, setting.ProvideProvider(cfg), featuremgmt.WithFeatures())
+		pCfg, err := ProvidePluginInstanceConfig(cfg, setting.ProvideProvider(cfg), featuremgmt.WithFeatures(), nil)
 		require.NoError(t, err)
+		pCfg.LocalPluginTokens = false
 
 		provider := NewEnvVarsProvider(pCfg, nil, &fakeSSOSettingsProvider{
 			GetForProviderFunc: getAzureSSOSettings,
-		})
-		envVars := provider.PluginEnvVars(context.Background(), &plugins.Plugin{})
+		}, newTestMarketplaceLicensing(""))
+		envVars := provider.PluginEnvVars(ctx, &plugins.Plugin{})
 		assert.ElementsMatch(t, []string{"GF_VERSION=", "GFAZPL_AZURE_CLOUD=AzureCloud", "GFAZPL_AZURE_AUTH_ENABLED=true",
 			"GFAZPL_MANAGED_IDENTITY_ENABLED=true",
 			"GFAZPL_MANAGED_IDENTITY_CLIENT_ID=mock_managed_identity_client_id",
@@ -717,4 +1338,162 @@ func TestPluginEnvVarsProvider_azureEnvVars(t *testing.T) {
 			"GFAZPL_USER_IDENTITY_FEDERATED_CREDENTIAL_AUDIENCE=override_user_identity_federated_credential_audience",
 		}, envVars)
 	})
+}
+
+func TestPluginEnvVarsProvider_azureHostEnvVars(t *testing.T) {
+	ctx := setOpenFeatureFlags(t, marketplaceLicensingOff)
+	tcs := []struct {
+		name                    string
+		pluginID                string
+		forwardSettingsPlugins  []string
+		managedIdentityEnabled  bool
+		workloadIdentityEnabled bool
+		hostEnvVars             map[string]string
+		expectedKeys            []string
+		unexpectedKeys          []string
+	}{
+		{
+			name:                   "forwards managed identity host vars when MSI enabled and plugin allowlisted",
+			pluginID:               "grafana-azure-data-explorer-datasource",
+			forwardSettingsPlugins: []string{"grafana-azure-data-explorer-datasource"},
+			managedIdentityEnabled: true,
+			hostEnvVars: map[string]string{
+				"IDENTITY_ENDPOINT": "http://localhost:42356/msi/token",
+				"IDENTITY_HEADER":   "header-value",
+			},
+			expectedKeys: []string{
+				"IDENTITY_ENDPOINT=http://localhost:42356/msi/token",
+				"IDENTITY_HEADER=header-value",
+			},
+		},
+		{
+			name:                    "forwards workload identity host vars when WI enabled and plugin allowlisted",
+			pluginID:                "grafana-azure-data-explorer-datasource",
+			forwardSettingsPlugins:  []string{"grafana-azure-data-explorer-datasource"},
+			workloadIdentityEnabled: true,
+			hostEnvVars: map[string]string{
+				"AZURE_TENANT_ID":            "tenant",
+				"AZURE_CLIENT_ID":            "client",
+				"AZURE_FEDERATED_TOKEN_FILE": "/var/run/secrets/azure/tokens/azure-identity-token",
+				"AZURE_AUTHORITY_HOST":       "https://login.microsoftonline.com/",
+			},
+			expectedKeys: []string{
+				"AZURE_TENANT_ID=tenant",
+				"AZURE_CLIENT_ID=client",
+				"AZURE_FEDERATED_TOKEN_FILE=/var/run/secrets/azure/tokens/azure-identity-token",
+				"AZURE_AUTHORITY_HOST=https://login.microsoftonline.com/",
+			},
+		},
+		{
+			name:                    "forwards both sets when both auth modes enabled",
+			pluginID:                "grafana-azure-monitor-datasource",
+			forwardSettingsPlugins:  []string{"grafana-azure-monitor-datasource"},
+			managedIdentityEnabled:  true,
+			workloadIdentityEnabled: true,
+			hostEnvVars: map[string]string{
+				"IDENTITY_ENDPOINT":          "http://localhost/msi",
+				"AZURE_FEDERATED_TOKEN_FILE": "/var/run/token",
+			},
+			expectedKeys: []string{
+				"IDENTITY_ENDPOINT=http://localhost/msi",
+				"AZURE_FEDERATED_TOKEN_FILE=/var/run/token",
+			},
+		},
+		{
+			name:                   "does not forward MSI host vars when MSI disabled even if plugin allowlisted",
+			pluginID:               "grafana-azure-data-explorer-datasource",
+			forwardSettingsPlugins: []string{"grafana-azure-data-explorer-datasource"},
+			managedIdentityEnabled: false,
+			hostEnvVars: map[string]string{
+				"IDENTITY_ENDPOINT": "http://localhost/msi",
+				"IDENTITY_HEADER":   "header",
+			},
+			unexpectedKeys: []string{"IDENTITY_ENDPOINT", "IDENTITY_HEADER"},
+		},
+		{
+			name:                    "does not forward workload identity host vars when WI disabled",
+			pluginID:                "grafana-azure-data-explorer-datasource",
+			forwardSettingsPlugins:  []string{"grafana-azure-data-explorer-datasource"},
+			workloadIdentityEnabled: false,
+			hostEnvVars: map[string]string{
+				"AZURE_FEDERATED_TOKEN_FILE": "/var/run/token",
+				"AZURE_CLIENT_ID":            "client",
+			},
+			unexpectedKeys: []string{"AZURE_FEDERATED_TOKEN_FILE", "AZURE_CLIENT_ID"},
+		},
+		{
+			name:                    "does not forward to plugins not in azure forward_settings_to_plugins",
+			pluginID:                "some-other-plugin",
+			forwardSettingsPlugins:  []string{"grafana-azure-data-explorer-datasource"},
+			managedIdentityEnabled:  true,
+			workloadIdentityEnabled: true,
+			hostEnvVars: map[string]string{
+				"IDENTITY_ENDPOINT":          "http://localhost/msi",
+				"AZURE_FEDERATED_TOKEN_FILE": "/var/run/token",
+			},
+			unexpectedKeys: []string{"IDENTITY_ENDPOINT", "AZURE_FEDERATED_TOKEN_FILE"},
+		},
+		{
+			name:                    "only forwards host vars that are actually set",
+			pluginID:                "grafana-azure-data-explorer-datasource",
+			forwardSettingsPlugins:  []string{"grafana-azure-data-explorer-datasource"},
+			managedIdentityEnabled:  true,
+			workloadIdentityEnabled: true,
+			hostEnvVars: map[string]string{
+				"IDENTITY_ENDPOINT": "http://localhost/msi",
+				"AZURE_CLIENT_ID":   "client",
+			},
+			expectedKeys: []string{
+				"IDENTITY_ENDPOINT=http://localhost/msi",
+				"AZURE_CLIENT_ID=client",
+			},
+			unexpectedKeys: []string{
+				"IDENTITY_HEADER", "MSI_ENDPOINT", "MSI_SECRET", "IMDS_ENDPOINT",
+				"AZURE_TENANT_ID", "AZURE_FEDERATED_TOKEN_FILE", "AZURE_AUTHORITY_HOST",
+			},
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			// Clear any pre-existing Azure host env vars (e.g., from CI) that aren't
+			// explicitly set by this test case, so they don't leak into results.
+			for _, envVarName := range append(append([]string{}, azureManagedIdentityHostEnvVarNames...), azureWorkloadIdentityHostEnvVarNames...) {
+				if _, ok := tc.hostEnvVars[envVarName]; !ok {
+					require.NoError(t, os.Unsetenv(envVarName))
+				}
+			}
+			for k, v := range tc.hostEnvVars {
+				t.Setenv(k, v)
+			}
+
+			p := &plugins.Plugin{
+				JSONData: plugins.JSONData{
+					ID: tc.pluginID,
+				},
+			}
+			cfg := &setting.Cfg{Protocol: setting.HTTPScheme, HTTPPort: "3000",
+				Raw: ini.Empty(),
+				Azure: &azsettings.AzureSettings{
+					ManagedIdentityEnabled:  tc.managedIdentityEnabled,
+					WorkloadIdentityEnabled: tc.workloadIdentityEnabled,
+					ForwardSettingsPlugins:  tc.forwardSettingsPlugins,
+				},
+			}
+
+			pCfg, err := ProvidePluginInstanceConfig(cfg, setting.ProvideProvider(cfg), featuremgmt.WithFeatures(), nil)
+			require.NoError(t, err)
+
+			provider := NewEnvVarsProvider(pCfg, nil, &fakeSSOSettingsProvider{}, newTestMarketplaceLicensing(""))
+			envVars := provider.PluginEnvVars(ctx, p)
+
+			for _, expected := range tc.expectedKeys {
+				assert.Contains(t, envVars, expected, "expected env var %s to be forwarded", expected)
+			}
+			for _, key := range tc.unexpectedKeys {
+				_, ok := getEnvVarWithExists(envVars, key)
+				assert.False(t, ok, "env var %s should not be forwarded", key)
+			}
+		})
+	}
 }

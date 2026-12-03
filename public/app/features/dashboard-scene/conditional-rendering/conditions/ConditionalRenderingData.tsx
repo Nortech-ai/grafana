@@ -1,24 +1,25 @@
-import { ReactElement, useMemo } from 'react';
+import { type ReactElement, useMemo } from 'react';
 
 import { LoadingState } from '@grafana/data';
+import { selectors } from '@grafana/e2e-selectors';
 import { t } from '@grafana/i18n';
 import {
-  CancelActivationHandler,
-  SceneComponentProps,
-  SceneDataProvider,
+  type CancelActivationHandler,
+  type SceneComponentProps,
+  type SceneDataProvider,
   sceneGraph,
   SceneObjectBase,
-  SceneObjectState,
+  type SceneObjectState,
   VizPanel,
 } from '@grafana/scenes';
-import { ConditionalRenderingDataKind } from '@grafana/schema/dist/esm/schema/dashboard/v2';
-import { Combobox, ComboboxOption } from '@grafana/ui';
+import { type ConditionalRenderingDataKind } from '@grafana/schema/apis/dashboard.grafana.app/v2';
+import { Combobox, type ComboboxOption } from '@grafana/ui';
 
-import { dashboardEditActions } from '../../edit-pane/shared';
+import { edit } from '../../actions/utils/edit';
 import { getLowerTranslatedObjectType } from '../object';
 
 import { ConditionalRenderingConditionWrapper } from './ConditionalRenderingConditionWrapper';
-import { ConditionalRenderingConditionsSerializerRegistryItem } from './serializers';
+import { type ConditionalRenderingConditionsSerializerRegistryItem } from './serializers';
 import { checkGroup, getObject, getObjectType } from './utils';
 
 interface ConditionalRenderingDataState extends SceneObjectState {
@@ -189,12 +190,15 @@ function ConditionalRenderingDataRenderer({ model }: SceneComponentProps<Conditi
       isObjectSupported={objectType === 'panel'}
       model={model}
       title={t('dashboard.conditional-rendering.conditions.data.label', 'Query result')}
+      ruleId="data"
     >
       <Combobox
+        data-testid={selectors.pages.Dashboard.Sidebar.conditionalRendering.data.select}
         options={enableConditionOptions}
         value={enableConditionOption}
         onChange={({ value: newValue }) => {
-          dashboardEditActions.edit({
+          edit({
+            meta: { actionId: 'conditional-rendering.changeRule', scope: 'query-result' },
             description: t('dashboard.edit-actions.edit-query-result-rule', 'Change query result rule'),
             source: model,
             perform: () => model.changeValue(Boolean(newValue)),

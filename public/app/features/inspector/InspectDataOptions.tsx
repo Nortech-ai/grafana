@@ -1,20 +1,20 @@
 import * as React from 'react';
 
-import { DataFrame, DataTransformerID, getFrameDisplayName, SelectableValue } from '@grafana/data';
+import { type DataFrame, DataTransformerID, getFrameDisplayName, type SelectableValue } from '@grafana/data';
 import { t } from '@grafana/i18n';
 import { Field, Select, Stack, Switch, useStyles2 } from '@grafana/ui';
 import { QueryOperationRow } from 'app/core/components/QueryOperationRow/QueryOperationRow';
 import { DetailText } from 'app/features/inspector/DetailText';
-import { GetDataOptions } from 'app/features/query/state/PanelQueryRunner';
+import { type GetDataOptions } from 'app/features/query/state/PanelQueryRunner';
 
 import { getPanelInspectorStyles2 } from './styles';
 
 interface Props {
   options: GetDataOptions;
   dataFrames: DataFrame[];
-  transformationOptions: Array<SelectableValue<DataTransformerID>>;
-  selectedDataFrame: number | DataTransformerID;
-  onDataFrameChange: (item: SelectableValue<DataTransformerID | number>) => void;
+  transformationOptions: Array<SelectableValue<DataTransformerID.joinByField>>;
+  selectedDataFrame: number | DataTransformerID.joinByField;
+  onDataFrameChange: (item: SelectableValue<DataTransformerID.joinByField | number>) => void;
   data?: DataFrame[];
   hasTransformations?: boolean;
   formattedDataDescription?: string;
@@ -66,20 +66,15 @@ export const InspectDataOptions = ({
     if (selectedDataFrame === DataTransformerID.joinByField) {
       parts.push(t('dashboard.inspect-data.series-to-columns', 'Series joined by time'));
     } else if (data.length > 1) {
-      parts.push(getFrameDisplayName(data[selectedDataFrame as number]));
+      parts.push(getFrameDisplayName(data[selectedDataFrame]));
     }
 
-    if (options.withTransforms || options.withFieldConfig) {
-      if (options.withTransforms) {
-        parts.push(t('dashboard.inspect-data.panel-transforms', 'Panel transforms'));
-      }
+    if (options.withTransforms) {
+      parts.push(t('dashboard.inspect-data.panel-transforms', 'Panel transforms'));
+    }
 
-      if (options.withTransforms && options.withFieldConfig) {
-      }
-
-      if (options.withFieldConfig) {
-        parts.push(t('dashboard.inspect-data.formatted', 'Formatted data'));
-      }
+    if (options.withFieldConfig) {
+      parts.push(t('dashboard.inspect-data.formatted', 'Formatted data'));
     }
 
     return parts.join(', ');

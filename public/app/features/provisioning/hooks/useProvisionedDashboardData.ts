@@ -1,56 +1,108 @@
-import { Dispatch, SetStateAction, useState } from 'react';
+import { useMemo, useState } from 'react';
 
-import { RepositoryView } from 'app/api/clients/provisioning/v0alpha1';
+import { type RepositoryView } from 'app/api/clients/provisioning/v0alpha1';
 import { useUrlParams } from 'app/core/navigation/hooks';
-import { AnnoKeyManagerIdentity, AnnoKeyManagerKind, AnnoKeySourcePath } from 'app/features/apiserver/types';
-import { DashboardScene } from 'app/features/dashboard-scene/scene/DashboardScene';
-import { useGetResourceRepositoryView } from 'app/features/provisioning/hooks/useGetResourceRepositoryView';
+import { AnnoKeyManagerIdentity, AnnoKeySourcePath } from 'app/features/apiserver/types';
+import { type DashboardScene } from 'app/features/dashboard-scene/scene/DashboardScene';
+import { RepoViewStatus, type RepositoryViewData } from 'app/features/provisioning/hooks/useGetResourceRepositoryView';
 import { getIsReadOnlyRepo } from 'app/features/provisioning/utils/repository';
-import { DashboardMeta } from 'app/types/dashboard';
+import { type DashboardMeta } from 'app/types/dashboard';
 
-import { getDefaultWorkflow, getWorkflowOptions } from '../components/defaults';
-import { generatePath } from '../components/utils/path';
+import { getCanPushToConfiguredBranch, getDefaultRef } from '../components/defaults';
+import { generateNewBranchName } from '../components/utils/newBranchName';
+import { generatePath, slugifyForFilename } from '../components/utils/path';
 import { generateTimestamp } from '../components/utils/timestamp';
-import { ProvisionedDashboardFormData } from '../types/form';
+import { type RecoverToNewBranch } from '../types';
+import { type ProvisionedDashboardFormData } from '../types/form';
 
-interface UseDefaultValuesParams {
+import { type DashboardRepositoryView } from './useDashboardRepositoryView';
+
+interface GetDefaultValuesParams {
   meta: DashboardMeta;
   defaultTitle: string;
   defaultDescription?: string;
   loadedFromRef?: string;
+  saveAsCopy?: boolean;
+  isNew: boolean;
+  view: Pick<RepositoryViewData, 'repository' | 'folder' | 'status' | 'error'>;
+  /** Feeds the fallback filename for a save with no title to slugify; the caller keeps it stable across recomputes */
+  timestamp: string;
+  /** Deleted-branch recovery: default to a fresh branch instead of the configured one or the (gone) preview ref. */
+  recoverToNewBranch?: RecoverToNewBranch;
 }
 
-export function useDefaultValues({ meta, defaultTitle, defaultDescription, loadedFromRef }: UseDefaultValuesParams) {
+export function getDefaultValues({
+  meta,
+  defaultTitle,
+  defaultDescription,
+  loadedFromRef,
+  saveAsCopy,
+  isNew,
+  view: { repository, folder, status, error },
+  timestamp,
+  recoverToNewBranch,
+}: GetDefaultValuesParams) {
   const annotations = meta.k8s?.annotations;
-  const managerKind = annotations?.[AnnoKeyManagerKind];
   const managerIdentity = annotations?.[AnnoKeyManagerIdentity];
   const sourcePath = annotations?.[AnnoKeySourcePath];
-  const { repository, folder, isLoading } = useGetResourceRepositoryView({
-    name: managerKind === 'repo' ? managerIdentity : undefined,
-    folderName: meta.folderUid,
-  });
 
-  const timestamp = generateTimestamp();
+  if (status === RepoViewStatus.Loading) {
+    return {
+      values: null,
+      status: RepoViewStatus.Loading,
+    };
+  }
+
+  if (status === RepoViewStatus.Error) {
+    return {
+      values: null,
+      status: RepoViewStatus.Error,
+      error,
+    };
+  }
+
+  if (status === RepoViewStatus.Orphaned) {
+    return {
+      values: null,
+      status: RepoViewStatus.Orphaned,
+    };
+  }
+
+  if (!repository) {
+    return {
+      values: null,
+      status: RepoViewStatus.Error,
+      error: new Error('No repository found for this dashboard'),
+    };
+  }
+
   const folderPath = folder?.metadata?.annotations?.[AnnoKeySourcePath];
+
+  // The form syncs a new save's filename from its title, so seed that same name here. Falling back
+  // to a timestamped placeholder would mint a fresh one on every defaults recompute, and each one
+  // lands in the field for the render before the sync replaces it, which reads as a flicker.
+  const titleSlug = isNew ? slugifyForFilename(defaultTitle) : undefined;
 
   const dashboardPath = generatePath({
     timestamp,
-    pathFromAnnotation: sourcePath,
-    slug: meta.slug,
+    pathFromAnnotation: saveAsCopy ? undefined : sourcePath,
+    slug: titleSlug || (saveAsCopy ? undefined : meta.slug),
     folderPath,
   });
 
-  const defaultWorkflow = getDefaultWorkflow(repository, loadedFromRef);
-
-  if (isLoading || !repository) {
-    return null;
-  }
+  // Deleted-branch recovery: the loaded ref is gone, so default to a fresh branch instead of the
+  // configured one or the (gone) preview ref. Only when the repo allows branches; otherwise the
+  // regular default (a write to the configured branch) is the only place the draft can go.
+  const forceBranch = Boolean(recoverToNewBranch) && Boolean(repository.workflows?.includes('branch'));
+  const ref = forceBranch ? generateNewBranchName('dashboard') : getDefaultRef(repository, 'dashboard', loadedFromRef);
 
   return {
     values: {
-      ref: defaultWorkflow === 'branch' ? `dashboard/${timestamp}` : (repository?.branch ?? ''),
+      ref,
       path: dashboardPath,
-      repo: managerIdentity || repository?.name || '',
+      // A new save targets whatever repository actually resolved: when the annotation hint missed,
+      // the name it still carries is a repository that no longer exists
+      repo: isNew ? repository.name : managerIdentity || repository.name,
       comment: '',
       folder: {
         uid: meta.folderUid,
@@ -58,69 +110,102 @@ export function useDefaultValues({ meta, defaultTitle, defaultDescription, loade
       },
       title: defaultTitle,
       description: defaultDescription ?? '',
-      workflow: getDefaultWorkflow(repository, loadedFromRef),
+      copyTags: saveAsCopy ? false : true,
     },
-    isNew: !meta.k8s?.name,
+    isNew,
     repository,
+    status,
   };
 }
 
 export interface ProvisionedDashboardData {
-  isReady: boolean;
-  isLoading: boolean;
-  setIsLoading: Dispatch<SetStateAction<boolean>>;
   defaultValues: ProvisionedDashboardFormData | null;
   repository?: RepositoryView;
-  loadedFromRef?: string;
-  workflowOptions: Array<{ label: string; value: string }>;
-  isNew: boolean;
+  isNew?: boolean;
   readOnly: boolean;
+  canPushToConfiguredBranch: boolean;
+  repoDataStatus: RepoViewStatus;
+  /* error from useGetResourceRepositoryView  */
+  error?: unknown;
 }
 
 /**
  * Custom hook to fetch and prepare data for a provisioned dashboard update/delete form.
- * It retrieves default values, repository information, and workflow options based on the current dashboard state.
+ * It retrieves default values and repository information based on the current dashboard state.
  */
 
-export function useProvisionedDashboardData(dashboard: DashboardScene): ProvisionedDashboardData {
-  const { meta, title: defaultTitle, description: defaultDescription } = dashboard.useState();
+export function useProvisionedDashboardData(
+  dashboard: DashboardScene,
+  view: DashboardRepositoryView,
+  options: {
+    saveAsCopy?: boolean;
+    title?: string;
+    description?: string;
+    recoverToNewBranch?: RecoverToNewBranch;
+  } = {}
+): ProvisionedDashboardData {
+  const { saveAsCopy, title, description, recoverToNewBranch } = options;
+  const { meta, title: dashboardTitle, description: dashboardDescription } = dashboard.useState();
+  const { repository, folder, status, error, isNewSave } = view;
   const [params] = useUrlParams();
-  const [isLoading, setIsLoading] = useState(false);
   const loadedFromRef = params.get('ref') ?? undefined;
+  // Minted once per form: it feeds the fallback filename for a save with no title to slugify, and a
+  // fresh one per recompute would rewrite that filename
+  const [timestamp] = useState(generateTimestamp);
+  // The caller's title is whatever the previous form showed, suffix included, so only a fresh copy gets one
+  const defaultTitle = title ?? (saveAsCopy ? `${dashboardTitle} Copy` : dashboardTitle);
+  const defaultDescription = description ?? dashboardDescription;
 
-  const defaultValuesResult = useDefaultValues({
-    meta,
-    defaultTitle,
-    defaultDescription,
-    loadedFromRef,
-  });
+  // `view` is rebuilt on every render of the lookup; only these fields feed the defaults. A fresh values
+  // object per render would re-run the form's reset effect on every drawer render
+  const defaultValuesResult = useMemo(
+    () =>
+      getDefaultValues({
+        meta,
+        defaultTitle,
+        defaultDescription,
+        loadedFromRef,
+        saveAsCopy,
+        isNew: isNewSave,
+        view: { repository, folder, status, error },
+        timestamp,
+        recoverToNewBranch,
+      }),
+    [
+      meta,
+      defaultTitle,
+      defaultDescription,
+      loadedFromRef,
+      saveAsCopy,
+      isNewSave,
+      repository,
+      folder,
+      status,
+      error,
+      timestamp,
+      recoverToNewBranch,
+    ]
+  );
 
-  if (!defaultValuesResult) {
+  if (defaultValuesResult.status !== RepoViewStatus.Ready) {
     return {
-      isReady: false,
-      isLoading,
-      setIsLoading,
+      canPushToConfiguredBranch: false,
       defaultValues: null,
       repository: undefined,
-      loadedFromRef,
-      workflowOptions: [],
       isNew: false,
       readOnly: true,
+      repoDataStatus: defaultValuesResult.status,
+      error: defaultValuesResult.error,
     };
   }
 
-  const { values, isNew, repository } = defaultValuesResult;
-  const workflowOptions = getWorkflowOptions(repository);
-
+  const { values, isNew, repository: resolvedRepository } = defaultValuesResult;
   return {
-    isReady: true,
     defaultValues: values,
-    repository,
-    loadedFromRef,
-    workflowOptions,
+    repository: resolvedRepository,
+    canPushToConfiguredBranch: getCanPushToConfiguredBranch(resolvedRepository),
     isNew,
-    readOnly: getIsReadOnlyRepo(repository),
-    isLoading,
-    setIsLoading,
+    readOnly: getIsReadOnlyRepo(resolvedRepository),
+    repoDataStatus: defaultValuesResult.status,
   };
 }

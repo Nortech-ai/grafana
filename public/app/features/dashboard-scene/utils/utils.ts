@@ -1,34 +1,48 @@
-import { getDataSourceRef, IntervalVariableModel } from '@grafana/data';
+import { getDataSourceRef, type IntervalVariableModel, type ScopedVars } from '@grafana/data';
 import { t } from '@grafana/i18n';
-import { config, getDataSourceSrv } from '@grafana/runtime';
+import { config, getDataSourceInstanceSettings } from '@grafana/runtime';
+import { FlagKeys, getFeatureFlagClient, useFlagGrafanaScenesFlickeringFix } from '@grafana/runtime/internal';
 import {
-  CancelActivationHandler,
-  CustomVariable,
-  MultiValueVariable,
+  type CancelActivationHandler,
+  type CustomVariable,
+  LocalValueVariable,
+  type MultiValueVariable,
   SceneDataTransformer,
   sceneGraph,
-  SceneObject,
-  SceneObjectState,
+  type SceneObject,
+  SceneObjectBase,
+  type SceneObjectState,
   SceneQueryRunner,
+  SceneVariableSet,
   VizPanel,
   VizPanelMenu,
 } from '@grafana/scenes';
-import { Dashboard, Panel, RowPanel } from '@grafana/schema';
+import { type Dashboard, type Panel, type RowPanel } from '@grafana/schema';
 import { createLogger } from '@grafana/ui';
+import kbn from 'app/core/utils/kbn';
+import { isDashboardNewLayoutsEnabled } from 'app/features/dashboard/api/utils';
+import { type RowItem } from 'app/features/dashboard-scene/scene/layout-rows/RowItem';
+import { type TabItem } from 'app/features/dashboard-scene/scene/layout-tabs/TabItem';
 import { initialIntervalVariableModelState } from 'app/features/variables/interval/reducer';
 
 import { DashboardDatasourceBehaviour } from '../scene/DashboardDatasourceBehaviour';
-import { DashboardLayoutOrchestrator } from '../scene/DashboardLayoutOrchestrator';
-import { DashboardScene, DashboardSceneState } from '../scene/DashboardScene';
+import { type DashboardLayoutOrchestrator } from '../scene/DashboardLayoutOrchestrator';
+import { DashboardScene } from '../scene/DashboardScene';
 import { LibraryPanelBehavior } from '../scene/LibraryPanelBehavior';
 import { VizPanelLinks, VizPanelLinksMenu } from '../scene/PanelLinks';
 import { panelMenuBehavior } from '../scene/PanelMenuBehavior';
 import { UNCONFIGURED_PANEL_PLUGIN_ID } from '../scene/UnconfiguredPanel';
 import { VizPanelHeaderActions } from '../scene/VizPanelHeaderActions';
 import { VizPanelSubHeader } from '../scene/VizPanelSubHeader';
-import { DashboardGridItem } from '../scene/layout-default/DashboardGridItem';
+import { AutoGridLayoutManager } from '../scene/layout-auto-grid/AutoGridLayoutManager';
+import { type DashboardGridItem } from '../scene/layout-default/DashboardGridItem';
+import { DefaultGridLayoutManager } from '../scene/layout-default/DefaultGridLayoutManager';
 import { setDashboardPanelContext } from '../scene/setDashboardPanelContext';
-import { DashboardLayoutManager, isDashboardLayoutManager } from '../scene/types/DashboardLayoutManager';
+import { pluginTransformationsEnabled } from '../scene/systemTransformations';
+import { type DashboardDropTarget } from '../scene/types/DashboardDropTarget';
+import { type DashboardSceneState } from '../scene/types/dashboard';
+
+import { findVizPanelByKey } from './findVizPanel';
 
 export const NEW_PANEL_HEIGHT = 8;
 export const NEW_PANEL_WIDTH = 12;
@@ -38,64 +52,11 @@ const V1_PANEL_PROPERTIES = {
   COLLAPSED: 'collapsed',
 } as const;
 
-export function getVizPanelKeyForPanelId(panelId: number) {
-  return `panel-${panelId}`;
-}
-
-export function getPanelIdForVizPanel(panel: SceneObject): number {
-  return parseInt(panel.state.key!.replace('panel-', ''), 10);
-}
-
 /**
- * This will also try lookup based on panelId
+ * Whether the new panel query errors & notices UI (header popover + dedicated inspector tab) is enabled.
  */
-export function findVizPanelByKey(scene: SceneObject, key: string | undefined): VizPanel | null {
-  if (!key) {
-    return null;
-  }
-
-  const panel = findVizPanelInternal(scene, key);
-  if (panel) {
-    return panel;
-  }
-
-  // Also try to find by panel id
-  const id = parseInt(key, 10);
-  if (isNaN(id)) {
-    return null;
-  }
-
-  return findVizPanelInternal(scene, getVizPanelKeyForPanelId(id));
-}
-
-function findVizPanelInternal(scene: SceneObject, key: string | undefined): VizPanel | null {
-  if (!key) {
-    return null;
-  }
-
-  const panel = sceneGraph.findObject(scene, (obj) => {
-    const objKey = obj.state.key!;
-
-    if (objKey === key) {
-      return true;
-    }
-
-    if (!(obj instanceof VizPanel)) {
-      return false;
-    }
-
-    return false;
-  });
-
-  if (panel) {
-    if (panel instanceof VizPanel) {
-      return panel;
-    } else {
-      throw new Error(`Found panel with key ${key} but it was not a VizPanel`);
-    }
-  }
-
-  return null;
+export function isNewPanelQueryErrorsUIEnabled(): boolean {
+  return getFeatureFlagClient().getBooleanValue(FlagKeys.GrafanaNewPanelQueryErrorsUI, true);
 }
 
 export function findEditPanel(scene: SceneObject, key: string | undefined): VizPanel | null {
@@ -127,6 +88,14 @@ export function findEditPanel(scene: SceneObject, key: string | undefined): VizP
 export function forceRenderChildren(model: SceneObject, recursive?: boolean) {
   model.forEachChild((child) => {
     if (!child.isActive) {
+      return;
+    }
+
+    // forceRender() publishes an empty state change, which is harmless for layout children but
+    // not for the providers attached to an object. SceneQueryRunner re-issues its queries on any
+    // state change of the closest time range, so force rendering a panel's $timeRange makes the
+    // panel query twice. None of these providers render layout, so skip them.
+    if (child === model.state.$timeRange || child === model.state.$data || child === model.state.$variables) {
       return;
     }
 
@@ -184,12 +153,6 @@ export function getIntervalsFromQueryString(query: string | undefined): string[]
   return Array.from(intervals);
 }
 
-// Transform new interval scene model to old interval core model
-export function getIntervalsQueryFromNewIntervalModel(intervals: string[]): string {
-  const variableQuery = Array.isArray(intervals) ? intervals.join(',') : '';
-  return variableQuery;
-}
-
 export function getCurrentValueForOldIntervalModel(variable: IntervalVariableModel, intervals: string[]): string {
   // Handle missing current object or value
   const currentValue = variable.current?.value;
@@ -219,24 +182,6 @@ export function getCurrentValueForOldIntervalModel(variable: IntervalVariableMod
   return intervals[0];
 }
 
-export function getQueryRunnerFor(sceneObject: SceneObject | undefined): SceneQueryRunner | undefined {
-  if (!sceneObject) {
-    return undefined;
-  }
-
-  const dataProvider = sceneObject.state.$data ?? sceneObject.parent?.state.$data;
-
-  if (dataProvider instanceof SceneQueryRunner) {
-    return dataProvider;
-  }
-
-  if (dataProvider instanceof SceneDataTransformer) {
-    return getQueryRunnerFor(dataProvider);
-  }
-
-  return undefined;
-}
-
 export function getDashboardSceneFor(sceneObject: SceneObject): DashboardScene {
   const root = sceneObject.getRoot();
 
@@ -259,42 +204,42 @@ export function getClosestVizPanel(sceneObject: SceneObject): VizPanel | null {
   return null;
 }
 
-export function getDefaultVizPanel(): VizPanel {
-  const defaultPluginId =
-    config.featureToggles.dashboardNewLayouts || config.featureToggles.newVizSuggestions
-      ? UNCONFIGURED_PANEL_PLUGIN_ID
-      : 'timeseries';
+export function getDefaultPluginId(): string {
+  return isDashboardNewLayoutsEnabled() ? UNCONFIGURED_PANEL_PLUGIN_ID : 'timeseries';
+}
 
-  const newPanelTitle =
-    config.featureToggles.newVizSuggestions && defaultPluginId === UNCONFIGURED_PANEL_PLUGIN_ID
-      ? ''
-      : t('dashboard.new-panel-title', 'New panel');
+export async function getDefaultVizPanel(): Promise<VizPanel> {
+  const defaultPluginId = getDefaultPluginId();
+
+  const newPanelTitle = t('dashboard.new-panel-title', 'New panel');
+
+  const datasourceSettings = await getDataSourceInstanceSettings(null);
 
   return new VizPanel({
+    // Runtime only, from the rollout flag - it is deliberately not part of the save model.
+    applyPluginTransformations: pluginTransformationsEnabled(),
     title: newPanelTitle,
     pluginId: defaultPluginId,
     seriesLimit: config.panelSeriesLimit,
     titleItems: [new VizPanelLinks({ menu: new VizPanelLinksMenu({}) })],
     hoverHeaderOffset: 0,
     $behaviors: [],
-    subHeader: new VizPanelSubHeader({
-      hideNonApplicableDrilldowns: !config.featureToggles.perPanelNonApplicableDrilldowns,
-    }),
+    subHeader: new VizPanelSubHeader({}),
     extendPanelContext: setDashboardPanelContext,
     menu: new VizPanelMenu({
       $behaviors: [panelMenuBehavior],
     }),
-    headerActions: new VizPanelHeaderActions({
-      hideGroupByAction: !config.featureToggles.panelGroupBy,
-    }),
-    $data: new SceneDataTransformer({
-      $data: new SceneQueryRunner({
-        queries: [{ refId: 'A' }],
-        datasource: getDataSourceRef(getDataSourceSrv().getInstanceSettings(null)!),
-        $behaviors: [new DashboardDatasourceBehaviour({})],
-      }),
-      transformations: [],
-    }),
+    headerActions: new VizPanelHeaderActions({}),
+    $data: datasourceSettings
+      ? new SceneDataTransformer({
+          $data: new SceneQueryRunner({
+            queries: [{ refId: 'A' }],
+            datasource: getDataSourceRef(datasourceSettings),
+            $behaviors: [new DashboardDatasourceBehaviour({})],
+          }),
+          transformations: [],
+        })
+      : undefined,
   });
 }
 
@@ -380,23 +325,6 @@ export function forceActivateFullSceneObjectTree(so: SceneObject): CancelActivat
  */
 export const activateInActiveParents = activateSceneObjectAndParentTree;
 
-export function getLayoutManagerFor(sceneObject: SceneObject): DashboardLayoutManager {
-  let parent = sceneObject.parent;
-
-  while (parent) {
-    if (isDashboardLayoutManager(parent)) {
-      return parent;
-    }
-    parent = parent.parent;
-  }
-
-  throw new Error('Could not find layout manager for scene object');
-}
-
-export function getGridItemKeyForPanelId(panelId: number): string {
-  return `grid-item-${panelId}`;
-}
-
 export function useDashboard(scene: SceneObject): DashboardScene {
   return getDashboardSceneFor(scene);
 }
@@ -416,9 +344,85 @@ export function useInterpolatedTitle<T extends SceneObjectState & { title?: stri
   return sceneGraph.interpolate(scene, title, undefined, 'text');
 }
 
+type RepeatableSectionState = SceneObjectState & {
+  repeatByVariable?: string;
+  repeatSourceKey?: string;
+};
+
+export function interpolateSectionTitle<T extends RepeatableSectionState>(
+  scene: SceneObject<T>,
+  value: string | undefined | null
+): string {
+  if (value === '' || value == null) {
+    return '';
+  }
+
+  // Section titles/slugs should resolve in local scene scope so they can
+  // use ancestor section variables (including repeat-local variables).
+  if (scene.state.repeatByVariable || scene.state.repeatSourceKey) {
+    return sceneGraph.interpolate(scene, value, getRepeatLocalScopedVars(scene), 'text');
+  }
+  return sceneGraph.interpolate(scene, value, undefined, 'text');
+}
+
+const getSlug = (item: TabItem | RowItem) => interpolateSectionTitle(item, item.state.title || '').replace(/ +/g, '-');
+
+export function getSlugForRowOrTab<T extends TabItem | RowItem>(newItem: T, items: T[]): string {
+  const baseSlug = getSlug(newItem);
+  const sameSlugs = items.filter((item) => getSlug(item) === baseSlug);
+
+  if (sameSlugs.length > 1) {
+    const slugIndex = sameSlugs.findIndex((item) => item === newItem);
+    if (slugIndex > 0) {
+      return `${baseSlug}__${slugIndex + 1}`;
+    }
+  }
+  return baseSlug;
+}
+
+export function getLegacySlugForRowOrTab(tab: TabItem | RowItem): string {
+  return kbn.slugifyForUrl(interpolateSectionTitle(tab, tab.state.title || ''));
+}
+
+function getRepeatLocalScopedVars<T extends RepeatableSectionState>(scene: SceneObject<T>): ScopedVars | undefined {
+  const variableSet = scene.state.$variables;
+  if (!(variableSet instanceof SceneVariableSet)) {
+    return undefined;
+  }
+
+  const repeatLocalVariable = variableSet.state.variables.find((variable) => variable instanceof LocalValueVariable);
+  if (!(repeatLocalVariable instanceof LocalValueVariable)) {
+    return undefined;
+  }
+
+  return {
+    [repeatLocalVariable.state.name]: {
+      value: repeatLocalVariable.getValue(),
+      text: repeatLocalVariable.state.text,
+    },
+  };
+}
+
 export function getLayoutOrchestratorFor(scene: SceneObject): DashboardLayoutOrchestrator | undefined {
   return getDashboardSceneFor(scene).state.layoutOrchestrator;
 }
+
+export const getLayoutForObject = (
+  object: DashboardDropTarget | SceneObject<SceneObjectState> | DashboardScene
+): AutoGridLayoutManager | DefaultGridLayoutManager | null => {
+  const gridManagerForObject = sceneGraph.findObject(
+    object,
+    (currentSceneObject) =>
+      currentSceneObject instanceof AutoGridLayoutManager || currentSceneObject instanceof DefaultGridLayoutManager
+  );
+  if (
+    gridManagerForObject instanceof AutoGridLayoutManager ||
+    gridManagerForObject instanceof DefaultGridLayoutManager
+  ) {
+    return gridManagerForObject;
+  }
+  return null;
+};
 
 // @returns true if the panel is a valid library panel reference
 // a valid library panel reference is a panel with this
@@ -465,5 +469,12 @@ export const dashboardLog = createLogger('Dashboard');
  */
 export function hasActualSaveChanges(dashboard: DashboardScene) {
   const changes = dashboard.getDashboardChanges();
-  return !!changes.diffCount;
+  return !!changes.diffCount || !!changes.hasFolderChanges || !!changes.hasPredefinedVariablesChanges;
+}
+
+export function useScenesFlickeringFix() {
+  const scenesFlickeringFix = useFlagGrafanaScenesFlickeringFix();
+  if (scenesFlickeringFix) {
+    SceneObjectBase.RENDER_BEFORE_ACTIVATION_DEFAULT = true;
+  }
 }

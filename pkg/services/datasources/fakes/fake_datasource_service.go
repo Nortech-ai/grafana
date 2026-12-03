@@ -7,6 +7,7 @@ import (
 	"github.com/grafana/authlib/types"
 	sdkhttpclient "github.com/grafana/grafana-plugin-sdk-go/backend/httpclient"
 
+	"github.com/grafana/grafana/pkg/apis/datasource/v0alpha1"
 	"github.com/grafana/grafana/pkg/infra/httpclient"
 	"github.com/grafana/grafana/pkg/services/datasources"
 )
@@ -20,7 +21,12 @@ type FakeDataSourceService struct {
 	DataSourceHeaders map[string]http.Header
 }
 
-var _ datasources.DataSourceService = &FakeDataSourceService{}
+// ListConnections implements datasources.DataSourceService.
+func (s *FakeDataSourceService) ListConnections(ctx context.Context, query v0alpha1.DataSourceConnectionQuery) (*v0alpha1.DataSourceConnectionList, error) {
+	return &v0alpha1.DataSourceConnectionList{}, nil
+}
+
+var _ datasources.DataSourceService = (*FakeDataSourceService)(nil)
 
 func (s *FakeDataSourceService) GetDataSource(ctx context.Context, query *datasources.GetDataSourceQuery) (*datasources.DataSource, error) {
 	for _, dataSource := range s.DataSources {

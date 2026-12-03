@@ -4,16 +4,15 @@
       "label-advanced": "Дополнительно"
     },
     "advanced-resource-picker": {
-      "aria-label-add": "Добавить",
       "aria-label-remove": "Удалить",
       "button-add-resource": "Добавить ресурс",
       "button-add-resource-uri": "Добавить URI ресурса",
       "label-namespace": "Пространство имен",
-      "label-region": "Область",
+      "label-region": "Регион",
       "label-resource-group": "Группа ресурсов",
       "label-resource-name": "Имя ресурса",
       "label-resource-number": "Ресурс {{resourceNum}}",
-      "label-resource-uri": "",
+      "label-resource-uri": "URI ресурса",
       "label-subscription": "Подписка",
       "placeholder-resource-name": "имя",
       "tooltip-region": "Область кода ресурса. Необязательно для одного ресурса, но обязательно при выборе нескольких.",
@@ -34,17 +33,30 @@
     },
     "app-registration-credentials": {
       "aria-label-azure-cloud": "Azure Cloud",
+      "aria-label-client-certificate": "Сертификат клиента",
       "aria-label-client-id": "Идентификатор клиента",
       "aria-label-client-secret": "Секрет клиента",
+      "aria-label-private-key": "Секретный ключ",
+      "aria-label-private-key-password": "Пароль сертификата",
       "aria-label-symbol-client-secret": "Секрет клиента",
       "aria-label-tenant-id": "Идентификатор клиента",
+      "description-certificate-format": "Выберите формат сертификата (PEM-сертификаты должны быть в формате PEM с обычным текстом, а PFX-сертификаты — в формате PFX с кодировкой Base64)",
       "label-azure-cloud": "Azure Cloud",
+      "label-certificate-format": "Формат",
+      "label-client-certificate": "Сертификат клиента",
       "label-client-id": "Идентификатор приложения (клиента)",
       "label-client-secret": "Секрет клиента",
+      "label-private-key": "Секретный ключ",
       "label-symbol-client-secret": "Секрет клиента",
+      "label-symbol-private-key-password": "Пароль сертификата",
       "label-tenant-id": "Идентификатор каталога (клиента)",
       "placeholder-symbol-client-secret": "установлен",
       "reset-symbol-client-secret": "Сброс"
+    },
+    "auxiliary-logs-toggle": {
+      "aria-label-enable-auxiliary-logs": "Вспомогательные логи",
+      "description-auxiliary-logs": "Включение этой функции влечет за собой затраты на каждый запрос Azure Monitor на панелях дашбордов, связанный с таблицами для <2>вспомогательных логов</2>. Вспомогательные логи не имеют SLA по времени ответа, предназначены только для специальных запросов и анализа данных и не должны использоваться для дашбордов, требующих данных в реальном времени, или для функции оповещения.",
+      "label-enable-auxiliary-logs": "Включить вспомогательные логи"
     },
     "azure-cheat-sheet": {
       "aria-label-raw-query": "Необработанный запрос {{queryDisplayName}}",
@@ -63,13 +75,18 @@
     },
     "azure-credentials-form": {
       "description-authentication": "Выберите тип аутентификации для служб Azure.",
-      "label-authentication": "Аутентификация",
+      "label-authentication": "Тип аутентификации",
       "title-authentication": "Аутентификация"
     },
     "basic-logs-toggle": {
       "aria-label-enable-basic-logs": "Базовые журналы",
       "description-basic-logs": "Включение этой функции влечет за собой затраты на каждый запрос Azure Monitor на панелях дашбордов, связанный с таблицами для <2>базовых журналов</2>.",
       "label-enable-basic-logs": "Включить базовые журналы"
+    },
+    "batch-api-toggle": {
+      "aria-label-enable-batch-api": "Пакетный API",
+      "description-batch-api": "Объединяет запросы к нескольким ресурсам в один, повышая производительность для больших дашбордов. Требуется роль <2>Monitoring Reader</2> на уровне подписки для <6>metrics.monitor.azure.com</6>. <9>Дополнительная плата может взиматься</9> сверх бесплатного тарифа.",
+      "label-enable-batch-api": "Включить пакетный API"
     },
     "config-editor": {
       "description-additional-settings": "Дополнительные параметры — это необязательные настройки, которые позволяют получить больший контроль над источником данных. К таким параметрам относятся Secure Socks Proxy, время ожидания запроса и пересылаемые файлы cookie.",
@@ -93,7 +110,11 @@
       "load-subscriptions": "Загрузить подписки"
     },
     "dimension-fields": {
-      "aria-label-remove": "Удалить",
+      "aria-label-field": "Поле измерения {{position}}",
+      "aria-label-operator": "Оператор измерения {{position}}",
+      "aria-label-remove": "Удалить измерение {{position}}",
+      "aria-label-value": "Значение измерения {{position}}",
+      "aria-label-values": "Значения измерения {{position}}",
       "label-dimensions": "Размеры",
       "placeholder-field": "Поле",
       "placeholder-operation": "Операция",
@@ -166,25 +187,60 @@
       "tooltip-limit": "Установите ограничение по количеству возвращаемых строк (по умолчанию — 1000)."
     },
     "logs-management": {
+      "body-auxiliary-logs-queries": "Действительно перейти на вспомогательные логи?",
       "body-basic-logs-queries": "Действительно перейти на базовые журналы?",
       "confirmText-confirm": "Подтвердить",
+      "description-auxiliary-logs-queries": "Запросы к вспомогательным логам являются платными. Затраты зависят от объема сканируемых данных. Вспомогательные логи не имеют SLA по времени ответа и не должны использоваться для дашбордов, требующих данных в реальном времени, или для функции оповещения.",
       "description-basic-logs-queries": "Запросы базовых журналов являются платными. Затраты зависят от объема сканируемых данных.",
+      "label-analytics": "Аналитические",
+      "label-auxiliary": "Вспомогательные",
+      "label-basic": "Базовые",
       "label-logs": "Журналы",
+      "title-auxiliary-logs-queries": "Запросы к вспомогательным логам",
       "title-basic-logs-queries": "Запросы базовых журналов",
-      "tooltip-logs": "Указывает, следует ли выполнять запросы базовых или аналитических журналов."
+      "tooltip-logs": "Указывает, следует ли выполнять запросы базовых или аналитических журналов.",
+      "tooltip-logs-all": "Определяет, следует ли выполнять запросы к аналитическим, базовым или вспомогательным логам.",
+      "tooltip-logs-aux": "Определяет, следует ли выполнять запросы к аналитическим или вспомогательным логам."
     },
     "logs-query-builder": {
       "title-no-tables": "Ресурс загружен, но без таблиц"
     },
     "logs-query-editor": {
       "learn-more": "Подробнее",
-      "view-query": "Просмотр запроса на портале Azure"
+      "notice-auxiliary-single-resource": "При использовании вспомогательных логов можно выбирать только один ресурс за раз.",
+      "notice-basic-single-resource": "При использовании базовых логов можно выбирать только один ресурс за раз.",
+      "notice-same-resource-type": "Можно выбирать только элементы одного и того же типа ресурса.",
+      "tier-switch-body-analytics": "<0>{{tableName}}</0> — это аналитическая таблица.",
+      "tier-switch-body-auxiliary": "<0>{{tableName}}</0> — это таблица вспомогательных логов. Она является платной (затраты зависят от объема сканируемых данных), не имеет SLA по времени ответа и не подходит для сценариев работы в реальном времени или отправки оповещений.",
+      "tier-switch-body-basic": "<0>{{tableName}}</0> — это таблица базовых логов. Она является платной (затраты зависят от объема сканируемых данных).",
+      "tier-switch-revert": "Вернуться к {{fromTier}}",
+      "tier-switch-title": "Уровень запросов установлен на {{toTier}}",
+      "view-query": "Просмотр запроса на портале Azure",
+      "warning-auxiliary-data-ingested": "При выполнении этот запрос к вспомогательным логам обрабатывает {{dataIngested}} ГиБ данных. Вспомогательные логи не имеют SLA по времени ответа и не подходят для сценариев работы в реальном времени или отправки оповещений. ",
+      "warning-auxiliary-raw": "Это запрос к вспомогательным логам. Он использует конечную точку поиска, является платным (затраты зависят от объема сканируемых данных), не имеет SLA по времени ответа и не подходит для сценариев работы в реальном времени или отправки оповещений. В этом режиме нельзя отправлять запросы к таблицам плана «Аналитика» — для них используйте уровень аналитики. ",
+      "warning-basic-raw": "Это запрос к базовым логам. Он использует конечную точку поиска и является платным (затраты зависят от объема сканируемых данных). В этом режиме нельзя отправлять запросы к таблицам плана «Аналитика» — для них используйте уровень аналитики. ",
+      "warning-data-ingested": "При выполнении этот запрос обрабатывает {{dataIngested}} ГиБ данных. "
+    },
+    "logs-table-section": {
+      "description-auxiliary-disabled": "Эта таблица относится к плану «Вспомогательные логи». Чтобы выполнять к ней запросы, включите «Вспомогательные логи» в параметрах источника данных.",
+      "description-auxiliary-enabled": "При выборе этой таблицы режим запроса переключится на вспомогательные логи",
+      "description-basic-disabled": "Эта таблица относится к плану «Базовые логи». Чтобы выполнять к ней запросы, включите «Базовые логи» в параметрах источника данных.",
+      "description-basic-enabled": "При выборе этой таблицы режим запроса переключится на базовые логи",
+      "description-plan-unavailable": "Невозможно выбрать эту таблицу, поскольку не удалось определить ее план логов.",
+      "label-all-columns": "Все столбцы"
     },
     "metric-name-field": {
       "label-metric": "Метрика"
     },
     "metric-namespace-field": {
       "label-metric-namespace": "Пространство имен метрик"
+    },
+    "metrics-query-editor": {
+      "selection-notice-batch": "Вы можете выбирать элементы ресурса одного типа из разных подписок и регионов. Ресурсы из разных подписок или регионов запрашиваются по отдельности. Ошибка в одном запросе не влияет на остальные. Чтобы выбрать ресурсы другого типа, сначала отмените текущий выбор.",
+      "selection-notice-standard": "Вы можете выбирать элементы ресурса одного типа и местоположения. Чтобы выбрать ресурсы другого типа или местоположения, сначала отмените текущий выбор."
+    },
+    "monitor-config": {
+      "title-features": "Особенности"
     },
     "nested-row": {
       "text-loading": "Загрузка…"
@@ -198,13 +254,16 @@
       "label-order-by": "Упорядочить по",
       "tooltip-order-by": "Сортируйте результаты по одному или нескольким столбцам в порядке возрастания или убывания"
     },
+    "pagination": {
+      "results-truncated-message": "Загрузка остановлена после стр. {{maxPages}}. Некоторые результаты могут быть пропущены.",
+      "results-truncated-title": "Azure Monitor"
+    },
     "query-editor": {
       "alert-error-occurred": "Ошибка при запросе метаданных из Azure Monitor"
     },
     "query-header": {
       "aria-label-kick-start": "Кнопка запуска запроса журналов Azure",
       "body-switching-to-builder": "Переключение на конструктор приведет к отмене текущего KQL-запроса и очистке редактора KQL. Вы уверены?",
-      "body-switching-to-kql": "Переключение на KQL приведет к отмене текущих настроек конструктора. Вы уверены?",
       "button-kick-start-your-query": "Запустить запрос",
       "button-run-query": "Выполнить запрос",
       "confirmText-switch-to": "Переключиться на {{newMode}}",
@@ -227,26 +286,26 @@
       "select-resource": "Выбрать ресурс"
     },
     "resource-picker": {
-      "browse-tab": "",
+      "browse-tab": "Поиск",
       "button-apply": "Применить",
       "button-cancel": "Отмена",
       "header-location": "Расположение",
-      "header-resource-group": "",
-      "header-scope": "Область применения",
+      "header-resource-group": "Группа ресурсов",
+      "header-scope": "Область",
       "header-type": "Тип",
       "heading-selection": "Выбор",
-      "locations-filter": "",
-      "locations-filter-placeholder": "",
-      "recent-tab": "",
+      "locations-filter": "Местоположения",
+      "locations-filter-placeholder": "Выбрать местоположение",
+      "recent-tab": "Последние",
       "result-limit": "Показано первых результатов: {{numResults}}",
-      "subscriptions-filter": "",
-      "subscriptions-filter-placeholder": "",
+      "subscriptions-filter": "Подписки",
+      "subscriptions-filter-placeholder": "Выбрать подписку",
       "text-loading": "Загрузка…",
-      "text-no-recent-resources": "",
+      "text-no-recent-resources": "Последние ресурсы не найдены",
       "text-no-resources": "Ресурсы не найдены",
       "title-error-occurred": "Ошибка при запросе ресурсов из Azure Monitor",
-      "types-filter": "",
-      "types-filter-placeholder": ""
+      "types-filter": "Типы ресурсов",
+      "types-filter-placeholder": "Выбрать тип ресурса"
     },
     "scope-selector": {
       "label": "Область"
@@ -275,7 +334,7 @@
       "label-time-column": "Столбец времени",
       "label-time-range": "Временной диапазон",
       "tooltip-time-column": "<0>Указывает столбец времени, используемый для фильтрации. По умолчанию используется первый столбец таблиц (<1>Временной диапазон</1>), первый найденный столбец (<3>дата и время</3>) или <5>время создания</5>.</0>",
-      "tooltip-time-range": "<0>Указывает временной диапазон, используемый для запроса. При выборе параметра <1>Запрос</1> будут использованы только временные диапазоны, указанные в запросе. При выборе параметра <3>Дашборд</3> будет использован только временной диапазон Grafana. В режиме создания журналов будет использоваться только время дашборда.</0>"
+      "tooltip-time-range": "<0>Указывает временной интервал, используемый для запроса. При выборе параметра <1>Запрос</1> будут использованы только временные интервалы, указанные в запросе. При выборе параметра <3>Дашборд</3> будет использован только временной интервал Grafana.</0>"
     },
     "top-field": {
       "label-top": "Верх"
@@ -297,6 +356,8 @@
     },
     "variable-editor": {
       "aria-label-select-custom-namespace": "Выбрать пользовательское пространство имен",
+      "aria-label-select-dimension-name": "Выбрать название измерения",
+      "aria-label-select-metric-name": "Выбрать имя метрики",
       "aria-label-select-namespace": "Выбрать пространство имен",
       "aria-label-select-query-type": "Выбрать тип запроса",
       "aria-label-select-region": "Выбрать область",
@@ -304,9 +365,11 @@
       "aria-label-select-resource-group": "Выбрать группу ресурсов",
       "aria-label-select-subscription": "Выбрать подписку",
       "label-custom-namespace": "Пользовательское пространство имен",
+      "label-dimension-name": "Название измерения",
+      "label-metric-name": "Имя метрики",
       "label-namespace": "Пространство имен",
       "label-query-type": "Тип запроса",
-      "label-region": "Область",
+      "label-region": "Регион",
       "label-resource": "Ресурс",
       "label-resource-group": "Группа ресурсов",
       "label-resource-type": "Тип ресурса",

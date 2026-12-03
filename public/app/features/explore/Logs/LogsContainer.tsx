@@ -1,34 +1,33 @@
-import { PureComponent } from 'react';
-import * as React from 'react';
-import { connect, ConnectedProps } from 'react-redux';
+import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { connect, type ConnectedProps } from 'react-redux';
 
 import {
-  AbsoluteTimeRange,
+  type AbsoluteTimeRange,
   hasLogsContextSupport,
   hasLogsContextUiSupport,
-  LoadingState,
-  LogRowModel,
-  RawTimeRange,
-  EventBus,
-  SplitOpen,
-  DataFrame,
+  type LoadingState,
+  type LogRowModel,
+  type RawTimeRange,
+  type EventBus,
+  type SplitOpen,
+  type DataFrame,
   SupplementaryQueryType,
-  DataQueryResponse,
-  LogRowContextOptions,
-  DataSourceWithLogsContextSupport,
-  DataSourceApi,
+  type DataQueryResponse,
+  type LogRowContextOptions,
+  type DataSourceWithLogsContextSupport,
+  type DataSourceApi,
   hasToggleableQueryFiltersSupport,
-  DataSourceWithQueryModificationSupport,
+  type DataSourceWithQueryModificationSupport,
   hasQueryModificationSupport,
 } from '@grafana/data';
 import { t } from '@grafana/i18n';
-import { getDataSourceSrv } from '@grafana/runtime';
-import { DataQuery } from '@grafana/schema';
+import { getDataSourceInstance } from '@grafana/runtime';
+import { type DataQuery } from '@grafana/schema';
 import { PanelChrome } from '@grafana/ui';
 import { MIXED_DATASOURCE_NAME } from 'app/plugins/datasource/mixed/MixedDataSource';
-import { GetFieldLinksFn } from 'app/plugins/panel/logs/types';
-import { ExploreItemState } from 'app/types/explore';
-import { StoreState } from 'app/types/store';
+import { type GetFieldLinksFn } from 'app/plugins/panel/logs/types';
+import { type ExploreItemState } from 'app/types/explore';
+import { type StoreState } from 'app/types/store';
 
 import { getTimeZone } from '../../profile/state/selectors';
 import { loadSupplementaryQueryData, selectIsWaitingForData, setSupplementaryQueryEnabled } from '../state/query';
@@ -36,7 +35,7 @@ import { updateTimeRange, loadMoreLogs } from '../state/time';
 import { LiveTailControls } from '../useLiveTailControls';
 import { getFieldLinksForExplore } from '../utils/links';
 
-import { LiveLogsWithTheme } from './LiveLogs';
+import { LiveLogs } from './LiveLogs';
 import { Logs } from './Logs';
 import { LogsCrossFadeTransition } from './utils/LogsCrossFadeTransition';
 
@@ -63,39 +62,67 @@ type DataSourceInstance =
   | (DataSourceApi<DataQuery> & DataSourceWithLogsContextSupport<DataQuery>)
   | (DataSourceApi<DataQuery> & DataSourceWithQueryModificationSupport<DataQuery>);
 
-interface LogsContainerState {
-  dsInstances: Record<string, DataSourceInstance>;
+function getQuery(
+  queries: DataQuery[] | undefined,
+  row: LogRowModel,
+  datasource: DataSourceApi<DataQuery> & DataSourceWithLogsContextSupport<DataQuery>
+) {
+  return (queries ?? []).find(
+    (q) => q.refId === row.dataFrame.refId && q.datasource != null && q.datasource.type === datasource.type
+  );
 }
 
-class LogsContainer extends PureComponent<LogsContainerProps, LogsContainerState> {
-  state: LogsContainerState = {
-    dsInstances: {},
-  };
+const LogsContainer = memo(function LogsContainer({
+  loading,
+  loadingState,
+  logRows,
+  logsMeta,
+  logsSeries,
+  logsQueries,
+  onClickFilterLabel,
+  onClickFilterOutLabel,
+  onStartScanning,
+  onStopScanning,
+  absoluteRange,
+  timeZone,
+  visibleRange,
+  scanning,
+  range,
+  width,
+  splitOpenFn,
+  isLive,
+  isPaused,
+  clearedAtIndex,
+  exploreId,
+  logsVolume,
+  onPinLineCallback,
+  datasourceInstance,
+  panelState,
+  logsFrames,
+  isFilterLabelActive,
+  onClickFilterString,
+  onClickFilterOutString,
+  eventBus,
+  updateTimeRange,
+  loadMoreLogs,
+  loadSupplementaryQueryData,
+  setSupplementaryQueryEnabled,
+}: LogsContainerProps) {
+  const [dsInstances, setDsInstances] = useState<Record<string, DataSourceInstance>>({});
 
-  componentDidMount() {
-    this.updateDataSourceInstances();
-  }
-
-  componentDidUpdate(prevProps: LogsContainerProps) {
-    if (prevProps.logsQueries !== this.props.logsQueries) {
-      this.updateDataSourceInstances();
-    }
-  }
-
-  private updateDataSourceInstances() {
-    const { logsQueries, datasourceInstance } = this.props;
+  const updateDataSourceInstances = useCallback(() => {
     if (!logsQueries || !datasourceInstance) {
       return;
     }
 
-    const dsInstances: Record<string, DataSourceInstance> = {};
+    const instances: Record<string, DataSourceInstance> = {};
 
     // Not in mixed mode.
     if (datasourceInstance.uid !== MIXED_DATASOURCE_NAME) {
       logsQueries.forEach(({ refId }) => {
-        dsInstances[refId] = datasourceInstance;
+        instances[refId] = datasourceInstance;
       });
-      this.setState({ dsInstances });
+      setDsInstances(instances);
       return;
     }
 
@@ -105,17 +132,9 @@ class LogsContainer extends PureComponent<LogsContainerProps, LogsContainerState
       if (!query.datasource) {
         continue;
       }
-      const mustCheck = !dsInstances[query.refId] || dsInstances[query.refId].uid !== query.datasource.uid;
+      const mustCheck = !instances[query.refId] || instances[query.refId].uid !== query.datasource.uid;
       if (mustCheck) {
-        dsPromises.push(
-          new Promise((resolve) => {
-            getDataSourceSrv()
-              .get(query.datasource)
-              .then((ds) => {
-                resolve({ ds, refId: query.refId });
-              });
-          })
-        );
+        dsPromises.push(getDataSourceInstance(query.datasource).then((ds) => ({ ds, refId: query.refId })));
       }
     }
 
@@ -123,239 +142,208 @@ class LogsContainer extends PureComponent<LogsContainerProps, LogsContainerState
       return;
     }
 
-    Promise.all(dsPromises).then((instances) => {
-      instances.forEach(({ ds, refId }) => {
-        dsInstances[refId] = ds;
+    Promise.all(dsPromises).then((resolved) => {
+      resolved.forEach(({ ds, refId }) => {
+        instances[refId] = ds;
       });
-      this.setState({ dsInstances });
+      setDsInstances(instances);
     });
+  }, [logsQueries, datasourceInstance]);
+
+  useEffect(() => {
+    updateDataSourceInstances();
+  }, [updateDataSourceInstances]);
+
+  const onChangeTime = useCallback(
+    (absoluteRange: AbsoluteTimeRange) => {
+      updateTimeRange({ exploreId, absoluteRange });
+    },
+    [exploreId, updateTimeRange]
+  );
+
+  const handleLoadMoreLogs = useCallback(
+    (absoluteRange: AbsoluteTimeRange) => {
+      loadMoreLogs({ exploreId, absoluteRange });
+    },
+    [exploreId, loadMoreLogs]
+  );
+
+  const getLogRowContext = useCallback(
+    async (row: LogRowModel, origRow: LogRowModel, options: LogRowContextOptions): Promise<DataQueryResponse> => {
+      if (!origRow.dataFrame.refId || !dsInstances[origRow.dataFrame.refId]) {
+        return { data: [] };
+      }
+
+      const ds = dsInstances[origRow.dataFrame.refId];
+      if (!hasLogsContextSupport(ds)) {
+        return { data: [] };
+      }
+
+      const query = getQuery(logsQueries, origRow, ds);
+      return query ? ds.getLogRowContext(row, options, query) : { data: [] };
+    },
+    [dsInstances, logsQueries]
+  );
+
+  const getLogRowContextQuery = useCallback(
+    async (row: LogRowModel, options?: LogRowContextOptions, cacheFilters = true): Promise<DataQuery | null> => {
+      if (!row.dataFrame.refId || !dsInstances[row.dataFrame.refId]) {
+        return null;
+      }
+
+      const ds = dsInstances[row.dataFrame.refId];
+      if (!hasLogsContextSupport(ds)) {
+        return null;
+      }
+
+      const query = getQuery(logsQueries, row, ds);
+      return query && ds.getLogRowContextQuery ? ds.getLogRowContextQuery(row, options, query, cacheFilters) : null;
+    },
+    [dsInstances, logsQueries]
+  );
+
+  const getLogRowContextUi = useCallback(
+    (row: LogRowModel, runContextQuery?: () => void): ReactNode => {
+      if (!row.dataFrame.refId || !dsInstances[row.dataFrame.refId]) {
+        return <></>;
+      }
+
+      const ds = dsInstances[row.dataFrame.refId];
+      if (!hasLogsContextSupport(ds)) {
+        return <></>;
+      }
+
+      const query = getQuery(logsQueries, row, ds);
+      return query && hasLogsContextUiSupport(ds) && ds.getLogRowContextUi ? (
+        ds.getLogRowContextUi(row, runContextQuery, query)
+      ) : (
+        <></>
+      );
+    },
+    [dsInstances, logsQueries]
+  );
+
+  const showContextToggle = useCallback(
+    (row?: LogRowModel): boolean => {
+      if (!row?.dataFrame.refId || !dsInstances[row.dataFrame.refId]) {
+        return false;
+      }
+      return hasLogsContextSupport(dsInstances[row.dataFrame.refId]);
+    },
+    [dsInstances]
+  );
+
+  const getFieldLinks = useCallback<GetFieldLinksFn>(
+    (field, rowIndex, dataFrame, vars) =>
+      getFieldLinksForExplore({ field, rowIndex, splitOpenFn, range, dataFrame, vars }),
+    [splitOpenFn, range]
+  );
+
+  const logDetailsFilterAvailable = useMemo(
+    () =>
+      Object.values(dsInstances).some(
+        (ds) => ds?.modifyQuery || hasQueryModificationSupport(ds) || hasToggleableQueryFiltersSupport(ds)
+      ),
+    [dsInstances]
+  );
+
+  const filterValueAvailable = useMemo(
+    () =>
+      Object.values(dsInstances).some(
+        (ds) => hasQueryModificationSupport(ds) && ds?.getSupportedQueryModifications().includes('ADD_STRING_FILTER')
+      ),
+    [dsInstances]
+  );
+
+  const filterOutValueAvailable = useMemo(
+    () =>
+      Object.values(dsInstances).some(
+        (ds) =>
+          hasQueryModificationSupport(ds) && ds?.getSupportedQueryModifications().includes('ADD_STRING_FILTER_OUT')
+      ),
+    [dsInstances]
+  );
+
+  const loadLogsVolumeData = useCallback(() => {
+    loadSupplementaryQueryData(exploreId, SupplementaryQueryType.LogsVolume);
+  }, [exploreId, loadSupplementaryQueryData]);
+
+  const onSetLogsVolumeEnabled = useCallback(
+    (enabled: boolean) => {
+      setSupplementaryQueryEnabled(exploreId, enabled, SupplementaryQueryType.LogsVolume);
+    },
+    [exploreId, setSupplementaryQueryEnabled]
+  );
+
+  if (!logRows) {
+    return null;
   }
 
-  onChangeTime = (absoluteRange: AbsoluteTimeRange) => {
-    const { exploreId, updateTimeRange } = this.props;
-    updateTimeRange({ exploreId, absoluteRange });
-  };
-
-  loadMoreLogs = (absoluteRange: AbsoluteTimeRange) => {
-    const { exploreId, loadMoreLogs } = this.props;
-    loadMoreLogs({ exploreId, absoluteRange });
-  };
-
-  private getQuery(
-    logsQueries: DataQuery[] | undefined,
-    row: LogRowModel,
-    datasourceInstance: DataSourceApi<DataQuery> & DataSourceWithLogsContextSupport<DataQuery>
-  ) {
-    // we need to find the query, and we need to be very sure that it's a query
-    // from this datasource
-    return (logsQueries ?? []).find(
-      (q) => q.refId === row.dataFrame.refId && q.datasource != null && q.datasource.type === datasourceInstance.type
-    );
-  }
-
-  getLogRowContext = async (
-    row: LogRowModel,
-    origRow: LogRowModel,
-    options: LogRowContextOptions
-  ): Promise<DataQueryResponse> => {
-    const { logsQueries } = this.props;
-
-    if (!origRow.dataFrame.refId || !this.state.dsInstances[origRow.dataFrame.refId]) {
-      return Promise.resolve({
-        data: [],
-      });
-    }
-
-    const ds = this.state.dsInstances[origRow.dataFrame.refId];
-    if (!hasLogsContextSupport(ds)) {
-      return Promise.resolve({
-        data: [],
-      });
-    }
-
-    const query = this.getQuery(logsQueries, origRow, ds);
-    return query
-      ? ds.getLogRowContext(row, options, query)
-      : Promise.resolve({
-          data: [],
-        });
-  };
-
-  getLogRowContextQuery = async (
-    row: LogRowModel,
-    options?: LogRowContextOptions,
-    cacheFilters = true
-  ): Promise<DataQuery | null> => {
-    const { logsQueries } = this.props;
-
-    if (!row.dataFrame.refId || !this.state.dsInstances[row.dataFrame.refId]) {
-      return Promise.resolve(null);
-    }
-
-    const ds = this.state.dsInstances[row.dataFrame.refId];
-    if (!hasLogsContextSupport(ds)) {
-      return Promise.resolve(null);
-    }
-
-    const query = this.getQuery(logsQueries, row, ds);
-    return query && ds.getLogRowContextQuery
-      ? ds.getLogRowContextQuery(row, options, query, cacheFilters)
-      : Promise.resolve(null);
-  };
-
-  getLogRowContextUi = (row: LogRowModel, runContextQuery?: () => void): React.ReactNode => {
-    const { logsQueries } = this.props;
-
-    if (!row.dataFrame.refId || !this.state.dsInstances[row.dataFrame.refId]) {
-      return <></>;
-    }
-
-    const ds = this.state.dsInstances[row.dataFrame.refId];
-    if (!hasLogsContextSupport(ds)) {
-      return <></>;
-    }
-
-    const query = this.getQuery(logsQueries, row, ds);
-    return query && hasLogsContextUiSupport(ds) && ds.getLogRowContextUi ? (
-      ds.getLogRowContextUi(row, runContextQuery, query)
-    ) : (
-      <></>
-    );
-  };
-
-  showContextToggle = (row?: LogRowModel): boolean => {
-    if (!row?.dataFrame.refId || !this.state.dsInstances[row.dataFrame.refId]) {
-      return false;
-    }
-    return hasLogsContextSupport(this.state.dsInstances[row.dataFrame.refId]);
-  };
-
-  getFieldLinks: GetFieldLinksFn = (field, rowIndex, dataFrame, vars) => {
-    const { splitOpenFn, range } = this.props;
-    return getFieldLinksForExplore({ field, rowIndex, splitOpenFn, range, dataFrame, vars });
-  };
-
-  logDetailsFilterAvailable = () => {
-    return Object.values(this.state.dsInstances).some(
-      (ds) => ds?.modifyQuery || hasQueryModificationSupport(ds) || hasToggleableQueryFiltersSupport(ds)
-    );
-  };
-
-  filterValueAvailable = () => {
-    return Object.values(this.state.dsInstances).some(
-      (ds) => hasQueryModificationSupport(ds) && ds?.getSupportedQueryModifications().includes('ADD_STRING_FILTER')
-    );
-  };
-
-  filterOutValueAvailable = () => {
-    return Object.values(this.state.dsInstances).some(
-      (ds) => hasQueryModificationSupport(ds) && ds?.getSupportedQueryModifications().includes('ADD_STRING_FILTER_OUT')
-    );
-  };
-
-  loadLogsVolumeData = () => {
-    this.props.loadSupplementaryQueryData(this.props.exploreId, SupplementaryQueryType.LogsVolume);
-  };
-
-  onSetLogsVolumeEnabled = (enabled: boolean) => {
-    this.props.setSupplementaryQueryEnabled(this.props.exploreId, enabled, SupplementaryQueryType.LogsVolume);
-  };
-
-  render() {
-    const {
-      loading,
-      loadingState,
-      logRows,
-      logsMeta,
-      logsSeries,
-      logsQueries,
-      onClickFilterLabel,
-      onClickFilterOutLabel,
-      onStartScanning,
-      onStopScanning,
-      absoluteRange,
-      timeZone,
-      visibleRange,
-      scanning,
-      range,
-      width,
-      splitOpenFn,
-      isLive,
-      exploreId,
-      logsVolume,
-      onPinLineCallback,
-    } = this.props;
-
-    if (!logRows) {
-      return null;
-    }
-
-    return (
-      <>
-        <LogsCrossFadeTransition visible={isLive}>
-          <PanelChrome title={t('explore.logs-container.label-logs', 'Logs')}>
-            <LiveTailControls exploreId={exploreId}>
-              {(controls) => (
-                <LiveLogsWithTheme
-                  logRows={logRows}
-                  timeZone={timeZone}
-                  stopLive={controls.stop}
-                  isPaused={this.props.isPaused}
-                  onPause={controls.pause}
-                  onResume={controls.resume}
-                  onClear={controls.clear}
-                  clearedAtIndex={this.props.clearedAtIndex}
-                />
-              )}
-            </LiveTailControls>
-          </PanelChrome>
-        </LogsCrossFadeTransition>
-        <LogsCrossFadeTransition visible={!isLive}>
-          <Logs
-            exploreId={exploreId}
-            datasourceType={this.props.datasourceInstance?.type}
-            logRows={logRows}
-            logsMeta={logsMeta}
-            logsSeries={logsSeries}
-            logsVolumeEnabled={logsVolume.enabled}
-            onSetLogsVolumeEnabled={this.onSetLogsVolumeEnabled}
-            logsVolumeData={logsVolume.data}
-            logsQueries={logsQueries}
-            width={width}
-            splitOpen={splitOpenFn}
-            loading={loading}
-            loadingState={loadingState}
-            loadLogsVolumeData={this.loadLogsVolumeData}
-            onChangeTime={this.onChangeTime}
-            loadMoreLogs={this.loadMoreLogs}
-            onClickFilterLabel={this.logDetailsFilterAvailable() ? onClickFilterLabel : undefined}
-            onClickFilterOutLabel={this.logDetailsFilterAvailable() ? onClickFilterOutLabel : undefined}
-            onStartScanning={onStartScanning}
-            onStopScanning={onStopScanning}
-            absoluteRange={absoluteRange}
-            visibleRange={visibleRange}
-            timeZone={timeZone}
-            scanning={scanning}
-            scanRange={range.raw}
-            showContextToggle={this.showContextToggle}
-            getRowContext={this.getLogRowContext}
-            getRowContextQuery={this.getLogRowContextQuery}
-            getLogRowContextUi={this.getLogRowContextUi}
-            getFieldLinks={this.getFieldLinks}
-            eventBus={this.props.eventBus}
-            panelState={this.props.panelState}
-            logsFrames={this.props.logsFrames}
-            isFilterLabelActive={this.logDetailsFilterAvailable() ? this.props.isFilterLabelActive : undefined}
-            range={range}
-            onPinLineCallback={onPinLineCallback}
-            onClickFilterString={this.filterValueAvailable() ? this.props.onClickFilterString : undefined}
-            onClickFilterOutString={this.filterOutValueAvailable() ? this.props.onClickFilterOutString : undefined}
-          />
-        </LogsCrossFadeTransition>
-      </>
-    );
-  }
-}
+  return (
+    <>
+      <LogsCrossFadeTransition visible={isLive}>
+        <PanelChrome title={t('explore.logs-container.label-logs', 'Logs')}>
+          <LiveTailControls exploreId={exploreId}>
+            {(controls) => (
+              <LiveLogs
+                logRows={logRows}
+                timeZone={timeZone}
+                stopLive={controls.stop}
+                isPaused={isPaused}
+                onPause={controls.pause}
+                onResume={controls.resume}
+                onClear={controls.clear}
+                clearedAtIndex={clearedAtIndex}
+              />
+            )}
+          </LiveTailControls>
+        </PanelChrome>
+      </LogsCrossFadeTransition>
+      {!isLive && (
+        <Logs
+          exploreId={exploreId}
+          datasourceType={datasourceInstance?.type}
+          logRows={logRows}
+          logsMeta={logsMeta}
+          logsSeries={logsSeries}
+          logsVolumeEnabled={logsVolume.enabled}
+          onSetLogsVolumeEnabled={onSetLogsVolumeEnabled}
+          logsVolumeData={logsVolume.data}
+          logsQueries={logsQueries}
+          width={width}
+          splitOpen={splitOpenFn}
+          loading={loading}
+          loadingState={loadingState}
+          loadLogsVolumeData={loadLogsVolumeData}
+          onChangeTime={onChangeTime}
+          loadMoreLogs={handleLoadMoreLogs}
+          onClickFilterLabel={logDetailsFilterAvailable ? onClickFilterLabel : undefined}
+          onClickFilterOutLabel={logDetailsFilterAvailable ? onClickFilterOutLabel : undefined}
+          onStartScanning={onStartScanning}
+          onStopScanning={onStopScanning}
+          absoluteRange={absoluteRange}
+          visibleRange={visibleRange}
+          timeZone={timeZone}
+          scanning={scanning}
+          scanRange={range.raw}
+          showContextToggle={showContextToggle}
+          getRowContext={getLogRowContext}
+          getRowContextQuery={getLogRowContextQuery}
+          getLogRowContextUi={getLogRowContextUi}
+          getFieldLinks={getFieldLinks}
+          eventBus={eventBus}
+          panelState={panelState}
+          logsFrames={logsFrames}
+          isFilterLabelActive={logDetailsFilterAvailable ? isFilterLabelActive : undefined}
+          range={range}
+          onPinLineCallback={onPinLineCallback}
+          onClickFilterString={filterValueAvailable ? onClickFilterString : undefined}
+          onClickFilterOutString={filterOutValueAvailable ? onClickFilterOutString : undefined}
+        />
+      )}
+    </>
+  );
+});
 
 function mapStateToProps(state: StoreState, { exploreId }: { exploreId: string }) {
   const explore = state.explore;

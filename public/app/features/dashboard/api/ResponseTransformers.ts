@@ -1,52 +1,36 @@
-import { MetricFindValue, TypedVariableModel, AnnotationQuery } from '@grafana/data';
+import { type MetricFindValue, type TypedVariableModel, type AnnotationQuery } from '@grafana/data';
 import { config } from '@grafana/runtime';
+import { type DataQuery, type DataSourceRef, type Panel, type RowPanel } from '@grafana/schema';
 import {
-  DataQuery,
-  DataSourceRef,
-  Panel,
-  RowPanel,
-  VariableModel,
-  VariableType,
-  FieldConfigSource as FieldConfigSourceV1,
-  FieldColorModeId as FieldColorModeIdV1,
-  ThresholdsMode as ThresholdsModeV1,
-  MappingType as MappingTypeV1,
-  SpecialValueMatch as SpecialValueMatchV1,
-} from '@grafana/schema';
-import {
-  AnnotationQueryKind,
-  Spec as DashboardV2Spec,
-  DataLink,
-  DatasourceVariableKind,
+  type AnnotationQueryKind,
+  type Spec as DashboardV2Spec,
+  type DataLink,
+  type DatasourceVariableKind,
   defaultSpec as defaultDashboardV2Spec,
   defaultTimeSettingsSpec,
-  PanelQueryKind,
-  QueryVariableKind,
-  TransformationKind,
-  FieldColorModeId,
-  FieldConfigSource,
-  ThresholdsMode,
-  SpecialValueMatch,
-  AdhocVariableKind,
-  CustomVariableKind,
-  ConstantVariableKind,
-  IntervalVariableKind,
-  TextVariableKind,
-  GroupByVariableKind,
-  SwitchVariableKind,
-  LibraryPanelKind,
-  PanelKind,
-  GridLayoutItemKind,
+  type PanelQueryKind,
+  type QueryVariableKind,
+  type TransformationKind,
+  type AdhocVariableKind,
+  type CustomVariableKind,
+  type ConstantVariableKind,
+  type IntervalVariableKind,
+  type TextVariableKind,
+  type GroupByVariableKind,
+  type SwitchVariableKind,
+  type LibraryPanelKind,
+  type PanelKind,
+  type GridLayoutItemKind,
   defaultDataQueryKind,
-  RowsLayoutRowKind,
-  GridLayoutKind,
+  type RowsLayoutRowKind,
+  type GridLayoutKind,
   defaultDashboardLinkType,
   defaultDashboardLink,
   defaultFieldConfigSource,
   defaultPanelQueryKind,
-} from '@grafana/schema/dist/esm/schema/dashboard/v2';
-import { DashboardLink, DataTransformerConfig } from '@grafana/schema/src/raw/dashboard/x/dashboard_types.gen';
-import { isWeekStart, WeekStart } from '@grafana/ui';
+} from '@grafana/schema/apis/dashboard.grafana.app/v2';
+import { type DataTransformerConfig } from '@grafana/schema/dist/esm/raw/dashboard/x/Dashboard_types.gen';
+import { isWeekStart, type WeekStart } from '@grafana/ui';
 import {
   AnnoKeyCreatedBy,
   AnnoKeyDashboardGnetId,
@@ -57,19 +41,11 @@ import {
   AnnoKeyUpdatedBy,
   AnnoKeyUpdatedTimestamp,
   DeprecatedInternalId,
-  ObjectMeta,
 } from 'app/features/apiserver/types';
-import { transformV2ToV1AnnotationQuery } from 'app/features/dashboard-scene/serialization/annotations';
+import { convertRowsToGridPanels, type LegacyRow } from 'app/features/dashboard/state/convertRowsToGridPanels';
 import { GRID_ROW_HEIGHT } from 'app/features/dashboard-scene/serialization/const';
 import { validateFiltersOrigin } from 'app/features/dashboard-scene/serialization/sceneVariablesSetToVariables';
-import { TypedVariableModelV2 } from 'app/features/dashboard-scene/serialization/transformSaveModelSchemaV2ToScene';
 import { getDefaultDataSourceRef } from 'app/features/dashboard-scene/serialization/transformSceneToSaveModelSchemaV2';
-import {
-  transformCursorSyncV2ToV1,
-  transformSortVariableToEnumV1,
-  transformVariableHideToEnumV1,
-  transformVariableRefreshToEnumV1,
-} from 'app/features/dashboard-scene/serialization/transformToV1TypesUtils';
 import {
   LEGACY_STRING_VALUE_KEY,
   transformCursorSynctoEnum,
@@ -78,14 +54,14 @@ import {
   transformVariableHideToEnum,
   transformVariableRefreshToEnum,
 } from 'app/features/dashboard-scene/serialization/transformToV2TypesUtils';
-import { DashboardDataDTO, DashboardDTO } from 'app/types/dashboard';
+import { type DashboardDataDTO, type DashboardDTO } from 'app/types/dashboard';
 
-import { DashboardWithAccessInfo } from './types';
-import { isDashboardResource, isDashboardV0Spec, isDashboardV2Resource, isDashboardV2Spec } from './utils';
+import { type DashboardWithAccessInfo, type DashboardWithLoadInfo } from './types';
+import { isDashboardResource, isDashboardV2Resource, isDashboardV2Spec } from './utils';
 
 export function ensureV2Response(
   dto: DashboardDTO | DashboardWithAccessInfo<DashboardDataDTO> | DashboardWithAccessInfo<DashboardV2Spec>
-): DashboardWithAccessInfo<DashboardV2Spec> {
+): DashboardWithLoadInfo<DashboardV2Spec> {
   if (isDashboardV2Resource(dto)) {
     return dto;
   }
@@ -104,10 +80,10 @@ export function ensureV2Response(
 
   if (isDashboardResource(dto)) {
     accessMeta = dto.access;
-    annotationsMeta = {
-      ...dto.metadata.annotations,
-      [AnnoKeyDashboardGnetId]: dashboard.gnetId ?? undefined,
-    };
+    annotationsMeta = { ...dto.metadata.annotations };
+    if (dashboard.gnetId) {
+      annotationsMeta[AnnoKeyDashboardGnetId] = `${dashboard.gnetId}`;
+    }
     creationTimestamp = dto.metadata.creationTimestamp;
     labelsMeta = {
       [DeprecatedInternalId]: dto.metadata.labels?.[DeprecatedInternalId],
@@ -132,7 +108,7 @@ export function ensureV2Response(
       [AnnoKeySlug]: dto.meta.slug,
     };
     if (dashboard.gnetId) {
-      annotationsMeta[AnnoKeyDashboardGnetId] = dashboard.gnetId;
+      annotationsMeta[AnnoKeyDashboardGnetId] = `${dashboard.gnetId}`;
     }
     if (dto.meta.isSnapshot) {
       // FIXME -- lets not put non-annotation data in annotations!
@@ -162,7 +138,7 @@ export function ensureV2Response(
       // sometimes we can have a v2 spec returned through legacy api like public dashboard
       // in that case we need to return dashboard as it is, since the conversion is not needed
       return {
-        apiVersion: 'v2beta1',
+        apiVersion: 'v2',
         kind: 'DashboardWithAccessInfo',
         metadata,
         spec: dto.dashboard,
@@ -173,7 +149,8 @@ export function ensureV2Response(
 
   const timeSettingsDefaults = defaultTimeSettingsSpec();
   const dashboardDefaults = defaultDashboardV2Spec();
-  const [elements, layout] = getElementsFromPanels(dashboard.panels || []);
+
+  const [elements, layout] = getElementsFromPanels(getPanels(dashboard));
   // @ts-expect-error - dashboard.templating.list is VariableModel[] and we need TypedVariableModel[] here
   // that would allow accessing unique properties for each variable type that the API returns
   const variables = getVariables(dashboard.templating?.list || []);
@@ -224,65 +201,18 @@ export function ensureV2Response(
   };
 
   return {
-    apiVersion: 'v2beta1',
+    apiVersion: 'v2',
     kind: 'DashboardWithAccessInfo',
     metadata,
     spec,
     access: accessMeta,
+    // This path is converted from v1 spec which has no repeat options on the grid items
+    libraryPanelRepeatUnresolved: true,
   };
-}
-
-export function ensureV1Response(
-  dashboard: DashboardDTO | DashboardWithAccessInfo<DashboardV2Spec> | DashboardWithAccessInfo<DashboardDataDTO>
-): DashboardDTO {
-  // if dashboard is not on v1 schema or v2 schema, return as is
-  if (!isDashboardResource(dashboard)) {
-    return dashboard;
-  }
-
-  const spec = dashboard.spec;
-  // if dashboard is on v1 schema
-  if (isDashboardV0Spec(spec)) {
-    return {
-      meta: {
-        ...dashboard.access,
-        isNew: false,
-        isFolder: false,
-        uid: dashboard.metadata.name,
-        k8s: dashboard.metadata,
-        version: dashboard.metadata.generation,
-        publicDashboardEnabled: dashboard.access.isPublic,
-      },
-      dashboard: spec,
-    };
-  } else {
-    // if dashboard is on v2 schema convert to v1 schema
-    return {
-      meta: {
-        created: dashboard.metadata.creationTimestamp,
-        createdBy: dashboard.metadata.annotations?.[AnnoKeyCreatedBy] ?? '',
-        updated: dashboard.metadata.annotations?.[AnnoKeyUpdatedTimestamp],
-        updatedBy: dashboard.metadata.annotations?.[AnnoKeyUpdatedBy],
-        folderUid: dashboard.metadata.annotations?.[AnnoKeyFolder],
-        slug: dashboard.metadata.annotations?.[AnnoKeySlug],
-        url: dashboard.access.url,
-        canAdmin: dashboard.access.canAdmin,
-        canDelete: dashboard.access.canDelete,
-        canEdit: dashboard.access.canEdit,
-        canSave: dashboard.access.canSave,
-        canShare: dashboard.access.canShare,
-        canStar: dashboard.access.canStar,
-        annotationsPermissions: dashboard.access.annotationsPermissions,
-        publicDashboardEnabled: dashboard.access.isPublic,
-      },
-      dashboard: transformDashboardV2SpecToV1(spec, dashboard.metadata),
-    };
-  }
 }
 
 export const ResponseTransformers = {
   ensureV2Response,
-  ensureV1Response,
 };
 
 function getElementsFromPanels(
@@ -314,6 +244,19 @@ function getElementsFromPanels(
   }
 
   return [elements, layout];
+}
+
+/**
+ * Dashboards stored on the backend are migrated to the latest schema version before they reach us,
+ * but client side ones (scripted dashboards) are not. Pre-schema-version-16 dashboards keep their
+ * panels inside `rows`, so run the same rows to grid conversion the v16 migration does.
+ */
+function getPanels(dashboard: DashboardDataDTO & { rows?: LegacyRow[] }): Array<Panel | RowPanel> {
+  if (dashboard.panels) {
+    return dashboard.panels;
+  }
+
+  return dashboard.rows ? convertRowsToGridPanels(dashboard.rows) : [];
 }
 
 function convertToRowsLayout(
@@ -528,6 +471,56 @@ export function getPanelQueries(targets: DataQuery[], panelDatasource: DataSourc
   });
 }
 
+/**
+ * Known Panel properties from the Panel schema (dashboard_kind.cue).
+ * These should NOT be passed to Angular migration handlers.
+ * Only "unknown" Angular-specific properties should be passed.
+ */
+const knownPanelProperties = new Set([
+  'type',
+  'id',
+  'pluginVersion',
+  'targets',
+  'title',
+  'description',
+  'transparent',
+  'datasource',
+  'gridPos',
+  'links',
+  'repeat',
+  'repeatDirection',
+  'maxPerRow',
+  'maxDataPoints',
+  'transformations',
+  'interval',
+  'timeFrom',
+  'timeShift',
+  'hideTimeOverride',
+  'timeCompare',
+  'libraryPanel',
+  'cacheTimeout',
+  'queryCachingTTL',
+  'options',
+  'fieldConfig',
+  'autoMigrateFrom',
+]);
+
+/**
+ * Extracts only the Angular-specific options from a panel,
+ * filtering out all known Panel schema properties.
+ * This is used to pass just the Angular options to migration handlers
+ * (e.g., sparkline, valueName, format for singlestat).
+ */
+function extractAngularOptions(panel: Panel): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(panel)) {
+    if (!knownPanelProperties.has(key)) {
+      result[key] = value;
+    }
+  }
+  return result;
+}
+
 export function buildPanelKind(p: Panel): PanelKind {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/consistent-type-assertions
   const queries = getPanelQueries((p.targets as any) || [], p.datasource ?? { type: '', uid: '' });
@@ -557,6 +550,31 @@ export function buildPanelKind(p: Panel): PanelKind {
     fieldConfig.defaults.thresholds.steps[0]!.value = null;
   }
 
+  // Build options with Angular migration data if needed (matches backend behavior)
+  // autoMigrateFrom is set during v0->v1 migration when Angular panels are converted
+  let { autoMigrateFrom } = p;
+  let options = p.options ?? {};
+  const originalOptions = extractAngularOptions(p);
+
+  // When autoMigrateFrom is present OR when there are Angular-specific properties at root level,
+  // compose __angularMigration with only Angular-specific options.
+  // This filters out known Panel schema properties, passing only the Angular options to migration handlers.
+  // The second condition handles panels like "text" that have Angular-style properties (content, mode)
+  // but don't have autoMigrateFrom set because they don't need a type conversion.
+  if (!autoMigrateFrom && Object.keys(originalOptions).length > 0) {
+    autoMigrateFrom = p.type;
+  }
+
+  if (autoMigrateFrom) {
+    options = {
+      ...options,
+      __angularMigration: {
+        autoMigrateFrom,
+        originalOptions,
+      },
+    };
+  }
+
   const panelKind: PanelKind = {
     kind: 'Panel',
     spec: {
@@ -569,7 +587,7 @@ export function buildPanelKind(p: Panel): PanelKind {
         version: p.pluginVersion ?? '',
         spec: {
           fieldConfig: p.fieldConfig || defaultFieldConfigSource(),
-          options: p.options ?? {},
+          options,
         },
       },
       links:
@@ -592,6 +610,7 @@ export function buildPanelKind(p: Panel): PanelKind {
             ...(p.queryCachingTTL !== undefined && { queryCachingTTL: p.queryCachingTTL }),
             ...(p.timeFrom !== undefined && { timeFrom: p.timeFrom }),
             ...(p.timeShift !== undefined && { timeShift: p.timeShift }),
+            ...(p.timeCompare !== undefined && { timeCompare: p.timeCompare }),
           },
         },
       },
@@ -603,10 +622,14 @@ export function buildPanelKind(p: Panel): PanelKind {
 function getPanelTransformations(transformations: DataTransformerConfig[]): TransformationKind[] {
   return transformations.map((t) => {
     return {
-      kind: t.id,
+      kind: 'Transformation' as const,
+      group: t.id,
       spec: {
-        ...t,
+        ...(t.refId !== undefined && { refId: t.refId }),
+        disabled: t.disabled,
+        filter: t.filter,
         ...(t.topic !== undefined && { topic: transformDataTopic(t.topic) }),
+        options: t.options,
       },
     };
   });
@@ -654,6 +677,7 @@ function getVariables(vars: TypedVariableModel[]): DashboardV2Spec['variables'] 
             ...(v.definition && { definition: v.definition }),
             refresh: transformVariableRefreshToEnum(v.refresh),
             regex: v.regex ?? '',
+            ...(v.regexApplyTo && { regexApplyTo: v.regexApplyTo }),
             sort: v.sort ? transformSortVariableToEnum(v.sort) : 'disabled',
             query: {
               kind: 'DataQuery',
@@ -886,479 +910,7 @@ function getAnnotations(annotations: AnnotationQuery[]): DashboardV2Spec['annota
   });
 }
 
-function getVariablesV1(vars: DashboardV2Spec['variables']): VariableModel[] {
-  const variables: VariableModel[] = [];
-
-  for (const v of vars) {
-    const commonProperties = {
-      name: v.spec.name,
-      label: v.spec.label,
-      ...(v.spec.description && { description: v.spec.description }),
-      skipUrlSync: v.spec.skipUrlSync,
-      hide: transformVariableHideToEnumV1(v.spec.hide),
-      type: transformToV1VariableTypes(v),
-    };
-
-    switch (v.kind) {
-      case 'QueryVariable':
-        const qv: VariableModel = {
-          ...commonProperties,
-          current: {
-            text: v.spec.current.text,
-            value: v.spec.current.value,
-          },
-          options: v.spec.options,
-          query:
-            LEGACY_STRING_VALUE_KEY in v.spec.query.spec
-              ? v.spec.query.spec[LEGACY_STRING_VALUE_KEY]
-              : v.spec.query.spec,
-          datasource: {
-            type: v.spec.query?.spec.group,
-            uid: v.spec.query?.spec.datasource?.name,
-          },
-          sort: transformSortVariableToEnumV1(v.spec.sort),
-          refresh: transformVariableRefreshToEnumV1(v.spec.refresh),
-          regex: v.spec.regex,
-          allValue: v.spec.allValue,
-          includeAll: v.spec.includeAll,
-          multi: v.spec.multi,
-          // @ts-expect-error - definition is not part of v1 VariableModel
-          definition: v.spec.definition,
-        };
-        variables.push(qv);
-        break;
-      case 'DatasourceVariable':
-        const dv: VariableModel = {
-          ...commonProperties,
-          current: v.spec.current,
-          options: [],
-          regex: v.spec.regex,
-          refresh: transformVariableRefreshToEnumV1(v.spec.refresh),
-          query: v.spec.pluginId,
-          multi: v.spec.multi,
-          allValue: v.spec.allValue,
-          includeAll: v.spec.includeAll,
-        };
-        variables.push(dv);
-        break;
-      case 'CustomVariable':
-        const cv: VariableModel = {
-          ...commonProperties,
-          current: {
-            text: v.spec.current.value,
-            value: v.spec.current.value,
-          },
-          options: v.spec.options,
-          query: v.spec.query,
-          multi: v.spec.multi,
-          allValue: v.spec.allValue,
-          includeAll: v.spec.includeAll,
-        };
-        variables.push(cv);
-        break;
-      case 'ConstantVariable':
-        const constant: VariableModel = {
-          ...commonProperties,
-          current: {
-            text: v.spec.current.value,
-            value: v.spec.current.value,
-          },
-          hide: transformVariableHideToEnumV1(v.spec.hide),
-          // @ts-expect-error
-          query: v.spec.current.value,
-        };
-        variables.push(constant);
-        break;
-      case 'IntervalVariable':
-        const iv: VariableModel = {
-          ...commonProperties,
-          current: {
-            text: v.spec.current.value,
-            value: v.spec.current.value,
-          },
-          hide: transformVariableHideToEnumV1(v.spec.hide),
-          query: v.spec.query,
-          refresh: transformVariableRefreshToEnumV1(v.spec.refresh),
-          options: v.spec.options,
-          // @ts-expect-error
-          auto: v.spec.auto,
-          auto_min: v.spec.auto_min,
-          auto_count: v.spec.auto_count,
-        };
-        variables.push(iv);
-        break;
-      case 'TextVariable':
-        const current = {
-          text: v.spec.current.value,
-          value: v.spec.current.value,
-        };
-
-        const tv: VariableModel = {
-          ...commonProperties,
-          current: {
-            text: v.spec.current.value,
-            value: v.spec.current.value,
-          },
-          options: [{ ...current, selected: true }],
-          query: v.spec.query,
-        };
-        variables.push(tv);
-        break;
-      case 'GroupByVariable':
-        const gv: VariableModel = {
-          ...commonProperties,
-          datasource: {
-            uid: v.datasource?.name,
-            type: v.group,
-          },
-          current: v.spec.current,
-          options: v.spec.options,
-        };
-        variables.push(gv);
-        break;
-      case 'AdhocVariable':
-        const av: VariableModel = {
-          ...commonProperties,
-          datasource: {
-            uid: v.datasource?.name,
-            type: v.group,
-          },
-          // @ts-expect-error
-          baseFilters: v.spec.baseFilters,
-          filters: v.spec.filters,
-          defaultKeys: v.spec.defaultKeys,
-        };
-        variables.push(av);
-        break;
-      case 'SwitchVariable':
-        const sv: VariableModel = {
-          ...commonProperties,
-          current: {
-            text: v.spec.current,
-            value: v.spec.current,
-          },
-          options: [
-            {
-              text: v.spec.enabledValue,
-              value: v.spec.enabledValue,
-              selected: v.spec.current === v.spec.enabledValue,
-            },
-            {
-              text: v.spec.disabledValue,
-              value: v.spec.disabledValue,
-              selected: v.spec.current === v.spec.disabledValue,
-            },
-          ],
-          query: '',
-        };
-        variables.push(sv);
-        break;
-      default:
-        // do not throw error, just log it
-        console.error(`Variable transformation not implemented: ${v}`);
-    }
-  }
-  return variables;
-}
-
-interface LibraryPanelDTO extends Pick<Panel, 'libraryPanel' | 'id' | 'title' | 'gridPos' | 'type'> {}
-
-function getPanelsV1(
-  panels: DashboardV2Spec['elements'],
-  layout: DashboardV2Spec['layout']
-): Array<Panel | LibraryPanelDTO> {
-  const panelsV1: Array<Panel | LibraryPanelDTO | RowPanel> = [];
-
-  let maxPanelId = 0;
-
-  if (layout.kind !== 'GridLayout') {
-    throw new Error('Cannot convert non-GridLayout layout to v1');
-  }
-
-  for (const item of layout.spec.items) {
-    const panel = panels[item.spec.element.name];
-    const v1Panel = transformV2PanelToV1Panel(panel, item);
-    panelsV1.push(v1Panel);
-    if (v1Panel.id ?? 0 > maxPanelId) {
-      maxPanelId = v1Panel.id ?? 0;
-    }
-  }
-
-  // Update row panel ids to be unique
-  for (const panel of panelsV1) {
-    if (panel.type === 'row' && panel.id === -1) {
-      panel.id = ++maxPanelId;
-    }
-  }
-  return panelsV1;
-}
-
-function transformV2PanelToV1Panel(
-  p: PanelKind | LibraryPanelKind,
-  layoutElement: GridLayoutItemKind,
-  yOverride?: number
-): Panel | LibraryPanelDTO {
-  const { x, y, width, height, repeat } = layoutElement?.spec || { x: 0, y: 0, width: 0, height: 0 };
-  const gridPos = { x, y: yOverride ?? y, w: width, h: height };
-  if (p.kind === 'Panel') {
-    const panel = p.spec;
-    return {
-      id: panel.id,
-      type: panel.vizConfig.group,
-      title: panel.title,
-      description: panel.description,
-      fieldConfig: transformMappingsToV1(panel.vizConfig.spec.fieldConfig),
-      options: panel.vizConfig.spec.options,
-      pluginVersion: panel.vizConfig.version,
-      links:
-        // @ts-expect-error - Panel link is wrongly typed as DashboardLink
-        panel.links?.map<DashboardLink>((l) => ({
-          title: l.title,
-          url: l.url,
-          ...(l.targetBlank !== undefined && { targetBlank: l.targetBlank }),
-        })) || [],
-      targets: panel.data.spec.queries.map((q) => {
-        return {
-          refId: q.spec.refId,
-          hide: q.spec.hidden,
-          datasource: {
-            uid: q.spec.query.spec.datasource?.uid,
-            type: q.spec.query.spec.group,
-          },
-          ...q.spec.query.spec,
-        };
-      }),
-      transformations: panel.data.spec.transformations.map((t) => t.spec),
-      gridPos,
-      ...(panel.data.spec.queryOptions.cacheTimeout !== undefined && {
-        cacheTimeout: panel.data.spec.queryOptions.cacheTimeout,
-      }),
-      ...(panel.data.spec.queryOptions.maxDataPoints !== undefined && {
-        maxDataPoints: panel.data.spec.queryOptions.maxDataPoints,
-      }),
-      ...(panel.data.spec.queryOptions.interval !== undefined && { interval: panel.data.spec.queryOptions.interval }),
-      ...(panel.data.spec.queryOptions.hideTimeOverride !== undefined && {
-        hideTimeOverride: panel.data.spec.queryOptions.hideTimeOverride,
-      }),
-      ...(panel.data.spec.queryOptions.queryCachingTTL !== undefined && {
-        queryCachingTTL: panel.data.spec.queryOptions.queryCachingTTL,
-      }),
-      ...(panel.data.spec.queryOptions.timeFrom !== undefined && { timeFrom: panel.data.spec.queryOptions.timeFrom }),
-      ...(panel.data.spec.queryOptions.timeShift !== undefined && {
-        timeShift: panel.data.spec.queryOptions.timeShift,
-      }),
-      ...(panel.transparent !== undefined && { transparent: panel.transparent }),
-      ...(repeat?.value !== undefined && { repeat: repeat.value }),
-      ...(repeat?.direction !== undefined && { repeatDirection: repeat.direction }),
-      ...(repeat?.maxPerRow !== undefined && { maxPerRow: repeat.maxPerRow }),
-    };
-  } else if (p.kind === 'LibraryPanel') {
-    const panel = p.spec;
-    return {
-      id: panel.id,
-      title: panel.title,
-      gridPos,
-      libraryPanel: {
-        uid: panel.libraryPanel.uid,
-        name: panel.libraryPanel.name,
-      },
-      type: 'library-panel-ref',
-    };
-  } else {
-    throw new Error(`Unknown element kind: ${p}`);
-  }
-}
-
-export function transformMappingsToV1(fieldConfig: FieldConfigSource): FieldConfigSourceV1 {
-  const getThresholdsMode = (mode: ThresholdsMode): ThresholdsModeV1 => {
-    switch (mode) {
-      case 'absolute':
-        return ThresholdsModeV1.Absolute;
-      case 'percentage':
-        return ThresholdsModeV1.Percentage;
-      default:
-        return ThresholdsModeV1.Absolute;
-    }
-  };
-
-  const transformedDefaults: any = {
-    ...fieldConfig.defaults,
-  };
-
-  if (fieldConfig.defaults.mappings && fieldConfig.defaults.mappings.length > 0) {
-    transformedDefaults.mappings = fieldConfig.defaults.mappings.map((mapping) => {
-      switch (mapping.type) {
-        case 'value':
-          return {
-            ...mapping,
-            type: MappingTypeV1.ValueToText,
-          };
-        case 'range':
-          return {
-            ...mapping,
-            type: MappingTypeV1.RangeToText,
-          };
-        case 'regex':
-          return {
-            ...mapping,
-            type: MappingTypeV1.RegexToText,
-          };
-        case 'special':
-          return {
-            ...mapping,
-            options: {
-              ...mapping.options,
-              match: transformSpecialValueMatchToV1(mapping.options.match),
-            },
-            type: MappingTypeV1.SpecialValue,
-          };
-        default:
-          return mapping;
-      }
-    });
-  }
-
-  if (fieldConfig.defaults.thresholds) {
-    transformedDefaults.thresholds = {
-      ...fieldConfig.defaults.thresholds,
-      mode: getThresholdsMode(fieldConfig.defaults.thresholds.mode),
-    };
-  }
-
-  if (fieldConfig.defaults.color?.mode) {
-    transformedDefaults.color = {
-      ...fieldConfig.defaults.color,
-      mode: colorIdToEnumv1(fieldConfig.defaults.color.mode),
-    };
-  }
-
-  return {
-    ...fieldConfig,
-    defaults: transformedDefaults,
-  };
-}
-
-function colorIdToEnumv1(colorId: FieldColorModeId): FieldColorModeIdV1 {
-  switch (colorId) {
-    case 'thresholds':
-      return FieldColorModeIdV1.Thresholds;
-    case 'palette-classic':
-      return FieldColorModeIdV1.PaletteClassic;
-    case 'palette-classic-by-name':
-      return FieldColorModeIdV1.PaletteClassicByName;
-    case 'continuous-GrYlRd':
-      return FieldColorModeIdV1.ContinuousGrYlRd;
-    case 'continuous-RdYlGr':
-      return FieldColorModeIdV1.ContinuousRdYlGr;
-    case 'continuous-BlYlRd':
-      return FieldColorModeIdV1.ContinuousBlYlRd;
-    case 'continuous-YlRd':
-      return FieldColorModeIdV1.ContinuousYlRd;
-    case 'continuous-BlPu':
-      return FieldColorModeIdV1.ContinuousBlPu;
-    case 'continuous-YlBl':
-      return FieldColorModeIdV1.ContinuousYlBl;
-    case 'continuous-blues':
-      return FieldColorModeIdV1.ContinuousBlues;
-    case 'continuous-reds':
-      return FieldColorModeIdV1.ContinuousReds;
-    case 'continuous-greens':
-      return FieldColorModeIdV1.ContinuousGreens;
-    case 'continuous-purples':
-      return FieldColorModeIdV1.ContinuousPurples;
-    case 'fixed':
-      return FieldColorModeIdV1.Fixed;
-    case 'shades':
-      return FieldColorModeIdV1.Shades;
-    default:
-      return FieldColorModeIdV1.Thresholds;
-  }
-}
-
-function transformSpecialValueMatchToV1(match: SpecialValueMatch): SpecialValueMatchV1 {
-  switch (match) {
-    case 'true':
-      return SpecialValueMatchV1.True;
-    case 'false':
-      return SpecialValueMatchV1.False;
-    case 'null':
-      return SpecialValueMatchV1.Null;
-    case 'nan':
-      return SpecialValueMatchV1.NaN;
-    case 'null+nan':
-      return SpecialValueMatchV1.NullAndNan;
-    case 'empty':
-      return SpecialValueMatchV1.Empty;
-    default:
-      throw new Error(`Unknown match type: ${match}`);
-  }
-}
-
-function transformToV1VariableTypes(variable: TypedVariableModelV2): VariableType {
-  switch (variable.kind) {
-    case 'QueryVariable':
-      return 'query';
-    case 'DatasourceVariable':
-      return 'datasource';
-    case 'CustomVariable':
-      return 'custom';
-    case 'ConstantVariable':
-      return 'constant';
-    case 'IntervalVariable':
-      return 'interval';
-    case 'TextVariable':
-      return 'textbox';
-    case 'GroupByVariable':
-      return 'groupby';
-    case 'AdhocVariable':
-      return 'adhoc';
-    case 'SwitchVariable':
-      return 'switch';
-    default:
-      throw new Error(`Unknown variable type: ${variable}`);
-  }
-}
-
-export function transformDashboardV2SpecToV1(spec: DashboardV2Spec, metadata: ObjectMeta): DashboardDataDTO {
-  const annotations = spec.annotations.map(transformV2ToV1AnnotationQuery);
-
-  const variables = getVariablesV1(spec.variables);
-  const panels = getPanelsV1(spec.elements, spec.layout);
-  return {
-    uid: metadata.name,
-    title: spec.title,
-    description: spec.description,
-    tags: spec.tags,
-    schemaVersion: 40,
-    graphTooltip: transformCursorSyncV2ToV1(spec.cursorSync),
-    preload: spec.preload,
-    liveNow: spec.liveNow,
-    editable: spec.editable,
-    gnetId: metadata.annotations?.[AnnoKeyDashboardGnetId],
-    revision: spec.revision,
-    time: {
-      from: spec.timeSettings.from,
-      to: spec.timeSettings.to,
-    },
-    timezone: spec.timeSettings.timezone,
-    refresh: spec.timeSettings.autoRefresh,
-    timepicker: {
-      refresh_intervals: spec.timeSettings.autoRefreshIntervals,
-      hidden: spec.timeSettings.hideTimepicker,
-      quick_ranges: spec.timeSettings.quickRanges,
-      nowDelay: spec.timeSettings.nowDelay,
-    },
-    fiscalYearStartMonth: spec.timeSettings.fiscalYearStartMonth,
-    weekStart: spec.timeSettings.weekStart,
-    version: metadata.generation,
-    links: spec.links,
-    annotations: { list: annotations },
-    panels,
-    templating: { list: variables },
-  };
-}
-
-export function transformAnnotationMappingsV1ToV2(
+function transformAnnotationMappingsV1ToV2(
   mappings: AnnotationQuery['mappings']
 ): AnnotationQueryKind['spec']['mappings'] {
   if (!mappings) {

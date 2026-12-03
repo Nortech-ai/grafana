@@ -2,45 +2,30 @@ package notifier
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
+
+	alertingModels "github.com/grafana/alerting/models"
+	"github.com/grafana/alerting/receivers/schema"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
-	"golang.org/x/exp/maps"
 
 	"github.com/grafana/grafana/pkg/apimachinery/errutil"
 	"github.com/grafana/grafana/pkg/apimachinery/identity"
 	"github.com/grafana/grafana/pkg/infra/log"
 	"github.com/grafana/grafana/pkg/infra/tracing"
 	ac "github.com/grafana/grafana/pkg/services/accesscontrol"
+	ngalertac "github.com/grafana/grafana/pkg/services/ngalert/accesscontrol"
 	"github.com/grafana/grafana/pkg/services/ngalert/models"
 	"github.com/grafana/grafana/pkg/services/ngalert/notifier/legacy_storage"
+	v1 "github.com/grafana/grafana/pkg/services/ngalert/notifier/legacy_storage/v1"
 	"github.com/grafana/grafana/pkg/services/ngalert/provisioning/validation"
+	rulestore "github.com/grafana/grafana/pkg/services/ngalert/store/rules"
 	"github.com/grafana/grafana/pkg/services/secrets"
-)
-
-var (
-	ErrReceiverInUse = errutil.Conflict("alerting.notifications.receivers.used").MustTemplate(
-		"Receiver is used by '{{ .Public.UsedBy }}'",
-		errutil.WithPublic("Receiver is used by {{ .Public.UsedBy }}"),
-	)
-	ErrReceiverVersionConflict = errutil.Conflict("alerting.notifications.receivers.conflict").MustTemplate(
-		"Provided version '{{ .Public.Version }}' of receiver '{{ .Public.Name }}' does not match current version '{{ .Public.CurrentVersion }}'",
-		errutil.WithPublic("Provided version '{{ .Public.Version }}' of receiver '{{ .Public.Name }}' does not match current version '{{ .Public.CurrentVersion }}'"),
-	)
-
-	ErrReceiverDependentResourcesProvenance = errutil.Conflict("alerting.notifications.receivers.usedProvisioned").MustTemplate(
-		"Receiver cannot be renamed because it is used by provisioned {{ if .Public.UsedByRules }}alert rules{{ end }}{{ if .Public.UsedByRoutes }}{{ if .Public.UsedByRules }} and {{ end }}notification policies{{ end }}",
-		errutil.WithPublic(`Receiver cannot be renamed because it is used by provisioned {{ if .Public.UsedByRules }}alert rules{{ end }}{{ if .Public.UsedByRoutes }}{{ if .Public.UsedByRules }} and {{ end }}notification policies{{ end }}. You must update those resources first using the original provision method.`),
-	)
-
-	ErrReceiverOrigin = errutil.BadRequest("alerting.notifications.receivers.originInvalid").MustTemplate(
-		"Receiver '{{ .Public.Name }} cannot be {{ .Public.Action }}d because it belongs to an imported configuration.",
-		errutil.WithPublic("Receiver '{{ .Public.Name }} cannot be {{ .Public.Action }}d because it belongs to an imported configuration. Finish the import of the configuration first."),
-	)
 )
 
 // ReceiverService is the service for managing alertmanager receivers.
@@ -49,6 +34,7 @@ type ReceiverService struct {
 	provisioningStore      provisoningStore
 	cfgStore               alertmanagerConfigStore
 	ruleNotificationsStore alertRuleNotificationSettingsStore
+	routeService           routeService
 	encryptionService      secretService
 	xact                   transactionManager
 	log                    log.Logger
@@ -56,16 +42,43 @@ type ReceiverService struct {
 	resourcePermissions    ac.ReceiverPermissionsService
 	tracer                 tracing.Tracer
 	includeImported        bool
+	allowedIntegrations    map[schema.IntegrationType]struct{}
+	emailValidator         EmailIntegrationValidator
+	amStatusFetcher        amReceiverStatusFetcher
 }
 
+type routeService interface {
+	ReceiverUseByName(ctx context.Context, rev *legacy_storage.ConfigRevision) map[string]int
+	ReceiverNameUsedByRoutes(ctx context.Context, rev *legacy_storage.ConfigRevision, name string) bool
+	RenameReceiverInRoutes(ctx context.Context, rev *legacy_storage.ConfigRevision, oldName, newName string) map[*v1.Route]int
+}
+
+// alertRuleNotificationSettingsStore is the rule-store surface the receiver service needs: it
+// looks up which rules route to a receiver before renaming or deleting it.
 type alertRuleNotificationSettingsStore interface {
-	RenameReceiverInNotificationSettings(ctx context.Context, orgID int64, oldReceiver, newReceiver string, validateProvenance func(models.Provenance) bool, dryRun bool) ([]models.AlertRuleKey, []models.AlertRuleKey, error)
-	ListNotificationSettings(ctx context.Context, q models.ListNotificationSettingsQuery) (map[models.AlertRuleKey][]models.NotificationSettings, error)
+	rulestore.ReceiverRenamer
+	rulestore.ContactPointRoutingReader
 }
 
 type secretService interface {
 	Encrypt(ctx context.Context, payload []byte, opt secrets.EncryptionOptions) ([]byte, error)
 	Decrypt(ctx context.Context, payload []byte) ([]byte, error)
+}
+
+// amReceiverStatusFetcher retrieves the current receiver statuses (active state and per-integration
+// notification results) from the org's running Alertmanager instance.
+type amReceiverStatusFetcher interface {
+	GetReceiverStatuses(ctx context.Context, orgID int64) ([]alertingModels.ReceiverStatus, error)
+}
+
+// NoopReceiverStatusFetcher is an amReceiverStatusFetcher that reports no receiver statuses. Use it for
+// ReceiverService instances that never need to serve AM-derived receiver status, e.g. file-based provisioning.
+type NoopReceiverStatusFetcher struct{}
+
+var _ amReceiverStatusFetcher = (*NoopReceiverStatusFetcher)(nil)
+
+func (NoopReceiverStatusFetcher) GetReceiverStatuses(_ context.Context, _ int64) ([]alertingModels.ReceiverStatus, error) {
+	return nil, nil
 }
 
 // receiverAccessControlService provides access control for receivers.
@@ -79,6 +92,9 @@ type receiverAccessControlService interface {
 	AuthorizeCreate(context.Context, identity.Requester) error
 	AuthorizeUpdate(context.Context, identity.Requester, *models.Receiver) error
 	AuthorizeDeleteByUID(context.Context, identity.Requester, string) error
+
+	HasUpdateProtected(context.Context, identity.Requester, *models.Receiver) (bool, error)
+	AuthorizeUpdateProtected(context.Context, identity.Requester, *models.Receiver) error
 
 	Access(ctx context.Context, user identity.Requester, receivers ...*models.Receiver) (map[string]models.ReceiverPermissionSet, error)
 }
@@ -104,56 +120,76 @@ func NewReceiverService(
 	cfgStore alertmanagerConfigStore,
 	provisioningStore provisoningStore,
 	ruleNotificationsStore alertRuleNotificationSettingsStore,
+	routeService routeService,
 	encryptionService secretService,
 	xact transactionManager,
 	log log.Logger,
 	resourcePermissions ac.ReceiverPermissionsService,
 	tracer tracing.Tracer,
+	provenanceValidator validation.ProvenanceStatusTransitionValidator,
 	includeStaged bool,
+	allowedIntegrations map[schema.IntegrationType]struct{},
+	emailValidator EmailIntegrationValidator,
+	amStatusFetcher amReceiverStatusFetcher,
 ) *ReceiverService {
 	return &ReceiverService{
 		authz:                  authz,
 		provisioningStore:      provisioningStore,
 		cfgStore:               cfgStore,
 		ruleNotificationsStore: ruleNotificationsStore,
+		routeService:           routeService,
 		encryptionService:      encryptionService,
 		xact:                   xact,
 		log:                    log,
-		provenanceValidator:    validation.ValidateProvenanceRelaxed,
+		provenanceValidator:    provenanceValidator,
 		resourcePermissions:    resourcePermissions,
 		tracer:                 tracer,
 		includeImported:        includeStaged,
+		allowedIntegrations:    allowedIntegrations,
+		emailValidator:         emailValidator,
+		amStatusFetcher:        amStatusFetcher,
 	}
 }
 
-func (rs *ReceiverService) loadProvenances(ctx context.Context, orgID int64) (map[string]models.Provenance, error) {
-	return rs.provisioningStore.GetProvenances(ctx, orgID, (&models.Integration{}).ResourceType())
+func (rs *ReceiverService) checkAllowedIntegrations(r *models.Receiver) error {
+	if rs.allowedIntegrations == nil {
+		return nil
+	}
+	for _, integration := range r.Integrations {
+		iType := integration.Config.Type()
+		if _, allowed := rs.allowedIntegrations[iType]; !allowed {
+			return fmt.Errorf("integration type %s is not allowed", iType)
+		}
+	}
+	return nil
 }
 
-// GetReceiver returns a receiver by name.
+// GetReceiver returns a receiver by its UID.
 // The receiver's secure settings are decrypted if requested and the user has access to do so.
-func (rs *ReceiverService) GetReceiver(ctx context.Context, q models.GetReceiverQuery, user identity.Requester) (*models.Receiver, error) {
+func (rs *ReceiverService) GetReceiver(ctx context.Context, uid string, decrypt bool, user identity.Requester) (*models.Receiver, error) {
+	if user == nil {
+		return nil, errors.New("user is required")
+	}
 	ctx, span := rs.tracer.Start(ctx, "alerting.receivers.get", trace.WithAttributes(
-		attribute.Int64("query_org_id", q.OrgID),
-		attribute.String("query_name", q.Name),
-		attribute.Bool("query_decrypt", q.Decrypt),
+		attribute.Int64("query_org_id", user.GetOrgID()),
+		attribute.String("query_uid", uid),
+		attribute.Bool("query_decrypt", decrypt),
 	))
 	defer span.End()
 
-	revision, err := rs.cfgStore.Get(ctx, q.OrgID)
+	revision, err := rs.cfgStore.Get(ctx, user.GetOrgID())
 	if err != nil {
 		return nil, err
 	}
 
-	prov, err := rs.loadProvenances(ctx, q.OrgID)
-	if err != nil {
+	if err := rs.assignProvenance(ctx, user.GetOrgID(), revision); err != nil {
 		return nil, err
 	}
 
-	rcv, err := revision.GetReceiver(legacy_storage.NameToUid(q.Name), prov)
+	rcv, err := revision.GetReceiver(uid)
 	if err != nil {
-		if errors.Is(err, legacy_storage.ErrReceiverNotFound) && rs.includeImported {
-			imported := rs.getImportedReceivers(ctx, span, []string{legacy_storage.NameToUid(q.Name)}, revision)
+		if errors.Is(err, models.ErrReceiverNotFound) && rs.includeImported {
+			imported := rs.getImportedReceivers(ctx, span, []string{uid}, revision)
 			if len(imported) > 0 {
 				rcv = imported[0]
 			}
@@ -168,14 +204,14 @@ func (rs *ReceiverService) GetReceiver(ctx context.Context, q models.GetReceiver
 	))
 
 	auth := rs.authz.AuthorizeReadDecrypted
-	if !q.Decrypt {
+	if !decrypt {
 		auth = rs.authz.AuthorizeRead
 	}
 	if err := auth(ctx, user, rcv); err != nil {
 		return nil, err
 	}
 
-	if q.Decrypt {
+	if decrypt {
 		err := rcv.Decrypt(rs.decryptor(ctx))
 		if err != nil {
 			rs.log.FromContext(ctx).Warn("Failed to decrypt secure settings", "name", rcv.Name, "error", err)
@@ -204,20 +240,18 @@ func (rs *ReceiverService) GetReceivers(ctx context.Context, q models.GetReceive
 
 	uids := make([]string, 0, len(q.Names))
 	for _, name := range q.Names {
-		uids = append(uids, legacy_storage.NameToUid(name))
+		uids = append(uids, string(v1.ReceiverUID(name))) // TODO: This won't work with static UIDs.
 	}
 
 	revision, err := rs.cfgStore.Get(ctx, q.OrgID)
 	if err != nil {
 		return nil, err
 	}
-
-	prov, err := rs.loadProvenances(ctx, q.OrgID)
-	if err != nil {
+	if err := rs.assignProvenance(ctx, q.OrgID, revision); err != nil {
 		return nil, err
 	}
 
-	receivers, err := revision.GetReceivers(uids, prov)
+	receivers, err := revision.GetReceivers(uids)
 	if err != nil {
 		return nil, err
 	}
@@ -279,14 +313,13 @@ func (rs *ReceiverService) DeleteReceiver(ctx context.Context, uid string, calle
 		return err
 	}
 
-	prov, err := rs.loadProvenances(ctx, orgID)
-	if err != nil {
+	if err := rs.assignProvenance(ctx, orgID, revision); err != nil {
 		return err
 	}
 
-	existing, err := revision.GetReceiver(uid, prov)
+	existing, err := revision.GetReceiver(uid)
 	if err != nil {
-		if !errors.Is(err, legacy_storage.ErrReceiverNotFound) {
+		if !errors.Is(err, models.ErrReceiverNotFound) {
 			return err
 		}
 		if rs.includeImported {
@@ -312,11 +345,11 @@ func (rs *ReceiverService) DeleteReceiver(ctx context.Context, uid string, calle
 		logger.Debug("Ignoring optimistic concurrency check because version was not provided", "operation", "delete")
 	}
 
-	if err := rs.provenanceValidator(existing.Provenance, callerProvenance); err != nil {
+	if err := rs.provenanceValidator(ctx, existing.Provenance, callerProvenance); err != nil {
 		return err
 	}
 
-	usedByRoutes := revision.ReceiverNameUsedByRoutes(existing.Name)
+	usedByRoutes := rs.routeService.ReceiverNameUsedByRoutes(ctx, revision, existing.Name)
 	usedByRules, err := rs.UsedByRules(ctx, orgID, existing.Name)
 	if err != nil {
 		return err
@@ -360,6 +393,15 @@ func (rs *ReceiverService) CreateReceiver(ctx context.Context, r *models.Receive
 	if r.Origin != models.ResourceOriginGrafana {
 		return nil, makeErrReceiverOrigin(r, "create")
 	}
+	if err := rs.provenanceValidator(ctx, models.ProvenanceNone, r.Provenance); err != nil {
+		return nil, err
+	}
+	if err := rs.checkAllowedIntegrations(r); err != nil {
+		return nil, models.ErrReceiverInvalid(err)
+	}
+
+	logger := rs.log.FromContext(ctx).New("receiver", r.Name, "integrations", r.GetIntegrationTypes())
+
 	revision, err := rs.cfgStore.Get(ctx, orgID)
 	if err != nil {
 		return nil, err
@@ -368,18 +410,23 @@ func (rs *ReceiverService) CreateReceiver(ctx context.Context, r *models.Receive
 	span.AddEvent("Loaded Alertmanager configuration", trace.WithAttributes(attribute.String("concurrency_token", revision.ConcurrencyToken)))
 
 	createdReceiver := r.Clone()
+	for _, integration := range createdReceiver.Integrations {
+		if err := rs.validateNoDuplicateSecretFields(integration.Config, integration.Settings); err != nil {
+			return nil, models.ErrReceiverInvalid(err)
+		}
+	}
 	err = createdReceiver.Encrypt(rs.encryptor(ctx))
 	if err != nil {
 		return nil, err
 	}
 
-	if err := createdReceiver.Validate(rs.decryptor(ctx)); err != nil {
+	if err := rs.validateReceiver(ctx, orgID, createdReceiver, logger); err != nil {
 		span.RecordError(err)
-		return nil, legacy_storage.MakeErrReceiverInvalid(err)
+		return nil, models.ErrReceiverInvalid(err)
 	}
 
 	// Generate UID from name.
-	createdReceiver.UID = legacy_storage.NameToUid(createdReceiver.Name)
+	createdReceiver.UID = string(v1.ReceiverUID(createdReceiver.Name))
 
 	result, err = revision.CreateReceiver(&createdReceiver)
 	if err != nil {
@@ -402,10 +449,11 @@ func (rs *ReceiverService) CreateReceiver(ctx context.Context, r *models.Receive
 		attribute.String("uid", result.UID),
 		attribute.String("version", result.Version),
 	))
-	rs.log.FromContext(ctx).Info("Created a new receiver", "receiver", result.Name, "uid", result.UID, "fingerprint", result.Version, "integrations", result.GetIntegrationTypes())
+	logger.Info("Created a new receiver", "uid", result.UID, "fingerprint", result.Version)
 	return result, nil
 }
 
+//nolint:gocyclo
 func (rs *ReceiverService) UpdateReceiver(ctx context.Context, r *models.Receiver, storedSecureFields map[string][]string, orgID int64, user identity.Requester) (*models.Receiver, error) {
 	ctx, span := rs.tracer.Start(ctx, "alerting.receivers.update", trace.WithAttributes(
 		attribute.String("receiver", r.Name),
@@ -422,6 +470,9 @@ func (rs *ReceiverService) UpdateReceiver(ctx context.Context, r *models.Receive
 	if err := rs.authz.AuthorizeUpdate(ctx, user, r); err != nil {
 		return nil, err
 	}
+	if err := rs.checkAllowedIntegrations(r); err != nil {
+		return nil, models.ErrReceiverInvalid(err)
+	}
 
 	logger := rs.log.FromContext(ctx).New("receiver", r.Name, "uid", r.UID, "version", r.Version, "integrations", r.GetIntegrationTypes())
 	logger.Debug("Updating receiver")
@@ -431,14 +482,13 @@ func (rs *ReceiverService) UpdateReceiver(ctx context.Context, r *models.Receive
 		return nil, err
 	}
 
-	prov, err := rs.loadProvenances(ctx, orgID)
-	if err != nil {
+	if err := rs.assignProvenance(ctx, orgID, revision); err != nil {
 		return nil, err
 	}
 
-	existing, err := revision.GetReceiver(r.GetUID(), prov)
+	existing, err := revision.GetReceiver(r.GetUID())
 	if err != nil {
-		if errors.Is(err, legacy_storage.ErrReceiverNotFound) && rs.includeImported {
+		if errors.Is(err, models.ErrReceiverNotFound) && rs.includeImported {
 			// try to get the imported receiver and return a specific error if it exists
 			result := rs.getImportedReceivers(ctx, span, []string{r.GetUID()}, revision)
 			if len(result) > 0 {
@@ -470,15 +520,36 @@ func (rs *ReceiverService) UpdateReceiver(ctx context.Context, r *models.Receive
 		return nil, err
 	}
 
-	if err := rs.provenanceValidator(existing.Provenance, r.Provenance); err != nil {
+	if err := rs.provenanceValidator(ctx, existing.Provenance, r.Provenance); err != nil {
 		return nil, err
 	}
 
-	// We need to perform two important steps to process settings on an updated integration:
-	// 1. Encrypt new or updated secret fields as they will arrive in plain text.
-	// 2. For updates, callers do not re-send unchanged secure settings and instead mark them in SecureFields. We need
-	//      to load these secure settings from the existing integration.
+	// if user does not have permissions to update protected, check the diff and return error if there is a change in protected fields
+	canUpdateProtected, err := rs.authz.HasUpdateProtected(ctx, user, r)
+	if err != nil && !errors.Is(err, ngalertac.ErrAuthorizationBase) {
+		return nil, fmt.Errorf("failed to check protected fields permission: %w", err)
+	}
+	if !canUpdateProtected {
+		diff := models.HasReceiversDifferentProtectedFields(existing, r)
+		if len(diff) > 0 {
+			err = rs.authz.AuthorizeUpdateProtected(ctx, user, r)
+			if err != nil {
+				return nil, makeProtectedFieldsAuthzError(err, diff)
+			}
+		}
+	}
+
+	// We need to perform three important steps to process settings on an updated integration:
+	// 1. Validate no duplicate settings field exists (could happen if the user uses different casing)
+	// 2. Encrypt new or updated secret fields as they will arrive in plain text.
+	// 3. For updates, callers do not re-send unchanged secure settings and instead mark them in SecureFields. We need
+	//    to load these secure settings from the existing integration.
 	updatedReceiver := r.Clone()
+	for _, integration := range updatedReceiver.Integrations {
+		if err := rs.validateNoDuplicateSecretFields(integration.Config, integration.Settings); err != nil {
+			return nil, models.ErrReceiverInvalid(err)
+		}
+	}
 	err = updatedReceiver.Encrypt(rs.encryptor(ctx))
 	if err != nil {
 		return nil, err
@@ -487,8 +558,8 @@ func (rs *ReceiverService) UpdateReceiver(ctx context.Context, r *models.Receive
 		updatedReceiver.WithExistingSecureFields(existing, storedSecureFields)
 	}
 
-	if err := updatedReceiver.Validate(rs.decryptor(ctx)); err != nil {
-		return nil, legacy_storage.MakeErrReceiverInvalid(err)
+	if err := rs.validateReceiver(ctx, orgID, updatedReceiver, logger); err != nil {
+		return nil, models.ErrReceiverInvalid(err)
 	}
 
 	result, err := revision.UpdateReceiver(&updatedReceiver)
@@ -504,14 +575,14 @@ func (rs *ReceiverService) UpdateReceiver(ctx context.Context, r *models.Receive
 				return err
 			}
 			// Update receiver permissions
-			permissionsUpdated, err := rs.resourcePermissions.CopyPermissions(ctx, orgID, user, legacy_storage.NameToUid(existing.Name), legacy_storage.NameToUid(r.Name))
+			permissionsUpdated, err := rs.resourcePermissions.CopyPermissions(ctx, orgID, user, existing.UID, result.UID)
 			if err != nil {
 				return err
 			}
 			if permissionsUpdated > 0 {
 				logger.Info("Moved custom receiver permissions", "oldName", existing.Name, "count", permissionsUpdated)
 			}
-			if err := rs.resourcePermissions.DeleteResourcePermissions(ctx, orgID, legacy_storage.NameToUid(existing.Name)); err != nil {
+			if err := rs.resourcePermissions.DeleteResourcePermissions(ctx, orgID, existing.UID); err != nil {
 				return err
 			}
 		}
@@ -535,12 +606,12 @@ func (rs *ReceiverService) UpdateReceiver(ctx context.Context, r *models.Receive
 }
 
 func (rs *ReceiverService) UsedByRules(ctx context.Context, orgID int64, name string) ([]models.AlertRuleKey, error) {
-	keys, err := rs.ruleNotificationsStore.ListNotificationSettings(ctx, models.ListNotificationSettingsQuery{OrgID: orgID, ReceiverName: name})
+	keys, err := rs.ruleNotificationsStore.ListContactPointRoutings(ctx, models.ListContactPointRoutingsQuery{OrgID: orgID, ReceiverName: name})
 	if err != nil {
 		return nil, err
 	}
 
-	return maps.Keys(keys), nil
+	return slices.Collect(maps.Keys(keys)), nil
 }
 
 // AccessControlMetadata returns access control metadata for the given Receivers.
@@ -557,6 +628,7 @@ func (rs *ReceiverService) AccessControlMetadata(ctx context.Context, user ident
 		perms.Set(models.ReceiverPermissionAdmin, false)
 		perms.Set(models.ReceiverPermissionWrite, false)
 		perms.Set(models.ReceiverPermissionDelete, false)
+		perms.Set(models.ReceiverPermissionTest, false)
 		permissions[m.GetUID()] = perms
 	}
 	return permissions, nil
@@ -586,21 +658,19 @@ func (rs *ReceiverService) InUseMetadata(ctx context.Context, orgID int64, recei
 	var importedUsesInRoutes map[string]int
 	receiverUsesInRules := map[string][]models.AlertRuleKey{}
 	if hasGrafanaOrigin {
-		receiverUsesInRoutes = revision.ReceiverUseByName()
-		q := models.ListNotificationSettingsQuery{OrgID: orgID}
+		receiverUsesInRoutes = rs.routeService.ReceiverUseByName(ctx, revision)
+		q := models.ListContactPointRoutingsQuery{OrgID: orgID}
 		if len(receivers) == 1 {
 			q.ReceiverName = receivers[0].Name
 		}
-		keys, err := rs.ruleNotificationsStore.ListNotificationSettings(ctx, q)
+		keys, err := rs.ruleNotificationsStore.ListContactPointRoutings(ctx, q)
 		if err != nil {
 			return nil, err
 		}
 
 		for key, settings := range keys {
-			for _, s := range settings {
-				if s.Receiver != "" {
-					receiverUsesInRules[s.Receiver] = append(receiverUsesInRules[s.Receiver], key)
-				}
+			if settings.Receiver != "" {
+				receiverUsesInRules[settings.Receiver] = append(receiverUsesInRules[settings.Receiver], key)
 			}
 		}
 	}
@@ -631,6 +701,83 @@ func (rs *ReceiverService) InUseMetadata(ctx context.Context, orgID int64, recei
 	}
 
 	return results, nil
+}
+
+// StatusMetadata returns the receiver statuses currently reported by the org's Alertmanager for the given Receivers.
+func (rs *ReceiverService) StatusMetadata(ctx context.Context, orgID int64, receivers ...*models.Receiver) (map[v1.ResourceUID]alertingModels.ReceiverStatus, error) {
+	ctx, span := rs.tracer.Start(ctx, "alerting.receivers.statusMetadata", trace.WithAttributes(
+		attribute.Int("count", len(receivers)),
+	))
+	defer span.End()
+
+	statuses, err := rs.amStatusFetcher.GetReceiverStatuses(ctx, orgID)
+	if err != nil {
+		return nil, err
+	}
+	if len(statuses) == 0 {
+		return nil, nil
+	}
+
+	statusesByName := make(map[string]alertingModels.ReceiverStatus, len(statuses))
+	for _, s := range statuses {
+		statusesByName[s.Name] = s
+	}
+	result := make(map[v1.ResourceUID]alertingModels.ReceiverStatus, len(receivers))
+	for _, r := range receivers {
+		// Lookups done by name since that is all the AM receiver status has access to.
+		if s, ok := statusesByName[r.Name]; ok {
+			result[v1.ResourceUID(r.UID)] = s
+		}
+	}
+
+	return result, nil
+}
+
+// GetReceiverStatuses wrapper around StatusMetadata that returns the receiver statuses for all Receivers that the user
+// has read permissions on.
+// Eventually, if we move these statuses directly to the receiver API resource responses, instead of through a separate
+// API call, this method won't be necessary anymore.
+func (rs *ReceiverService) GetReceiverStatuses(ctx context.Context, orgID int64, user identity.Requester) ([]alertingModels.ReceiverStatus, error) {
+	ctx, span := rs.tracer.Start(ctx, "alerting.receivers.statusMetadata", trace.WithAttributes(
+		attribute.Int64("query_org_id", orgID),
+	))
+	defer span.End()
+
+	revision, err := rs.cfgStore.Get(ctx, orgID)
+	if err != nil {
+		return nil, err
+	}
+	// No need for provenance here, so we skip the DB call.
+
+	receivers, err := revision.GetReceivers(nil)
+	if err != nil {
+		return nil, err
+	}
+
+	if rs.includeImported {
+		imported := rs.getImportedReceivers(ctx, span, nil, revision)
+		receivers = append(receivers, imported...)
+	}
+
+	filtered, err := rs.authz.FilterRead(ctx, user, receivers...)
+	if err != nil {
+		return nil, err
+	}
+	// No need to encrypt/decrypt since we just need the Name.
+
+	statuses, err := rs.StatusMetadata(ctx, orgID, filtered...)
+	if err != nil {
+		return nil, err
+	}
+
+	result := make([]alertingModels.ReceiverStatus, 0, len(statuses))
+	for _, r := range receivers {
+		if s, ok := statuses[v1.ResourceUID(r.UID)]; ok {
+			result = append(result, s)
+		}
+	}
+
+	return result, nil
 }
 
 func removedIntegrations(old, new *models.Receiver) []*models.Integration {
@@ -667,30 +814,28 @@ func (rs *ReceiverService) deleteProvenances(ctx context.Context, orgID int64, i
 	return nil
 }
 
+func (rs *ReceiverService) assignProvenance(ctx context.Context, orgID int64, rev *legacy_storage.ConfigRevision) error {
+	if len(rev.Config.Receivers) == 0 {
+		return nil
+	}
+
+	provenances, err := rs.provisioningStore.GetProvenances(ctx, orgID, (&models.Integration{}).ResourceType())
+	if err != nil {
+		return err
+	}
+
+	rev.AssignReceiverProvenances(provenances)
+	return nil
+}
+
 // decryptor returns a models.DecryptFn that decrypts a secure setting. If decryption fails, the fallback value is used.
 func (rs *ReceiverService) decryptor(ctx context.Context) models.DecryptFn {
-	return func(value string) (string, error) {
-		decoded, err := base64.StdEncoding.DecodeString(value)
-		if err != nil {
-			return "", err
-		}
-		decrypted, err := rs.encryptionService.Decrypt(ctx, decoded)
-		if err != nil {
-			return "", err
-		}
-		return string(decrypted), nil
-	}
+	return DecryptIntegrationSettings(ctx, rs.encryptionService)
 }
 
 // encryptor creates an encrypt function that delegates to secrets.Service and returns the base64 encoded result.
 func (rs *ReceiverService) encryptor(ctx context.Context) models.EncryptFn {
-	return func(payload string) (string, error) {
-		s, err := rs.encryptionService.Encrypt(ctx, []byte(payload), secrets.WithoutScope())
-		if err != nil {
-			return "", err
-		}
-		return base64.StdEncoding.EncodeToString(s), nil
-	}
+	return EncryptIntegrationSettings(ctx, rs.encryptionService)
 }
 
 // checkOptimisticConcurrency checks if the existing receiver's version matches the desired version.
@@ -738,7 +883,7 @@ func makeReceiverInUseErr(usedByRoutes bool, rules []models.AlertRuleKey) error 
 		data["UsedBy"] = strings.Join(usedBy, ", ")
 	}
 
-	return ErrReceiverInUse.Build(errutil.TemplateData{
+	return models.ErrReceiverInUse.Build(errutil.TemplateData{
 		Public: data,
 		Error:  nil,
 	})
@@ -752,7 +897,7 @@ func makeErrReceiverVersionConflict(current *models.Receiver, desiredVersion str
 			"Name":           current.Name,
 		},
 	}
-	return ErrReceiverVersionConflict.Build(data)
+	return models.ErrReceiverVersionConflict.Build(data)
 }
 
 func makeErrReceiverDependentResourcesProvenance(usedByRoutes bool, rules []models.AlertRuleKey) error {
@@ -768,13 +913,13 @@ func makeErrReceiverDependentResourcesProvenance(usedByRoutes bool, rules []mode
 		data["UsedByRoutes"] = true
 	}
 
-	return ErrReceiverDependentResourcesProvenance.Build(errutil.TemplateData{
+	return models.ErrReceiverDependentResourcesProvenance.Build(errutil.TemplateData{
 		Public: data,
 	})
 }
 
 func makeErrReceiverOrigin(r *models.Receiver, action string) error {
-	return ErrReceiverOrigin.Build(errutil.TemplateData{Public: map[string]interface{}{"Action": action, "Name": r.Name}})
+	return models.ErrReceiverOrigin.Build(errutil.TemplateData{Public: map[string]interface{}{"Action": action, "Name": r.Name}})
 }
 
 func (rs *ReceiverService) RenameReceiverInDependentResources(ctx context.Context, orgID int64, revision *legacy_storage.ConfigRevision, oldName, newName string, receiverProvenance models.Provenance) error {
@@ -787,14 +932,19 @@ func (rs *ReceiverService) RenameReceiverInDependentResources(ctx context.Contex
 
 	validate := validation.ValidateProvenanceOfDependentResources(receiverProvenance)
 	// if there are no references to the old time interval, exit
-	updatedRoutes := revision.RenameReceiverInRoutes(oldName, newName)
 	canUpdate := true
-	if updatedRoutes > 0 {
-		routeProvenance, err := rs.provisioningStore.GetProvenance(ctx, revision.Config.AlertmanagerConfig.Route, orgID)
-		if err != nil {
-			return err
+	updatedRouteCnt := 0
+	if updatedRoutes := rs.routeService.RenameReceiverInRoutes(ctx, revision, oldName, newName); len(updatedRoutes) > 0 {
+		for route, updatedCnt := range updatedRoutes {
+			if updatedCnt > 0 {
+				updatedRouteCnt += updatedCnt
+				routeProvenance, err := rs.provisioningStore.GetProvenance(ctx, route, orgID)
+				if err != nil {
+					return err
+				}
+				canUpdate = canUpdate && validate(routeProvenance)
+			}
 		}
-		canUpdate = validate(routeProvenance)
 	}
 	dryRun := !canUpdate
 	affected, invalidProvenance, err := rs.ruleNotificationsStore.RenameReceiverInNotificationSettings(ctx, orgID, oldName, newName, validate, dryRun)
@@ -802,17 +952,21 @@ func (rs *ReceiverService) RenameReceiverInDependentResources(ctx context.Contex
 		return err
 	}
 	if !canUpdate || len(invalidProvenance) > 0 {
-		err := makeErrReceiverDependentResourcesProvenance(updatedRoutes > 0, invalidProvenance)
+		err := makeErrReceiverDependentResourcesProvenance(updatedRouteCnt > 0, invalidProvenance)
 		span.RecordError(err, trace.WithAttributes(
 			attribute.Bool("invalid_route_provenance", canUpdate),
 			attribute.Int("invalid_rule_provenances", len(invalidProvenance)),
 		))
 		return err
 	}
-	if len(affected) > 0 || updatedRoutes > 0 {
-		rs.log.FromContext(ctx).Info("Updated rules and routes that use renamed receiver", "oldName", oldName, "newName", newName, "rules", len(affected), "routes", updatedRoutes)
+	if len(affected) > 0 || updatedRouteCnt > 0 {
+		rs.log.FromContext(ctx).Info("Updated rules and routes that use renamed receiver", "oldName", oldName, "newName", newName, "rules", len(affected), "routes", updatedRouteCnt)
 	}
 	return nil
+}
+
+func (rs *ReceiverService) ReceiverNameUsedByRoutes(ctx context.Context, rev *legacy_storage.ConfigRevision, name string) bool {
+	return rs.routeService.ReceiverNameUsedByRoutes(ctx, rev, name)
 }
 
 func (rs *ReceiverService) getImportedReceivers(ctx context.Context, span trace.Span, uids []string, revision *legacy_storage.ConfigRevision) []*models.Receiver {
@@ -833,4 +987,45 @@ func (rs *ReceiverService) getImportedReceivers(ctx context.Context, span trace.
 		))
 	}
 	return result
+}
+
+func (rs *ReceiverService) validateReceiver(ctx context.Context, orgID int64, receiver models.Receiver, l log.Logger) error {
+	if err := receiver.Validate(rs.decryptor(ctx)); err != nil {
+		return err
+	}
+	for idx, integration := range receiver.Integrations {
+		if integration == nil || integration.Config.Type() != schema.EmailType {
+			continue
+		}
+		if err := rs.emailValidator.ValidateIntegration(ctx, orgID, *integration, rs.decryptor(ctx), l); err != nil {
+			return fmt.Errorf("invalid email integration[%d]: %w", idx, err)
+		}
+	}
+	return nil
+}
+
+func (rs *ReceiverService) validateNoDuplicateSecretFields(typeSchema schema.IntegrationSchemaVersion, settings map[string]any) error {
+	for _, secretPath := range typeSchema.GetSecretFieldsPaths() {
+		node := settings
+		for _, segment := range secretPath {
+			var matches []string
+			for k := range node {
+				if strings.EqualFold(k, segment) {
+					matches = append(matches, k)
+				}
+			}
+			if len(matches) == 0 {
+				break
+			}
+			if len(matches) > 1 {
+				return fmt.Errorf("duplicate keys found for secret field %s", secretPath.String())
+			}
+			next, ok := node[matches[0]].(map[string]any)
+			if !ok {
+				break
+			}
+			node = next
+		}
+	}
+	return nil
 }

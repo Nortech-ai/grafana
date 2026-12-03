@@ -1,17 +1,7 @@
-import { CorrelationExternal, CorrelationQuery } from '@grafana/runtime';
+import { type CorrelationExternal, type CorrelationQuery } from '@grafana/runtime';
 
-export interface AddCorrelationResponse {
-  correlation: Correlation;
-}
-
-export type GetCorrelationsResponse = Correlation[];
-
-export interface CorrelationsApiResponse {
+interface CorrelationsApiResponse {
   message: string;
-}
-
-export interface CorrelationsErrorResponse extends CorrelationsApiResponse {
-  error: string;
 }
 
 export interface CreateCorrelationResponse extends CorrelationsApiResponse {
@@ -34,7 +24,7 @@ export type GetCorrelationsParams = {
   page: number;
 };
 
-export type OmitUnion<T, K extends keyof any> = T extends any ? Omit<T, K> : never;
+export type OmitUnion<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
 export type RemoveCorrelationParams = Pick<Correlation, 'sourceUID' | 'uid'>;
 export type CreateCorrelationParams = OmitUnion<Correlation, 'uid' | 'provisioned'>;

@@ -1,93 +1,105 @@
 package migrations
 
 import (
+	"context"
 	"fmt"
+	"strings"
 
-	v1beta1 "github.com/grafana/grafana/apps/dashboard/pkg/apis/dashboard/v1beta1"
-	folders "github.com/grafana/grafana/apps/folder/pkg/apis/folder/v1beta1"
-	playlists "github.com/grafana/grafana/apps/playlist/pkg/apis/playlist/v0alpha1"
-	"github.com/grafana/grafana/pkg/registry/apis/dashboard/legacy"
+	"github.com/grafana/grafana/pkg/infra/db"
+	sqlstoremigrator "github.com/grafana/grafana/pkg/services/sqlstore/migrator"
 	"github.com/grafana/grafana/pkg/setting"
 	"github.com/grafana/grafana/pkg/storage/unified/resourcepb"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
-type ResourceDefinition struct {
-	GroupResource schema.GroupResource
-	MigratorFunc  string // Name of the method: "MigrateFolders", "MigrateDashboards", etc.
-}
-
-var registeredResources = []ResourceDefinition{
-	{
-		GroupResource: schema.GroupResource{Group: folders.GROUP, Resource: folders.RESOURCE},
-		MigratorFunc:  "MigrateFolders",
-	},
-	{
-		GroupResource: schema.GroupResource{Group: v1beta1.GROUP, Resource: v1beta1.LIBRARY_PANEL_RESOURCE},
-		MigratorFunc:  "MigrateLibraryPanels",
-	},
-	{
-		GroupResource: schema.GroupResource{Group: v1beta1.GROUP, Resource: v1beta1.DASHBOARD_RESOURCE},
-		MigratorFunc:  "MigrateDashboards",
-	},
-	{
-		GroupResource: schema.GroupResource{Group: playlists.APIGroup, Resource: "playlists"},
-		MigratorFunc:  "MigratePlaylists",
-	},
-}
-
-func getResourceDefinition(group, resource string) *ResourceDefinition {
-	for i := range registeredResources {
-		r := &registeredResources[i]
-		if r.GroupResource.Group == group && r.GroupResource.Resource == resource {
-			return r
+func registerMigrations(cfg *setting.Cfg,
+	mg *sqlstoremigrator.Migrator,
+	migrator UnifiedMigrator,
+	tableLocker MigrationTableLocker,
+	tableRenamer MigrationTableRenamer,
+	client resourcepb.ResourceIndexClient,
+	registry *MigrationRegistry,
+) error {
+	for _, def := range registry.All() {
+		enabled, err := isMigrationEnabled(def, cfg)
+		if err != nil {
+			return err
 		}
+		if !enabled {
+			logger.Info("Migration is disabled in config, skipping", "migration", def.ID)
+			continue
+		}
+		registerMigration(mg, migrator, tableLocker, tableRenamer, cfg, client, def)
 	}
 	return nil
 }
 
-func buildResourceKey(group, resource, namespace string) *resourcepb.ResourceKey {
-	def := getResourceDefinition(group, resource)
-	if def == nil {
-		return nil
+func registerMigration(mg *sqlstoremigrator.Migrator,
+	migrator UnifiedMigrator,
+	tableLocker MigrationTableLocker,
+	tableRenamer MigrationTableRenamer,
+	cfg *setting.Cfg,
+	client resourcepb.ResourceIndexClient,
+	def MigrationDefinition,
+	opts ...ResourceMigrationOption,
+) {
+	validators := def.CreateValidators(client, mg.Dialect.DriverName())
+	migration := NewResourceMigration(migrator, tableLocker, tableRenamer, cfg, def, validators, opts...)
+	mg.AddMigration(def.MigrationID, migration)
+}
+
+func isMigrationEnabled(def MigrationDefinition, cfg *setting.Cfg) (bool, error) {
+	var (
+		hasValue   bool
+		allEnabled bool
+	)
+	configResources := def.ConfigResources()
+
+	for _, res := range configResources {
+		enabled := cfg.UnifiedStorage[res].EnableMigration
+		if !hasValue {
+			allEnabled = enabled
+			hasValue = true
+			continue
+		}
+		if enabled != allEnabled {
+			return false, fmt.Errorf("cannot migrate resources separately: %v migration must be either all enabled or all disabled", configResources)
+		}
 	}
+
+	return allEnabled, nil
+}
+
+const migrationLogTableName = "unifiedstorage_migration_log"
+
+func successfulMigrationExists(ctx context.Context, sqlStore db.DB, migrationID string) (bool, error) {
+	var count int64
+	err := sqlStore.WithDbSession(ctx, func(sess *db.Session) error {
+		var err error
+		count, err = sess.Table(migrationLogTableName).
+			Where("migration_id = ? AND success = ?", migrationID, true).
+			Count()
+		return err
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to check migration existence: %w", err)
+	}
+	return count > 0, nil
+}
+
+func buildResourceKey(gr schema.GroupResource, namespace string) *resourcepb.ResourceKey {
 	return &resourcepb.ResourceKey{
 		Namespace: namespace,
-		Group:     def.GroupResource.Group,
-		Resource:  def.GroupResource.Resource,
+		Group:     gr.Group,
+		Resource:  gr.Resource,
 	}
 }
 
-func getMigratorFunc(accessor legacy.MigrationDashboardAccessor, group, resource string) migratorFunc {
-	def := getResourceDefinition(group, resource)
-	if def == nil {
-		return nil
-	}
-
-	switch def.MigratorFunc {
-	case "MigrateFolders":
-		return accessor.MigrateFolders
-	case "MigrateLibraryPanels":
-		return accessor.MigrateLibraryPanels
-	case "MigrateDashboards":
-		return accessor.MigrateDashboards
-	case "MigratePlaylists":
-		return accessor.MigratePlaylists
-	default:
-		return nil
-	}
-}
-
-func validateRegisteredResources() error {
-	registeredMap := make(map[string]bool)
-	for _, gr := range registeredResources {
-		key := fmt.Sprintf("%s.%s", gr.GroupResource.Resource, gr.GroupResource.Group)
-		registeredMap[key] = true
-	}
-
+func validateRegisteredResources(registry *MigrationRegistry) error {
 	var missing []string
-	for _, expected := range setting.MigratedUnifiedResources {
-		if !registeredMap[expected] {
+	for expected := range setting.MigratedUnifiedResources {
+		gr := parseConfigResource(expected)
+		if !registry.HasResource(gr) {
 			missing = append(missing, expected)
 		}
 	}
@@ -97,4 +109,18 @@ func validateRegisteredResources() error {
 	}
 
 	return nil
+}
+
+// parseConfigResource parses a config resource string "resource.group" into a GroupResource.
+func parseConfigResource(configResource string) schema.GroupResource {
+	// Format is "resource.group" e.g. "dashboards.dashboard.grafana.app"
+	// Find the first dot to split resource from group
+	resource, group, found := strings.Cut(configResource, ".")
+	if !found {
+		return schema.GroupResource{Resource: configResource}
+	}
+	return schema.GroupResource{
+		Resource: resource,
+		Group:    group,
+	}
 }

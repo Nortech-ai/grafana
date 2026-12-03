@@ -2,16 +2,20 @@ import { debounce } from 'lodash';
 import { useCallback, useMemo, useState } from 'react';
 import { useEffectOnce } from 'react-use';
 
-import { CoreApp, QueryEditorProps } from '@grafana/data';
+import { CoreApp, type QueryEditorProps } from '@grafana/data';
 import { Trans, t } from '@grafana/i18n';
 import { config } from '@grafana/runtime';
 import { Alert, CodeEditor, Space, TextLink } from '@grafana/ui';
 
 import { AzureQueryType } from '../../dataquery.gen';
-import AzureMonitorDatasource from '../../datasource';
+import type AzureMonitorDatasource from '../../datasource';
 import { selectors } from '../../e2e/selectors';
-import { AzureMonitorQuery } from '../../types/query';
-import { AzureMonitorDataSourceJsonData, AzureMonitorErrorish, AzureMonitorOption } from '../../types/types';
+import { type AzureMonitorQuery } from '../../types/query';
+import {
+  type AzureMonitorDataSourceJsonData,
+  type AzureMonitorErrorish,
+  type AzureMonitorOption,
+} from '../../types/types';
 import useLastError from '../../utils/useLastError';
 import ArgQueryEditor from '../ArgQueryEditor/ArgQueryEditor';
 import { AzureCheatSheetModal } from '../LogsQueryEditor/AzureCheatSheetModal';
@@ -22,7 +26,7 @@ import TracesQueryEditor from '../TracesQueryEditor/TracesQueryEditor';
 import { QueryHeader } from './QueryHeader';
 import usePreparedQuery from './usePreparedQuery';
 
-export type AzureMonitorQueryEditorProps = QueryEditorProps<
+type AzureMonitorQueryEditorProps = QueryEditorProps<
   AzureMonitorDatasource,
   AzureMonitorQuery,
   AzureMonitorDataSourceJsonData
@@ -65,6 +69,10 @@ const QueryEditor = ({
     datasource.azureMonitorDatasource.basicLogsEnabled &&
     app !== CoreApp.UnifiedAlerting &&
     app !== CoreApp.CloudAlerting;
+  const auxiliaryLogsEnabled =
+    datasource.azureMonitorDatasource.auxiliaryLogsEnabled &&
+    app !== CoreApp.UnifiedAlerting &&
+    app !== CoreApp.CloudAlerting;
   const variableOptionGroup = {
     label: 'Template Variables',
     options: datasource.getVariables().map((v) => ({ label: v, value: v })),
@@ -105,6 +113,7 @@ const QueryEditor = ({
         data={data}
         subscriptionId={subscriptionId}
         basicLogsEnabled={basicLogsEnabled ?? false}
+        auxiliaryLogsEnabled={auxiliaryLogsEnabled ?? false}
         query={query}
         datasource={datasource}
         onChange={onQueryChange}
@@ -134,6 +143,7 @@ const QueryEditor = ({
 interface EditorForQueryTypeProps extends Omit<AzureMonitorQueryEditorProps, 'onRunQuery'> {
   subscriptionId?: string;
   basicLogsEnabled: boolean;
+  auxiliaryLogsEnabled: boolean;
   variableOptionGroup: { label: string; options: AzureMonitorOption[] };
   setError: (source: string, error: AzureMonitorErrorish | undefined) => void;
   // Used to update the query without running it
@@ -144,6 +154,7 @@ const EditorForQueryType = ({
   data,
   subscriptionId,
   basicLogsEnabled,
+  auxiliaryLogsEnabled,
   query,
   datasource,
   variableOptionGroup,
@@ -171,6 +182,7 @@ const EditorForQueryType = ({
           data={data}
           subscriptionId={subscriptionId}
           basicLogsEnabled={basicLogsEnabled}
+          auxiliaryLogsEnabled={auxiliaryLogsEnabled}
           query={query}
           datasource={datasource}
           onChange={onChange}
@@ -208,7 +220,7 @@ const EditorForQueryType = ({
       );
 
     default:
-      const type = query.queryType as unknown;
+      const type: unknown = query.queryType;
       return (
         <Alert title={t('components.editor-for-query-type.title-unknown-query-type', 'Unknown query type')}>
           {(type === 'Application Insights' || type === 'Insights Analytics') && (

@@ -1,19 +1,19 @@
-import { render, screen } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import { HttpResponse, delay, http } from 'msw';
+import { render, screen, waitFor, act } from 'test/test-utils';
 
+import { AppEvents } from '@grafana/data';
 import { getAppEvents } from '@grafana/runtime';
-import { useGetFolderQuery } from 'app/api/clients/folder/v1beta1';
-import {
-  useCreateRepositoryFilesWithPathMutation,
-  useCreateRepositoryJobsMutation,
-  useGetRepositoryFilesWithPathQuery,
-} from 'app/api/clients/provisioning/v0alpha1';
+import { FOLDER_BY_NAME_URL, PROVISIONING_API_BASE as BASE } from '@grafana/test-utils/handlers';
+import server from '@grafana/test-utils/server';
 import { AnnoKeySourcePath } from 'app/features/apiserver/types';
-import { DashboardScene } from 'app/features/dashboard-scene/scene/DashboardScene';
+import { type DashboardScene } from 'app/features/dashboard-scene/scene/DashboardScene';
 
-import { useProvisionedRequestHandler } from '../../hooks/useProvisionedRequestHandler';
+import { createJob } from '../../mocks/factories';
+import { getMockLiveSrv, setupProvisioningMswServer } from '../../mocks/server';
 
-import { MoveProvisionedDashboardForm, Props } from './MoveProvisionedDashboardForm';
+import { MoveProvisionedDashboardForm, type Props } from './MoveProvisionedDashboardForm';
+
+setupProvisioningMswServer();
 
 jest.mock('@grafana/runtime', () => {
   const actual = jest.requireActual('@grafana/runtime');
@@ -23,44 +23,58 @@ jest.mock('@grafana/runtime', () => {
   };
 });
 
-jest.mock('app/api/clients/provisioning/v0alpha1', () => ({
-  useGetRepositoryFilesWithPathQuery: jest.fn(),
-  useCreateRepositoryFilesWithPathMutation: jest.fn(),
-  useCreateRepositoryJobsMutation: jest.fn(),
-  provisioningAPIv0alpha1: {
-    endpoints: {
-      listRepository: {
-        select: jest.fn(() => () => ({ data: { items: [] } })),
-      },
-    },
-  },
-}));
-
-jest.mock('app/api/clients/folder/v1beta1', () => ({
-  useGetFolderQuery: jest.fn(),
-}));
-
-jest.mock('../../hooks/useProvisionedRequestHandler', () => ({
-  useProvisionedRequestHandler: jest.fn(),
-}));
-
+const mockNavigate = jest.fn();
 jest.mock('react-router-dom-v5-compat', () => ({
-  useNavigate: () => jest.fn(),
+  ...jest.requireActual('react-router-dom-v5-compat'),
+  useNavigate: () => mockNavigate,
 }));
 
 jest.mock('../Shared/ResourceEditFormSharedFields', () => ({
   ResourceEditFormSharedFields: () => <div data-testid="resource-edit-form" />,
 }));
 
-function setup(props: Partial<Props> = {}) {
-  const user = userEvent.setup();
+// Folder GET-by-name response carrying the sourcePath annotation the path calc reads.
+function folderResponse(sourcePath: string) {
+  return {
+    kind: 'Folder',
+    apiVersion: 'folder.grafana.app/v1beta1',
+    metadata: {
+      name: 'target-folder-uid',
+      annotations: { [AnnoKeySourcePath]: sourcePath },
+    },
+    spec: { title: 'Target Folder' },
+  };
+}
 
+type MoveJobBody = {
+  message?: string;
+  move?: { ref?: string; targetPath?: string; resources?: Array<{ name: string; group: string; kind: string }> };
+};
+
+/** Captures the posted move job and answers the job watch with `job`. */
+function mockMoveJob(job = createJob()) {
+  const posted: { body: MoveJobBody | null } = { body: null };
+  server.use(
+    http.post(`${BASE}/repositories/:name/jobs`, async ({ request }) => {
+      posted.body = (await request.json()) as MoveJobBody;
+      return HttpResponse.json(job);
+    }),
+    http.get(`${BASE}/jobs`, () => HttpResponse.json({ items: [job], metadata: { resourceVersion: '1' } }))
+  );
+  return posted;
+}
+
+function setup(props: Partial<Props> = {}) {
   const mockDashboard = {
     useState: jest.fn().mockReturnValue({
       editPanel: null,
     }),
+    setState: jest.fn(),
     state: {
       title: 'Test Dashboard',
+      meta: {
+        uid: 'dashboard-uid',
+      },
     },
   } as unknown as DashboardScene;
 
@@ -70,7 +84,6 @@ function setup(props: Partial<Props> = {}) {
       repo: 'test-repo',
       path: 'folder1/dashboard.json',
       ref: 'main',
-      workflow: 'write',
       comment: '',
       title: 'Test Dashboard',
       description: '',
@@ -82,75 +95,42 @@ function setup(props: Partial<Props> = {}) {
       name: 'test-repo',
       title: 'Test Repo',
       workflows: ['branch', 'write'],
+      branch: 'main',
       target: 'folder',
     },
-    workflowOptions: [
-      { label: 'Write', value: 'write' },
-      { label: 'Branch', value: 'branch' },
-    ],
+    canPushToConfiguredBranch: true,
     targetFolderUID: 'target-folder-uid',
-    targetFolderTitle: 'Target Folder',
     onDismiss: jest.fn(),
-    onSuccess: jest.fn(),
     ...props,
   };
 
   return {
-    user,
     ...render(<MoveProvisionedDashboardForm {...defaultProps} />),
     props: defaultProps,
   };
 }
 
-const mockCreateRequest = {
-  isSuccess: false,
-  isError: false,
-  isLoading: false,
-  error: null,
+const branchDefaultValues: Props['defaultValues'] = {
+  repo: 'test-repo',
+  path: 'folder1/dashboard.json',
+  ref: 'feature/move',
+  comment: '',
+  title: 'Test Dashboard',
+  description: '',
+  folder: { uid: '', title: '' },
 };
 
 describe('MoveProvisionedDashboardForm', () => {
   beforeEach(() => {
     jest.clearAllMocks();
 
-    // Setup default mocks
     const mockAppEvents = {
       publish: jest.fn(),
     };
     (getAppEvents as jest.Mock).mockReturnValue(mockAppEvents);
 
-    // Mock hooks
-    (useGetRepositoryFilesWithPathQuery as jest.Mock).mockReturnValue({
-      data: {
-        resource: {
-          file: { spec: { title: 'Test Dashboard' } },
-          dryRun: {
-            metadata: {
-              annotations: {
-                [AnnoKeySourcePath]: 'folder1/dashboard.json',
-              },
-            },
-          },
-        },
-      },
-      isLoading: false,
-    });
-
-    (useGetFolderQuery as jest.Mock).mockReturnValue({
-      data: {
-        metadata: {
-          annotations: {
-            [AnnoKeySourcePath]: 'target-folder',
-          },
-        },
-      },
-      isLoading: false,
-    });
-
-    (useCreateRepositoryFilesWithPathMutation as jest.Mock).mockReturnValue([jest.fn(), mockCreateRequest]);
-    (useCreateRepositoryJobsMutation as jest.Mock).mockReturnValue([jest.fn(), mockCreateRequest]);
-
-    (useProvisionedRequestHandler as jest.Mock).mockReturnValue(undefined);
+    // Default: a target folder distinct from the dashboard's own, so the "already in target" guard is clear.
+    server.use(http.get(FOLDER_BY_NAME_URL, () => HttpResponse.json(folderResponse('target-folder'))));
   });
 
   it('should render the form with correct title and subtitle', () => {
@@ -160,30 +140,6 @@ describe('MoveProvisionedDashboardForm', () => {
     expect(screen.getByText('Test Dashboard')).toBeInTheDocument();
   });
 
-  it('should render form even when currentFileData is not available', () => {
-    (useGetRepositoryFilesWithPathQuery as jest.Mock).mockReturnValue({
-      data: null,
-      isLoading: false,
-    });
-
-    setup();
-
-    // Form should still render, but move button should be disabled
-    expect(screen.getByText('Move Provisioned Dashboard')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /move dashboard/i })).toBeDisabled();
-  });
-
-  it('should show loading spinner when file data is loading', () => {
-    (useGetRepositoryFilesWithPathQuery as jest.Mock).mockReturnValue({
-      data: null,
-      isLoading: true,
-    });
-
-    setup();
-
-    expect(screen.getByText('Loading dashboard data')).toBeInTheDocument();
-  });
-
   it('should show read-only alert when repository is read-only', () => {
     setup({ readOnly: true });
 
@@ -191,48 +147,28 @@ describe('MoveProvisionedDashboardForm', () => {
     expect(screen.getByText(/This dashboard cannot be moved directly from Grafana/)).toBeInTheDocument();
   });
 
-  it('should show target path input with calculated path', () => {
+  it('should show target path input with calculated path', async () => {
     setup();
 
-    expect(screen.getByDisplayValue('target-folder/dashboard.json')).toBeInTheDocument();
+    expect(await screen.findByDisplayValue('target-folder/dashboard.json')).toBeInTheDocument();
   });
 
-  it('should show error alert when file data has errors', () => {
-    (useGetRepositoryFilesWithPathQuery as jest.Mock).mockReturnValue({
-      data: {
-        errors: ['File not found', 'Permission denied'],
-        resource: null,
-      },
-      isLoading: false,
-    });
+  it('should disable move button when form is submitting', async () => {
+    server.use(
+      http.post(`${BASE}/repositories/:name/jobs`, async () => {
+        await delay('infinite');
+        return HttpResponse.json(createJob());
+      })
+    );
 
-    setup();
+    const { user } = setup({ defaultValues: branchDefaultValues });
 
-    expect(screen.getByText('Error loading dashboard')).toBeInTheDocument();
-    expect(screen.getByText('File not found')).toBeInTheDocument();
-    expect(screen.getByText('Permission denied')).toBeInTheDocument();
-  });
+    await screen.findByDisplayValue('target-folder/dashboard.json');
+    await user.click(screen.getByRole('button', { name: /move dashboard/i }));
 
-  it('should disable move button when form is submitting', () => {
-    (useCreateRepositoryFilesWithPathMutation as jest.Mock).mockReturnValue([
-      jest.fn(),
-      {
-        ...mockCreateRequest,
-        isLoading: true,
-      },
-    ]);
-
-    setup();
-
-    const moveButton = screen.getByRole('button', { name: /moving/i });
+    const moveButton = await screen.findByRole('button', { name: /moving/i });
     expect(moveButton).toBeDisabled();
     expect(moveButton).toHaveTextContent('Moving...');
-  });
-
-  it('should show move dashboard button when not loading', () => {
-    setup();
-
-    expect(screen.getByRole('button', { name: /move dashboard/i })).toBeInTheDocument();
   });
 
   it('should call onDismiss when cancel button is clicked', async () => {
@@ -242,5 +178,150 @@ describe('MoveProvisionedDashboardForm', () => {
     await user.click(cancelButton);
 
     expect(props.onDismiss).toHaveBeenCalled();
+  });
+
+  it('does not submit a move job when the dashboard is already at the target path', async () => {
+    // Target folder resolves to the same folder the dashboard already lives in.
+    server.use(http.get(FOLDER_BY_NAME_URL, () => HttpResponse.json(folderResponse('folder1'))));
+    const posted = mockMoveJob();
+
+    const { user } = setup();
+
+    await screen.findByDisplayValue('folder1/dashboard.json');
+    await user.click(screen.getByRole('button', { name: /move dashboard/i }));
+
+    await waitFor(() => {
+      expect(getAppEvents().publish).toHaveBeenCalledWith({
+        type: AppEvents.alertError.name,
+        payload: ['Failed to move dashboard', 'Dashboard is already in the selected folder.'],
+      });
+    });
+    expect(posted.body).toBeNull();
+  });
+
+  it.each([
+    ['the configured branch', 'main', undefined],
+    ['another branch', 'feature/move', 'feature/move'],
+  ])('runs a move job into the target folder on %s', async (_label, ref, expectedRef) => {
+    const posted = mockMoveJob();
+    const { user } = setup({ defaultValues: { ...branchDefaultValues, ref } });
+
+    await screen.findByDisplayValue('target-folder/dashboard.json');
+    await user.click(screen.getByRole('button', { name: /move dashboard/i }));
+
+    await waitFor(() => expect(posted.body).not.toBeNull());
+    expect(posted.body!.move?.ref).toBe(expectedRef);
+    expect(posted.body!.move?.targetPath).toBe('target-folder/');
+    // The job names the dashboard, so authorization runs against that resource rather than its folder
+    expect(posted.body!.move?.resources).toEqual([
+      { name: 'dashboard-uid', group: 'dashboard.grafana.app', kind: 'Dashboard' },
+    ]);
+  });
+
+  it('renders the message from the repo commit template when comment is empty', async () => {
+    const posted = mockMoveJob();
+
+    const { user } = setup({
+      defaultValues: branchDefaultValues,
+      repository: {
+        type: 'github',
+        name: 'test-repo',
+        title: 'Test Repo',
+        workflows: ['branch', 'write'],
+        target: 'folder',
+        branch: 'main',
+        commit: { singleResourceMessageTemplate: 'chore({{resourceKind}}s): {{action}} {{title}}' },
+      },
+    });
+
+    await screen.findByDisplayValue('target-folder/dashboard.json');
+    await user.click(screen.getByRole('button', { name: /move dashboard/i }));
+
+    await waitFor(() => expect(posted.body).not.toBeNull());
+    expect(posted.body!.message).toBe('chore(dashboards): move Test Dashboard');
+  });
+
+  it('navigates to the PR redirect URL once a branch move job finishes', async () => {
+    mockMoveJob(
+      createJob({
+        status: {
+          state: 'success',
+          url: { newPullRequestURL: 'https://github.com/test/repo/compare/main...feature/move' },
+        },
+      })
+    );
+
+    const { user, props } = setup({ defaultValues: branchDefaultValues });
+
+    await screen.findByDisplayValue('target-folder/dashboard.json');
+    await user.click(screen.getByRole('button', { name: /move dashboard/i }));
+
+    await waitFor(() => {
+      expect(mockNavigate).toHaveBeenCalledWith(
+        '/dashboards?new_pull_request_url=https%3A%2F%2Fgithub.com%2Ftest%2Frepo%2Fcompare%2Fmain...feature%2Fmove&repo_type=github'
+      );
+    });
+    expect(props.dashboard.setState).toHaveBeenCalledWith({ isDirty: false });
+  });
+
+  it('publishes a single error alert when the move job cannot be created', async () => {
+    server.use(
+      http.post(`${BASE}/repositories/:name/jobs`, () =>
+        HttpResponse.json({ message: 'merge conflict' }, { status: 500 })
+      )
+    );
+
+    const { user, props } = setup({ defaultValues: branchDefaultValues });
+
+    await screen.findByDisplayValue('target-folder/dashboard.json');
+    await user.click(screen.getByRole('button', { name: /move dashboard/i }));
+
+    await waitFor(() => {
+      expect(getAppEvents().publish).toHaveBeenCalledWith({
+        type: AppEvents.alertError.name,
+        payload: ['Failed to move dashboard', 'merge conflict'],
+      });
+    });
+    expect(getAppEvents().publish).toHaveBeenCalledTimes(1);
+    expect(mockNavigate).not.toHaveBeenCalled();
+    expect(props.onDismiss).not.toHaveBeenCalled();
+  });
+
+  it('navigates to /dashboards when the configured-branch job completes via a watch event', async () => {
+    const pendingJob = createJob({ status: { state: 'pending' } });
+    const workingJob = createJob();
+    server.use(
+      http.post(`${BASE}/repositories/:name/jobs`, () => HttpResponse.json(pendingJob)),
+      http.get(`${BASE}/jobs`, () => HttpResponse.json({ items: [workingJob], metadata: { resourceVersion: '1' } })),
+      // FinishedJobStatus looks up the job's repository (by the job's repository label) to render the link
+      http.get(`${BASE}/repositories/:name`, ({ params }) =>
+        HttpResponse.json({
+          kind: 'Repository',
+          apiVersion: 'provisioning.grafana.app/v0alpha1',
+          metadata: { name: params.name },
+          spec: { title: 'Test Repo', type: 'github', github: { url: 'https://github.com/test/repo', branch: 'main' } },
+          status: {},
+        })
+      )
+    );
+
+    const { user } = setup();
+
+    await screen.findByDisplayValue('target-folder/dashboard.json');
+    await user.click(screen.getByRole('button', { name: /move dashboard/i }));
+
+    // JobStatus has mounted and is watching the job
+    expect(await screen.findByText('Pulling...')).toBeInTheDocument();
+
+    act(() => {
+      getMockLiveSrv().emitWatchEvent('jobs', {
+        type: 'MODIFIED',
+        object: createJob({ status: { state: 'success' } }),
+      });
+    });
+
+    await waitFor(() => {
+      expect(mockNavigate).toHaveBeenCalledWith('/dashboards');
+    });
   });
 });

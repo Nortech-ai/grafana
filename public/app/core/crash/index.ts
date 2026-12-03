@@ -1,16 +1,15 @@
 import { initCrashDetection } from 'crashme';
-import { BaseStateReport } from 'crashme/dist/types';
+import { type BaseStateReport } from 'crashme/dist/types';
 import { nanoid } from 'nanoid';
 
-import { config, createMonitoringLogger } from '@grafana/runtime';
+import { config } from '@grafana/runtime';
+import { getLogger } from '@grafana/runtime/unstable';
+import { CorsSharedWorker as SharedWorker, sharedWorkersSupported } from 'app/core/utils/CorsSharedWorker';
 import { CorsWorker as Worker } from 'app/core/utils/CorsWorker';
 
 import { contextSrv } from '../services/context_srv';
-import { CorsSharedWorker as SharedWorker, sharedWorkersSupported } from '../utils/CorsSharedWorker';
 
 import { isChromePerformance, prepareContext } from './crash.utils';
-
-const logger = createMonitoringLogger('core.crash-detection');
 
 interface GrafanaCrashReport extends BaseStateReport {
   app: {
@@ -51,15 +50,10 @@ export function initializeCrashDetection() {
       return new Worker(new URL('./client.worker', import.meta.url));
     },
 
-    /**
-     *  There are limitations that require us to manually assert the type here.
-     *  1) Webpack uses static code analysis to create a new entry point for a SharedWorker.
-     *     It requies constructing an object with exact syntax new SharedWorker(...) (https://webpack.js.org/guides/web-workers/)
-     *  2) Some browsers may not support SharedWorkers hence we cannot extend CorsSharedWorker like CorsWorker and
-     *     window.SharedWorker needs to be referenced during runtime only if it is supported (https://developer.mozilla.org/en-US/docs/Web/API/SharedWorker)
-     *
-     *  We guarantee the type assertion is correct by returning a SharedWorker in CorsSharedWorker constructor.
-     */
+    // CorsSharedWorker is imported as SharedWorker because the bundler only creates a worker
+    // entry point for the literal `new SharedWorker(new URL(...))` syntax. It returns a real
+    // SharedWorker but cannot extend window.SharedWorker, which some browsers lack, hence the
+    // assertion.
     createDetectorWorker() {
       // eslint-disable-next-line @typescript-eslint/consistent-type-assertions
       return new SharedWorker(new URL('./detector.worker', import.meta.url)) as globalThis.SharedWorker;
@@ -67,13 +61,13 @@ export function initializeCrashDetection() {
 
     reportCrash: async (report) => {
       const preparedContext = prepareContext(report);
-      logger.logWarning('browser crash detected', preparedContext);
+      getLogger('core.crash-detection').logWarning('browser crash detected', preparedContext);
       return true;
     },
 
     reportStaleTab: async (report) => {
       const preparedContext = prepareContext(report);
-      logger.logWarning('stale browser tab detected', preparedContext);
+      getLogger('core.crash-detection').logWarning('stale browser tab detected', preparedContext);
       return true;
     },
 

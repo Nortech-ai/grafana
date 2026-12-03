@@ -1,30 +1,59 @@
 import {
   AppPlugin,
-  AppPluginMeta,
+  type AppPluginMeta,
   DataSourcePlugin,
-  DataSourcePluginMeta,
+  type DataSourcePluginMeta,
   PanelPlugin,
-  PanelPluginMeta,
+  type PanelPluginMeta,
   PluginLoadingStrategy,
-  PluginMeta,
+  type PluginMeta,
   PluginType,
 } from '@grafana/data';
 
-import {
-  addedComponentsRegistry,
-  addedFunctionsRegistry,
-  addedLinksRegistry,
-  exposedComponentsRegistry,
-} from '../extensions/registry/setup';
-import { pluginsLogger } from '../utils';
+import * as restrictedGrafanaApis from '../components/restrictedGrafanaApis/restrictedGrafanaApis';
+import { AddedComponentsRegistry } from '../extensions/registry/AddedComponentsRegistry';
+import { AddedFunctionsRegistry } from '../extensions/registry/AddedFunctionsRegistry';
+import { AddedLinksRegistry } from '../extensions/registry/AddedLinksRegistry';
+import { ExposedComponentsRegistry } from '../extensions/registry/ExposedComponentsRegistry';
 
 import * as importPluginModule from './importPluginModule';
 import { pluginImporter, clearCaches } from './pluginImporter';
 
+jest.mock('../extensions/registry/setup', () => ({
+  ...jest.requireActual('../extensions/registry/setup'),
+  getPluginExtensionRegistries: jest.fn(),
+}));
+
+const { getPluginExtensionRegistries } = jest.requireMock('../extensions/registry/setup');
+const getPluginExtensionRegistriesMock = jest.mocked(getPluginExtensionRegistries);
+
 describe('pluginImporter', () => {
+  let exposedComponentsRegistry: ExposedComponentsRegistry;
+  let addedComponentsRegistry: AddedComponentsRegistry;
+  let addedLinksRegistry: AddedLinksRegistry;
+  let addedFunctionsRegistry: AddedFunctionsRegistry;
+
   beforeEach(() => {
     jest.clearAllMocks();
     clearCaches();
+    addedComponentsRegistry = new AddedComponentsRegistry([]);
+    addedFunctionsRegistry = new AddedFunctionsRegistry([]);
+    addedLinksRegistry = new AddedLinksRegistry([]);
+    exposedComponentsRegistry = new ExposedComponentsRegistry([]);
+
+    addedComponentsRegistry.register = jest.fn();
+    addedFunctionsRegistry.register = jest.fn();
+    addedLinksRegistry.register = jest.fn();
+    exposedComponentsRegistry.register = jest.fn();
+
+    const registries = {
+      addedComponentsRegistry,
+      addedFunctionsRegistry,
+      addedLinksRegistry,
+      exposedComponentsRegistry,
+    };
+
+    getPluginExtensionRegistriesMock.mockResolvedValue(registries);
   });
 
   describe('importPanel', () => {
@@ -40,6 +69,7 @@ describe('pluginImporter', () => {
         version: '1.0.0',
         loadingStrategy: 'fetch',
         pluginId: 'test-plugin',
+        pluginName: 'Test Plugin',
         moduleHash: 'cc3e6f370520e1efc6043f1874d735fabc710d4b',
         translations: { 'en-US': 'public/plugins/test-plugin/locales/en-US/test-plugin.json' },
       });
@@ -59,6 +89,7 @@ describe('pluginImporter', () => {
         version: '1.0.0',
         loadingStrategy: 'fetch',
         pluginId: 'test-plugin',
+        pluginName: 'Test Plugin',
         moduleHash: 'cc3e6f370520e1efc6043f1874d735fabc710d4b',
         translations: { 'en-US': 'public/plugins/test-plugin/locales/en-US/test-plugin.json' },
       });
@@ -79,6 +110,7 @@ describe('pluginImporter', () => {
         version: '1.0.0',
         loadingStrategy: 'script',
         pluginId: 'test-plugin',
+        pluginName: 'Test Plugin',
         moduleHash: 'cc3e6f370520e1efc6043f1874d735fabc710d4b',
         translations: { 'en-US': 'public/plugins/test-plugin/locales/en-US/test-plugin.json' },
       });
@@ -97,6 +129,7 @@ describe('pluginImporter', () => {
         version: '1.0.0',
         loadingStrategy: 'fetch',
         pluginId: 'test-plugin',
+        pluginName: 'Test Plugin',
         moduleHash: 'cc3e6f370520e1efc6043f1874d735fabc710d4b',
         translations: { 'en-US': 'public/plugins/test-plugin/locales/en-US/test-plugin.json' },
       });
@@ -124,6 +157,7 @@ describe('pluginImporter', () => {
         version: '1.0.0',
         loadingStrategy: 'fetch',
         pluginId: 'test-plugin',
+        pluginName: 'Test Plugin',
         moduleHash: 'cc3e6f370520e1efc6043f1874d735fabc710d4b',
         translations: { 'en-US': 'public/plugins/test-plugin/locales/en-US/test-plugin.json' },
       });
@@ -143,6 +177,7 @@ describe('pluginImporter', () => {
         version: '1.0.0',
         loadingStrategy: 'fetch',
         pluginId: 'test-plugin',
+        pluginName: 'Test Plugin',
         moduleHash: 'cc3e6f370520e1efc6043f1874d735fabc710d4b',
         translations: { 'en-US': 'public/plugins/test-plugin/locales/en-US/test-plugin.json' },
       });
@@ -177,6 +212,7 @@ describe('pluginImporter', () => {
         version: '1.0.0',
         loadingStrategy: 'script',
         pluginId: 'test-plugin',
+        pluginName: 'Test Plugin',
         moduleHash: 'cc3e6f370520e1efc6043f1874d735fabc710d4b',
         translations: { 'en-US': 'public/plugins/test-plugin/locales/en-US/test-plugin.json' },
       });
@@ -187,15 +223,16 @@ describe('pluginImporter', () => {
     it('should throw error if module is missing exported plugin', async () => {
       const spy = jest.spyOn(importPluginModule, 'importPluginModule').mockResolvedValue({});
 
-      expect(async () => {
-        await pluginImporter.importDataSource({ ...dataSourcePlugin });
-      }).rejects.toThrow(new Error('Plugin module is missing DataSourcePlugin or Datasource constructor export'));
+      await expect(pluginImporter.importDataSource({ ...dataSourcePlugin })).rejects.toThrow(
+        new Error('Plugin module is missing DataSourcePlugin or Datasource constructor export')
+      );
 
       expect(spy).toHaveBeenCalledWith({
         path: 'public/plugins/test-plugin/module.js',
         version: '1.0.0',
         loadingStrategy: 'fetch',
         pluginId: 'test-plugin',
+        pluginName: 'Test Plugin',
         moduleHash: 'cc3e6f370520e1efc6043f1874d735fabc710d4b',
         translations: { 'en-US': 'public/plugins/test-plugin/locales/en-US/test-plugin.json' },
       });
@@ -217,12 +254,7 @@ describe('pluginImporter', () => {
           addedFunctionConfigs: [{}],
         },
       };
-      const exposedComponentsRegistrySpy = jest
-        .spyOn(exposedComponentsRegistry, 'register')
-        .mockImplementation(() => {});
-      const addedComponentsRegistrySpy = jest.spyOn(addedComponentsRegistry, 'register').mockImplementation(() => {});
-      const addedLinksRegistrySpy = jest.spyOn(addedLinksRegistry, 'register').mockImplementation(() => {});
-      const addedFunctionsRegistrySpy = jest.spyOn(addedFunctionsRegistry, 'register').mockImplementation(() => {});
+
       const spy = jest.spyOn(importPluginModule, 'importPluginModule').mockResolvedValue({ ...plugin });
 
       const result = await pluginImporter.importApp({ ...appPlugin });
@@ -232,15 +264,30 @@ describe('pluginImporter', () => {
         version: '1.0.0',
         loadingStrategy: 'fetch',
         pluginId: 'test-plugin',
+        pluginName: 'Test Plugin',
         moduleHash: 'cc3e6f370520e1efc6043f1874d735fabc710d4b',
         translations: { 'en-US': 'public/plugins/test-plugin/locales/en-US/test-plugin.json' },
       });
       expect(init).toHaveBeenCalledWith({ ...appPlugin });
       expect(setComponentsFromLegacyExports).toHaveBeenCalledWith({ ...plugin });
-      expect(exposedComponentsRegistrySpy).toHaveBeenCalledWith({ pluginId: 'test-plugin', configs: [{}] });
-      expect(addedComponentsRegistrySpy).toHaveBeenCalledWith({ pluginId: 'test-plugin', configs: [{}] });
-      expect(addedLinksRegistrySpy).toHaveBeenCalledWith({ pluginId: 'test-plugin', configs: [{}] });
-      expect(addedFunctionsRegistrySpy).toHaveBeenCalledWith({ pluginId: 'test-plugin', configs: [{}] });
+      expect(addedComponentsRegistry.register).toHaveBeenCalledWith({
+        pluginId: 'test-plugin',
+        pluginMeta: { ...appPlugin },
+        configs: [{}],
+      });
+      expect(addedLinksRegistry.register).toHaveBeenCalledWith({
+        pluginId: 'test-plugin',
+        configs: [{}],
+      });
+      expect(addedFunctionsRegistry.register).toHaveBeenCalledWith({
+        pluginId: 'test-plugin',
+        configs: [{}],
+      });
+
+      expect(exposedComponentsRegistry.register).toHaveBeenCalledWith({
+        pluginId: 'test-plugin',
+        configs: [{}],
+      });
 
       expect(result).toEqual({
         ...appPlugin,
@@ -268,12 +315,7 @@ describe('pluginImporter', () => {
           addedFunctionConfigs: [{}],
         },
       };
-      const exposedComponentsRegistrySpy = jest
-        .spyOn(exposedComponentsRegistry, 'register')
-        .mockImplementation(() => {});
-      const addedComponentsRegistrySpy = jest.spyOn(addedComponentsRegistry, 'register').mockImplementation(() => {});
-      const addedLinksRegistrySpy = jest.spyOn(addedLinksRegistry, 'register').mockImplementation(() => {});
-      const addedFunctionsRegistrySpy = jest.spyOn(addedFunctionsRegistry, 'register').mockImplementation(() => {});
+
       const spy = jest.spyOn(importPluginModule, 'importPluginModule').mockResolvedValue({ ...plugin });
       const meta = { ...appPlugin, loadingStrategy: PluginLoadingStrategy.script };
 
@@ -284,15 +326,30 @@ describe('pluginImporter', () => {
         version: '1.0.0',
         loadingStrategy: 'script',
         pluginId: 'test-plugin',
+        pluginName: 'Test Plugin',
         moduleHash: 'cc3e6f370520e1efc6043f1874d735fabc710d4b',
         translations: { 'en-US': 'public/plugins/test-plugin/locales/en-US/test-plugin.json' },
       });
       expect(init).toHaveBeenCalledWith({ ...meta });
       expect(setComponentsFromLegacyExports).toHaveBeenCalledWith({ ...plugin });
-      expect(exposedComponentsRegistrySpy).toHaveBeenCalledWith({ pluginId: 'test-plugin', configs: [{}] });
-      expect(addedComponentsRegistrySpy).toHaveBeenCalledWith({ pluginId: 'test-plugin', configs: [{}] });
-      expect(addedLinksRegistrySpy).toHaveBeenCalledWith({ pluginId: 'test-plugin', configs: [{}] });
-      expect(addedFunctionsRegistrySpy).toHaveBeenCalledWith({ pluginId: 'test-plugin', configs: [{}] });
+      expect(addedComponentsRegistry.register).toHaveBeenCalledWith({
+        pluginId: 'test-plugin',
+        pluginMeta: { ...meta },
+        configs: [{}],
+      });
+      expect(addedLinksRegistry.register).toHaveBeenCalledWith({
+        pluginId: 'test-plugin',
+        configs: [{}],
+      });
+      expect(addedFunctionsRegistry.register).toHaveBeenCalledWith({
+        pluginId: 'test-plugin',
+        configs: [{}],
+      });
+
+      expect(exposedComponentsRegistry.register).toHaveBeenCalledWith({
+        pluginId: 'test-plugin',
+        configs: [{}],
+      });
 
       expect(result).toEqual({
         ...appPlugin,
@@ -307,12 +364,6 @@ describe('pluginImporter', () => {
     });
 
     it('should import an empty app plugin if missing exported plugin', async () => {
-      const exposedComponentsRegistrySpy = jest
-        .spyOn(exposedComponentsRegistry, 'register')
-        .mockImplementation(() => {});
-      const addedComponentsRegistrySpy = jest.spyOn(addedComponentsRegistry, 'register').mockImplementation(() => {});
-      const addedLinksRegistrySpy = jest.spyOn(addedLinksRegistry, 'register').mockImplementation(() => {});
-      const addedFunctionsRegistrySpy = jest.spyOn(addedFunctionsRegistry, 'register').mockImplementation(() => {});
       const spy = jest.spyOn(importPluginModule, 'importPluginModule').mockResolvedValue({});
 
       const result = await pluginImporter.importApp({ ...appPlugin });
@@ -322,21 +373,73 @@ describe('pluginImporter', () => {
         version: '1.0.0',
         loadingStrategy: 'fetch',
         pluginId: 'test-plugin',
+        pluginName: 'Test Plugin',
         moduleHash: 'cc3e6f370520e1efc6043f1874d735fabc710d4b',
         translations: { 'en-US': 'public/plugins/test-plugin/locales/en-US/test-plugin.json' },
       });
-      expect(exposedComponentsRegistrySpy).toHaveBeenCalledWith({ pluginId: 'test-plugin', configs: [] });
-      expect(addedComponentsRegistrySpy).toHaveBeenCalledWith({ pluginId: 'test-plugin', configs: [] });
-      expect(addedLinksRegistrySpy).toHaveBeenCalledWith({ pluginId: 'test-plugin', configs: [] });
-      expect(addedFunctionsRegistrySpy).toHaveBeenCalledWith({ pluginId: 'test-plugin', configs: [] });
+
+      expect(addedComponentsRegistry.register).toHaveBeenCalledWith({
+        pluginId: 'test-plugin',
+        pluginMeta: { ...appPlugin },
+        configs: [],
+      });
+      expect(addedLinksRegistry.register).toHaveBeenCalledWith({
+        pluginId: 'test-plugin',
+        configs: [],
+      });
+      expect(addedFunctionsRegistry.register).toHaveBeenCalledWith({
+        pluginId: 'test-plugin',
+        configs: [],
+      });
+
+      expect(exposedComponentsRegistry.register).toHaveBeenCalledWith({
+        pluginId: 'test-plugin',
+        configs: [],
+      });
 
       expect(result).toEqual({ ...new AppPlugin(), meta: { ...appPlugin } });
     });
   });
 
+  // AppPlugin.onRestrictedApis: the module's own way to the restricted APIs, before any of its roots mounts.
+  describe('restricted APIs at load', () => {
+    it('hands the module the APIs resolved for the id it was loaded for, once', async () => {
+      const apis = { alertingAlertRuleFormSchema: { parse: jest.fn(), safeParse: jest.fn() } };
+      const resolve = jest.spyOn(restrictedGrafanaApis, 'getRestrictedGrafanaApisAtLoad').mockReturnValue(apis);
+      const listener = jest.fn();
+      const plugin = new AppPlugin().onRestrictedApis(listener);
+      jest.spyOn(importPluginModule, 'importPluginModule').mockResolvedValue({ plugin });
+
+      await pluginImporter.importApp({ ...appPlugin });
+      await pluginImporter.importApp({ ...appPlugin });
+
+      expect(resolve).toHaveBeenCalledWith('test-plugin');
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(listener).toHaveBeenCalledWith(apis);
+    });
+
+    it('resolves nothing for a plugin that does not ask', async () => {
+      const resolve = jest.spyOn(restrictedGrafanaApis, 'getRestrictedGrafanaApisAtLoad');
+      jest.spyOn(importPluginModule, 'importPluginModule').mockResolvedValue({ plugin: new AppPlugin() });
+
+      await expect(pluginImporter.importApp({ ...appPlugin })).resolves.toBeInstanceOf(AppPlugin);
+
+      expect(resolve).not.toHaveBeenCalled();
+    });
+
+    it('still loads a plugin whose listener throws', async () => {
+      jest.spyOn(restrictedGrafanaApis, 'getRestrictedGrafanaApisAtLoad').mockReturnValue({});
+      const plugin = new AppPlugin().onRestrictedApis(() => {
+        throw new Error('boom');
+      });
+      jest.spyOn(importPluginModule, 'importPluginModule').mockResolvedValue({ plugin });
+
+      await expect(pluginImporter.importApp({ ...appPlugin })).resolves.toBe(plugin);
+    });
+  });
+
   describe('caches', () => {
     it('should return a cached plugin if it exsits', async () => {
-      const logSpy = jest.spyOn(pluginsLogger, 'logDebug').mockImplementation(() => {});
       const spy = jest
         .spyOn(importPluginModule, 'importPluginModule')
         .mockResolvedValue({ plugin: { ...panelPlugin } });
@@ -350,22 +453,14 @@ describe('pluginImporter', () => {
         version: '1.0.0',
         loadingStrategy: 'fetch',
         pluginId: 'test-plugin',
+        pluginName: 'Test Plugin',
         moduleHash: 'cc3e6f370520e1efc6043f1874d735fabc710d4b',
         translations: { 'en-US': 'public/plugins/test-plugin/locales/en-US/test-plugin.json' },
-      });
-      expect(logSpy).toHaveBeenCalledWith(`Retrieving plugin from cache`, {
-        expectedHash: 'cc3e6f370520e1efc6043f1874d735fabc710d4b',
-        loadingStrategy: 'fetch',
-        path: 'public/plugins/test-plugin/module.js',
-        pluginId: 'test-plugin',
-        pluginVersion: '1.0.0',
-        sriChecksEnabled: 'false',
       });
       expect(cached).toBe(original);
     });
 
     it('should return an inflight plugin load if it exsits', async () => {
-      const logSpy = jest.spyOn(pluginsLogger, 'logDebug').mockImplementation(() => {});
       const spy = jest
         .spyOn(importPluginModule, 'importPluginModule')
         .mockResolvedValue({ plugin: { ...panelPlugin } });
@@ -380,16 +475,9 @@ describe('pluginImporter', () => {
         version: '1.0.0',
         loadingStrategy: 'fetch',
         pluginId: 'test-plugin',
+        pluginName: 'Test Plugin',
         moduleHash: 'cc3e6f370520e1efc6043f1874d735fabc710d4b',
         translations: { 'en-US': 'public/plugins/test-plugin/locales/en-US/test-plugin.json' },
-      });
-      expect(logSpy).toHaveBeenCalledWith(`Retrieving plugin from inflight plugin load request`, {
-        expectedHash: 'cc3e6f370520e1efc6043f1874d735fabc710d4b',
-        loadingStrategy: 'fetch',
-        path: 'public/plugins/test-plugin/module.js',
-        pluginId: 'test-plugin',
-        pluginVersion: '1.0.0',
-        sriChecksEnabled: 'false',
       });
       expect(cached).toBe(original);
     });

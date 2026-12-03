@@ -2,35 +2,35 @@ import { first, uniqBy } from 'lodash';
 import { useCallback } from 'react';
 
 import {
-  Field,
-  LinkModel,
-  TimeRange,
+  type Field,
+  type LinkModel,
+  type TimeRange,
   mapInternalLinkToExplore,
-  InterpolateFunction,
-  ScopedVars,
-  DataFrame,
+  type InterpolateFunction,
+  type ScopedVars,
+  type DataFrame,
   getFieldDisplayValuesProxy,
-  SplitOpen,
-  DataLink,
-  DisplayValue,
+  type SplitOpen,
+  type DataLink,
+  type DisplayValue,
   DataLinkConfigOrigin,
   CoreApp,
-  SplitOpenOptions,
-  DataLinkPostProcessor,
-  ExploreUrlState,
+  type SplitOpenOptions,
+  type DataLinkPostProcessor,
+  type ExploreUrlState,
   urlUtil,
   DataFrameType,
 } from '@grafana/data';
 import { t } from '@grafana/i18n';
-import { getTemplateSrv, reportInteraction, VariableInterpolation } from '@grafana/runtime';
-import { DataQuery } from '@grafana/schema';
+import { getTemplateSrv, reportInteraction, type VariableInterpolation } from '@grafana/runtime';
+import { type DataQuery } from '@grafana/schema';
 import { contextSrv } from 'app/core/services/context_srv';
 import { getTransformationVars } from 'app/features/correlations/transformations';
 import { parseDataplaneLogsFrame } from 'app/features/logs/logsFrame';
-import { ExploreItemState } from 'app/types/explore';
+import { type ExploreItemState } from 'app/types/explore';
 
 import { getLinkSrv } from '../../panel/panellinks/link_srv';
-import { getUrlStateFromPaneState } from '../hooks/useStateSync';
+import { getUrlStateFromPaneState } from '../hooks/useStateSync/external.utils';
 
 type DataLinkFilter = (link: DataLink, scopedVars: ScopedVars) => boolean;
 
@@ -122,10 +122,14 @@ export const getFieldLinksForExplore = (options: {
     text: t('explore.get-field-links-for-explore.text.raw-value', 'Raw value'),
   };
 
+  const linksToProcess = options.linksToProcess || field.config.links;
+
   let fieldDisplayValuesProxy: Record<string, DisplayValue> | undefined = undefined;
 
   // If we have a dataFrame we can allow referencing other columns and their values in the interpolation.
-  if (dataFrame) {
+  // Only worth doing when there are actually links to resolve: this scans every field in the dataframe,
+  // which is wasteful (and can be very slow on wide frames) when there is nothing to interpolate for.
+  if (dataFrame && linksToProcess && linksToProcess.length > 0) {
     fieldDisplayValuesProxy = getFieldDisplayValuesProxy({
       frame: dataFrame,
       rowIndex,
@@ -165,8 +169,6 @@ export const getFieldLinksForExplore = (options: {
       value: fieldDisplayValuesProxy[field.name],
     };
   }
-
-  const linksToProcess = options.linksToProcess || field.config.links;
 
   if (linksToProcess) {
     const links = linksToProcess.filter((link) => {
@@ -249,7 +251,7 @@ export const getFieldLinksForExplore = (options: {
 /**
  * @internal
  */
-export function getTitleFromHref(href: string): string {
+function getTitleFromHref(href: string): string {
   // The URL constructor needs the url to have protocol
   if (href.indexOf('://') < 0) {
     // Doesn't really matter what protocol we use.

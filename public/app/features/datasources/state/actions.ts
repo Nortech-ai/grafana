@@ -1,34 +1,35 @@
 import {
-  DataSourcePluginMeta,
-  DataSourceSettings,
+  type DataSourcePluginMeta,
+  type DataSourceSettings,
   locationUtil,
-  TestDataSourceResponse,
+  type TestDataSourceResponse,
   DataSourceTestSucceeded,
   DataSourceTestFailed,
-  DataSourceApi,
+  type DataSourceApi,
 } from '@grafana/data';
 import { t } from '@grafana/i18n';
 import {
   config,
-  DataSourceSrv,
+  type DataSourceSrv,
   DataSourceWithBackend,
+  getPluginSettings,
   HealthCheckError,
-  HealthCheckResultDetails,
+  type HealthCheckResultDetails,
   isFetchError,
   locationService,
 } from '@grafana/runtime';
-import { updateNavIndex } from 'app/core/actions';
+import { FlagKeys, getFeatureFlagClient } from '@grafana/runtime/internal';
 import { appEvents } from 'app/core/app_events';
+import { updateNavIndex } from 'app/core/reducers/navModel';
 import { getBackendSrv } from 'app/core/services/backend_srv';
 import { contextSrv } from 'app/core/services/context_srv';
 import { DatasourceAPIVersions } from 'app/features/apiserver/client';
 import { ROUTES as CONNECTIONS_ROUTES } from 'app/features/connections/constants';
 import { getDatasourceSrv } from 'app/features/plugins/datasource_srv';
 import { pluginImporter } from 'app/features/plugins/importer/pluginImporter';
-import { getPluginSettings } from 'app/features/plugins/pluginSettings';
 import { AccessControlAction } from 'app/types/accessControl';
-import { DataSourcePluginCategory } from 'app/types/datasources';
-import { ThunkDispatch, ThunkResult } from 'app/types/store';
+import { type DataSourcePluginCategory } from 'app/types/datasources';
+import { type ThunkDispatch, type ThunkResult } from 'app/types/store';
 
 import * as api from '../api';
 import { DATASOURCES_ROUTES } from '../constants';
@@ -75,11 +76,16 @@ type parseDataSourceSaveResponse = {
   details?: HealthCheckResultDetails | { message?: string; verboseMessage?: string };
 };
 
-const parseHealthCheckError = (errorResponse: any): parseDataSourceSaveResponse => {
+const parseHealthCheckError = (errorResponse: unknown): parseDataSourceSaveResponse => {
   let message: string | undefined;
   let details: HealthCheckResultDetails;
 
-  if (errorResponse.error && errorResponse.error instanceof HealthCheckError) {
+  if (
+    errorResponse &&
+    typeof errorResponse === 'object' &&
+    'error' in errorResponse &&
+    errorResponse.error instanceof HealthCheckError
+  ) {
     message = errorResponse.error.message;
     details = errorResponse.error.details;
   } else if (isFetchError(errorResponse)) {
@@ -162,7 +168,7 @@ export const testDataSource = (
 
         trackDataSourceTested({
           grafana_version: config.buildInfo.version,
-          plugin_id: dsApi.type,
+          plugin_id: dsApi.meta.id,
           plugin_version: getPluginVersion(dsApi),
           datasource_uid: dsApi.uid,
           success: true,
@@ -175,7 +181,7 @@ export const testDataSource = (
         dispatch(testDataSourceFailed({ ...formattedError }));
         trackDataSourceTested({
           grafana_version: config.buildInfo.version,
-          plugin_id: dsApi.type,
+          plugin_id: dsApi.meta.id,
           plugin_version: getPluginVersion(dsApi),
           datasource_uid: dsApi.uid,
           success: false,
@@ -200,7 +206,7 @@ export function loadDataSources(): ThunkResult<Promise<void>> {
 
 export function loadDataSource(uid: string): ThunkResult<Promise<DataSourceSettings>> {
   return async (dispatch) => {
-    let dataSource = await api.getDataSourceByIdOrUid(uid);
+    let dataSource = await api.getDataSourceByUid(uid);
 
     // Reload route to use UID instead
     // -------------------------------
@@ -241,17 +247,25 @@ export function loadDataSourceMeta(dataSource: DataSourceSettings): ThunkResult<
 }
 
 export function addDataSource(
-  plugin: DataSourcePluginMeta,
+  plugin: Pick<DataSourcePluginMeta, 'id' | 'name'>,
   editRoute = DATASOURCES_ROUTES.Edit
-): ThunkResult<Promise<void>> {
+): ThunkResult<Promise<string>> {
   return async () => {
     const newInstance = {
       type: plugin.id,
       access: 'proxy',
     };
 
-    const result = await api.createDataSource(newInstance);
-    const editLink = editRoute.replace(/:uid/gi, result.datasource.uid);
+    let uid,
+      version = '';
+    if (getFeatureFlagClient().getBooleanValue(FlagKeys.DatasourcesConfigUiUseNewDatasourceCRUDAPIs, false)) {
+      const result = await api.createDataSourceWithK8sAPI(newInstance);
+      uid = result.metadata.name;
+    } else {
+      const result = await api.createDataSource(newInstance);
+      uid = result.datasource.uid;
+      version = result.meta?.info?.version;
+    }
 
     await getDatasourceSrv().reload();
     await contextSrv.fetchUserPermissions();
@@ -259,12 +273,14 @@ export function addDataSource(
     trackDataSourceCreated({
       grafana_version: config.buildInfo.version,
       plugin_id: plugin.id,
-      datasource_uid: result.datasource.uid,
-      plugin_version: result.meta?.info?.version,
+      datasource_uid: uid,
+      plugin_version: version,
       path: window.location.pathname,
     });
 
-    locationService.push(editLink);
+    locationService.push(editRoute.replace(/:uid/gi, uid));
+
+    return uid;
   };
 }
 

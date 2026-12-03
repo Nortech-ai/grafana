@@ -1,21 +1,26 @@
 import { lastValueFrom } from 'rxjs';
 
-import { VizPanel } from '@grafana/scenes';
-import { LibraryPanel, defaultDashboard } from '@grafana/schema';
+import { type VizPanel } from '@grafana/scenes';
+import { type LibraryPanel, defaultDashboard } from '@grafana/schema';
+import {
+  isK8sLibraryPanelsClientEnabled,
+  libraryPanelsK8sClient,
+} from 'app/api/clients/dashboard/v0alpha1/libraryPanels';
 import { DashboardModel } from 'app/features/dashboard/state/DashboardModel';
+import { AutoGridItem } from 'app/features/dashboard-scene/scene/layout-auto-grid/AutoGridItem';
 import { DashboardGridItem } from 'app/features/dashboard-scene/scene/layout-default/DashboardGridItem';
 import { vizPanelToPanel } from 'app/features/dashboard-scene/serialization/transformSceneToSaveModel';
 import { getLibraryPanelBehavior } from 'app/features/dashboard-scene/utils/utils';
 import { getGrafanaSearcher } from 'app/features/search/service/searcher';
-import { DashboardQueryResult } from 'app/features/search/service/types';
+import { type DashboardQueryResult } from 'app/features/search/service/types';
 
 import { getBackendSrv } from '../../../core/services/backend_srv';
 import {
-  LibraryElementConnectionDTO,
-  LibraryElementDTO,
+  type LibraryElementConnectionDTO,
+  type LibraryElementDTO,
   LibraryElementKind,
-  LibraryElementsSearchResult,
-  PanelModelWithLibraryPanel,
+  type LibraryElementsSearchResult,
+  type PanelModelWithLibraryPanel,
 } from '../types';
 
 export interface GetLibraryPanelsOptions {
@@ -39,6 +44,19 @@ export async function getLibraryPanels({
   folderFilterUIDs = [],
   signal,
 }: GetLibraryPanelsOptions = {}): Promise<LibraryElementsSearchResult> {
+  if (await isK8sLibraryPanelsClientEnabled()) {
+    return libraryPanelsK8sClient.list({
+      searchString,
+      perPage,
+      page,
+      excludeUid,
+      sortDirection,
+      typeFilter,
+      folderFilterUIDs,
+      signal,
+    });
+  }
+
   const params = new URLSearchParams();
   params.append('searchString', searchString);
   params.append('sortDirection', sortDirection);
@@ -60,17 +78,8 @@ export async function getLibraryPanels({
   return response.data.result;
 }
 
-export async function getLibraryPanel(uid: string, isHandled = false): Promise<LibraryElementDTO> {
-  const response = await lastValueFrom(
-    getBackendSrv().fetch<{ result: LibraryElementDTO }>({
-      method: 'GET',
-      url: `/api/library-elements/${uid}`,
-      showSuccessAlert: !isHandled,
-      showErrorAlert: !isHandled,
-    })
-  );
-  // kinda heavy weight migration process!!!
-  const { result } = response.data;
+// Rebuild through DashboardModel so registered panel migrations run before use.
+function migrateLibraryPanelModel(result: LibraryElementDTO): LibraryElementDTO {
   const dash = new DashboardModel({
     ...defaultDashboard,
     schemaVersion: 35, // should be saved in the library panel
@@ -90,7 +99,28 @@ export async function getLibraryPanel(uid: string, isHandled = false): Promise<L
   };
 }
 
+export async function getLibraryPanel(uid: string, isHandled = false): Promise<LibraryElementDTO> {
+  if (await isK8sLibraryPanelsClientEnabled()) {
+    const result = await libraryPanelsK8sClient.get(uid, isHandled);
+    return migrateLibraryPanelModel(result);
+  }
+
+  const response = await lastValueFrom(
+    getBackendSrv().fetch<{ result: LibraryElementDTO }>({
+      method: 'GET',
+      url: `/api/library-elements/${uid}`,
+      showSuccessAlert: !isHandled,
+      showErrorAlert: !isHandled,
+    })
+  );
+  return migrateLibraryPanelModel(response.data.result);
+}
+
 export async function getLibraryPanelByName(name: string): Promise<LibraryElementDTO[]> {
+  if (await isK8sLibraryPanelsClientEnabled()) {
+    return libraryPanelsK8sClient.getByName(name);
+  }
+
   const { result } = await getBackendSrv().get<{ result: LibraryElementDTO[] }>(
     `/api/library-elements/name/${name}`,
     undefined,
@@ -104,13 +134,19 @@ export async function getLibraryPanelByName(name: string): Promise<LibraryElemen
 
 export async function addLibraryPanel(
   panelSaveModel: PanelModelWithLibraryPanel,
-  folderUid: string
+  folderUid: string,
+  uid?: string
 ): Promise<LibraryElementDTO> {
+  if (await isK8sLibraryPanelsClientEnabled()) {
+    return libraryPanelsK8sClient.create(panelSaveModel.libraryPanel.name, panelSaveModel, folderUid, uid);
+  }
+
   const { result } = await getBackendSrv().post(`/api/library-elements`, {
     folderUid,
     name: panelSaveModel.libraryPanel.name,
     model: panelSaveModel,
     kind: LibraryElementKind.Panel,
+    ...(uid ? { uid } : {}),
   });
   return result;
 }
@@ -118,6 +154,10 @@ export async function addLibraryPanel(
 export async function updateLibraryPanel(panelSaveModel: PanelModelWithLibraryPanel): Promise<LibraryElementDTO> {
   const { libraryPanel, ...model } = panelSaveModel;
   const { uid, name, version, folderUid } = libraryPanel;
+  if (await isK8sLibraryPanelsClientEnabled()) {
+    return libraryPanelsK8sClient.update(uid, name, model, version, folderUid);
+  }
+
   const kind = LibraryElementKind.Panel;
   const { result } = await getBackendSrv().patch(`/api/library-elements/${uid}`, {
     folderUid,
@@ -129,7 +169,11 @@ export async function updateLibraryPanel(panelSaveModel: PanelModelWithLibraryPa
   return result;
 }
 
-export function deleteLibraryPanel(uid: string): Promise<{ message: string }> {
+export async function deleteLibraryPanel(uid: string): Promise<{ message: string }> {
+  if (await isK8sLibraryPanelsClientEnabled()) {
+    return libraryPanelsK8sClient.remove(uid);
+  }
+
   return getBackendSrv().delete(`/api/library-elements/${uid}`);
 }
 
@@ -157,10 +201,25 @@ export function libraryVizPanelToSaveModel(vizPanel: VizPanel) {
 
   const { uid, name, _loadedPanel } = libraryPanelBehavior!.state;
 
-  let gridItem = vizPanel.parent;
+  const layoutItem = vizPanel.parent;
+  if (!layoutItem) {
+    throw new Error('Trying to save a library panel that does not have a layout parent');
+  }
 
-  if (!gridItem || !(gridItem instanceof DashboardGridItem)) {
-    throw new Error('Trying to save a library panel that does not have a DashboardGridItem parent');
+  const gridPos =
+    layoutItem instanceof DashboardGridItem
+      ? {
+          x: layoutItem.state.x ?? 0,
+          y: layoutItem.state.y ?? 0,
+          w: layoutItem.state.width ?? 0,
+          h: layoutItem.state.height ?? 0,
+        }
+      : layoutItem instanceof AutoGridItem
+        ? { x: 0, y: 0, w: 6, h: 3 }
+        : undefined;
+
+  if (!gridPos) {
+    throw new Error('Trying to save a library panel that does not have a supported layout parent');
   }
 
   // we need all the panel properties to save the library panel,
@@ -170,25 +229,19 @@ export function libraryVizPanelToSaveModel(vizPanel: VizPanel) {
     uid,
     name,
     type: vizPanel.state.pluginId,
-    model: vizPanelToPanel(
-      vizPanel.clone({ $behaviors: undefined }),
-      {
-        x: gridItem.state.x ?? 0,
-        y: gridItem.state.y ?? 0,
-        w: gridItem.state.width ?? 0,
-        h: gridItem.state.height ?? 0,
-      },
-      false,
-      gridItem
-    ),
+    model: vizPanelToPanel(vizPanel.clone({ $behaviors: undefined }), gridPos, false, layoutItem),
     kind: LibraryElementKind.Panel,
     version: _loadedPanel?.version || 0,
   };
   return saveModel;
 }
 
-export async function updateLibraryVizPanel(vizPanel: VizPanel): Promise<LibraryPanel> {
+async function updateLibraryVizPanel(vizPanel: VizPanel): Promise<LibraryPanel> {
   const { uid, folderUid, name, model, version, kind } = libraryVizPanelToSaveModel(vizPanel);
+
+  if (await isK8sLibraryPanelsClientEnabled()) {
+    return libraryPanelsK8sClient.update(uid, name, model, version, folderUid);
+  }
 
   const { result } = await getBackendSrv().patch(`/api/library-elements/${uid}`, {
     folderUid,

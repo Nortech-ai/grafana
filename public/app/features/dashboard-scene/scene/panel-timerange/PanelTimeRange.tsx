@@ -1,26 +1,34 @@
 import { css } from '@emotion/css';
-import { capitalize } from 'lodash';
+import { upperFirst } from 'lodash';
 
-import { DataQueryRequest, dateMath, getDefaultTimeRange, GrafanaTheme2, rangeUtil, TimeRange } from '@grafana/data';
-import { config } from '@grafana/runtime';
 import {
-  ExtraQueryDescriptor,
-  SceneComponentProps,
-  SceneDataQuery,
+  type DataQueryRequest,
+  dateMath,
+  getDefaultTimeRange,
+  type GrafanaTheme2,
+  rangeUtil,
+  type TimeRange,
+} from '@grafana/data';
+import { useFlagPanelTimeSettings } from '@grafana/runtime/internal';
+import {
+  type ExtraQueryDescriptor,
+  type SceneComponentProps,
+  type SceneDataQuery,
   sceneGraph,
-  SceneTimeRangeLike,
-  SceneTimeRangeState,
+  type SceneTimeRangeLike,
+  type SceneTimeRangeState,
   SceneTimeRangeTransformerBase,
   VariableDependencyConfig,
   VizPanel,
 } from '@grafana/scenes';
 import { Icon, PanelChrome, Stack, TimePickerTooltip, Tooltip, useStyles2 } from '@grafana/ui';
-import { TimeOverrideResult } from 'app/features/dashboard/utils/panel';
+import { type TimeOverrideResult } from 'app/features/dashboard/utils/panel';
 
 import { getDashboardSceneFor } from '../../utils/utils';
 
-import { DEFAULT_COMPARE_OPTIONS, PanelTimeRangeDrawer, PanelTimeRangeZoomBehavior } from './PanelTimeRangeDrawer';
-import { getCompareTimeRange, timeShiftAlignmentProcessor } from './utils';
+import { PanelTimeRangeDrawer, type PanelTimeRangeZoomBehavior } from './PanelTimeRangeDrawer';
+import { getCompareExtraQueries, shouldRerunCompare } from './timeCompare/getCompareExtraQueries';
+import { getCompareTimeInfoText } from './timeCompare/options';
 
 export interface PanelTimeRangeState extends SceneTimeRangeState {
   enabled?: boolean;
@@ -70,8 +78,8 @@ export class PanelTimeRange extends SceneTimeRangeTransformerBase<PanelTimeRange
     // set initial values on activate
     this.setState({
       value: timeRange,
-      from: timeRange.raw.from.toString(),
-      to: timeRange.raw.to.toString(),
+      from: typeof timeRange.raw.from === 'string' ? timeRange.raw.from : timeRange.raw.from.toISOString(),
+      to: typeof timeRange.raw.to === 'string' ? timeRange.raw.to : timeRange.raw.to.toISOString(),
     });
   }
 
@@ -81,36 +89,39 @@ export class PanelTimeRange extends SceneTimeRangeTransformerBase<PanelTimeRange
     }
 
     const overrideResult = this.getTimeOverride(timeRange.value);
-    this.setState({ value: overrideResult.timeRange, timeInfo: overrideResult.timeInfo });
+    const { timeRange: overrideTimeRange } = overrideResult;
+    this.setState({
+      value: overrideTimeRange,
+      timeInfo: overrideResult.timeInfo,
+      from:
+        typeof overrideTimeRange.raw.from === 'string'
+          ? overrideTimeRange.raw.from
+          : overrideTimeRange.raw.from.toISOString(),
+      to:
+        typeof overrideTimeRange.raw.to === 'string'
+          ? overrideTimeRange.raw.to
+          : overrideTimeRange.raw.to.toISOString(),
+    });
   }
 
   // Get a time shifted request to compare with the primary request.
+  // This function name has special handling in scenes, which is why we wrap the util
   public getExtraQueries(request: DataQueryRequest): ExtraQueryDescriptor[] {
-    const extraQueries: ExtraQueryDescriptor[] = [];
-    const compareRange = getCompareTimeRange(request.range, this.state.compareWith);
-    if (!compareRange) {
-      return extraQueries;
-    }
-
-    const targets = request.targets.filter((query: SceneDataQuery) => query.timeRangeCompare !== false);
-    if (targets.length) {
-      extraQueries.push({
-        req: {
-          ...request,
-          targets,
-          range: compareRange,
-        },
-        processor: timeShiftAlignmentProcessor,
-      });
-    }
-    return extraQueries;
+    return getCompareExtraQueries(request, this.state.compareWith);
   }
 
-  // The query runner should rerun the comparison query if the compareWith value has changed and there are queries that haven't opted out of TWC
+  // The query runner should rerun the comparison query if the compareWith value has changed and there are queries that haven't opted out of time compare
+  // This function name has special handling in scenes, which is why we wrap the util
   public shouldRerun(prev: PanelTimeRangeState, next: PanelTimeRangeState, queries: SceneDataQuery[]): boolean {
-    return (
-      prev.compareWith !== next.compareWith && queries.find((query) => query.timeRangeCompare !== false) !== undefined
-    );
+    return shouldRerunCompare(prev.compareWith, next.compareWith, queries);
+  }
+
+  /**
+   * The panel never owns a fiscal year start; it always rounds against the dashboard's setting.
+   * Mirrors how the base class resolves the time zone from the ancestor time range.
+   */
+  private getFiscalYearStartMonth(): number | undefined {
+    return this.getAncestorTimeRange().state.fiscalYearStartMonth;
   }
 
   public onTimeRangeChange(timeRange: TimeRange): void {
@@ -119,9 +130,10 @@ export class PanelTimeRange extends SceneTimeRangeTransformerBase<PanelTimeRange
     if (timeShift) {
       const timeShiftInterpolated = sceneGraph.interpolate(this, timeShift);
       const reverseShift = '+' + timeShiftInterpolated;
+      const fiscalYearStartMonth = this.getFiscalYearStartMonth();
 
-      const from = dateMath.parseDateMath(reverseShift, timeRange.from, false);
-      const to = dateMath.parseDateMath(reverseShift, timeRange.to, true);
+      const from = dateMath.parseDateMath(reverseShift, timeRange.from, false, fiscalYearStartMonth);
+      const to = dateMath.parseDateMath(reverseShift, timeRange.to, true, fiscalYearStartMonth);
 
       if (from && to) {
         this.getAncestorTimeRange().onTimeRangeChange({
@@ -153,10 +165,11 @@ export class PanelTimeRange extends SceneTimeRangeTransformerBase<PanelTimeRange
 
       // Only evaluate if the timeFrom if parent time is relative
       if (rangeUtil.isRelativeTimeRange(parentTimeRange.raw)) {
-        const timeZone = this.getTimeZone();
+        const timezone = this.getTimeZone();
+        const fiscalYearStartMonth = this.getFiscalYearStartMonth();
         newTimeData.timeRange = {
-          from: dateMath.parse(timeFromInfo.from, undefined, timeZone)!,
-          to: dateMath.parse(timeFromInfo.to, undefined, timeZone)!,
+          from: dateMath.toDateTime(timeFromInfo.from, { timezone, fiscalYearStartMonth })!,
+          to: dateMath.toDateTime(timeFromInfo.to, { timezone, fiscalYearStartMonth })!,
           raw: { from: timeFromInfo.from, to: timeFromInfo.to },
         };
         infoBlocks.push(timeFromInfo.display);
@@ -172,27 +185,48 @@ export class PanelTimeRange extends SceneTimeRangeTransformerBase<PanelTimeRange
         return newTimeData;
       }
 
-      const timeShift = '-' + timeShiftInterpolated;
-      infoBlocks.push('timeshift ' + timeShift);
+      const shift = '-' + timeShiftInterpolated;
+      infoBlocks.push('timeshift ' + shift);
 
-      const from = dateMath.parseDateMath(timeShift, newTimeData.timeRange.from, false)!;
-      const to = dateMath.parseDateMath(timeShift, newTimeData.timeRange.to, true)!;
+      if (rangeUtil.isRelativeTimeRange(newTimeData.timeRange.raw)) {
+        const timezone = this.getTimeZone();
+        const fiscalYearStartMonth = this.getFiscalYearStartMonth();
 
-      if (!from || !to) {
-        newTimeData.timeInfo = 'invalid timeshift';
-        return newTimeData;
+        const rawFromShifted = `${newTimeData.timeRange.raw.from}${shift}`;
+        const rawToShifted = `${newTimeData.timeRange.raw.to}${shift}`;
+
+        const from = dateMath.toDateTime(rawFromShifted, { timezone, fiscalYearStartMonth });
+        const to = dateMath.toDateTime(rawToShifted, { timezone, fiscalYearStartMonth, roundUp: true });
+
+        if (!from || !to) {
+          newTimeData.timeInfo = 'invalid timeshift';
+          return newTimeData;
+        }
+
+        newTimeData.timeRange = {
+          from,
+          to,
+          raw: { from: rawFromShifted, to: rawToShifted },
+        };
+      } else {
+        const fiscalYearStartMonth = this.getFiscalYearStartMonth();
+        const from = dateMath.parseDateMath(shift, newTimeData.timeRange.from, false, fiscalYearStartMonth);
+        const to = dateMath.parseDateMath(shift, newTimeData.timeRange.to, true, fiscalYearStartMonth);
+
+        if (!from || !to) {
+          newTimeData.timeInfo = 'invalid timeshift';
+          return newTimeData;
+        }
+
+        newTimeData.timeRange = { from, to, raw: { from, to } };
       }
-
-      newTimeData.timeRange = { from, to, raw: { from, to } };
     }
 
     if (compareWith) {
-      const option = DEFAULT_COMPARE_OPTIONS.find((x) => x.value === compareWith);
-      const text = option ? `compared to ${option.label.toLowerCase()}` : '';
-      infoBlocks.push(text);
+      infoBlocks.push(getCompareTimeInfoText(compareWith));
     }
 
-    newTimeData.timeInfo = capitalize(infoBlocks.join(' + '));
+    newTimeData.timeInfo = upperFirst(infoBlocks.join(' + '));
     return newTimeData;
   }
 
@@ -208,12 +242,13 @@ export class PanelTimeRange extends SceneTimeRangeTransformerBase<PanelTimeRange
 function PanelTimeRangeRenderer({ model }: SceneComponentProps<PanelTimeRange>) {
   const { timeInfo, hideTimeOverride } = model.useState();
   const styles = useStyles2(getStyles);
+  const isPanelTimeSettingsEnabled = useFlagPanelTimeSettings();
 
   if (!timeInfo || hideTimeOverride) {
     return null;
   }
 
-  const onClick = config.featureToggles.panelTimeSettings ? model.onOpenSettings : undefined;
+  const onClick = isPanelTimeSettingsEnabled ? model.onOpenSettings : undefined;
 
   return (
     <Tooltip content={<TimePickerTooltip timeRange={model.state.value} timeZone={model.getTimeZone()} />}>

@@ -15,7 +15,7 @@ import (
 	"github.com/grafana/grafana/pkg/plugins/manager/pipeline/initialization"
 	"github.com/grafana/grafana/pkg/plugins/manager/pipeline/termination"
 	"github.com/grafana/grafana/pkg/plugins/manager/pipeline/validation"
-	"github.com/grafana/grafana/pkg/services/pluginsintegration/pluginerrs"
+	"github.com/grafana/grafana/pkg/plugins/pluginerrs"
 )
 
 type Loader struct {
@@ -47,8 +47,7 @@ func New(
 }
 
 func (l *Loader) recordError(ctx context.Context, p *plugins.Plugin, err error) {
-	var pErr *plugins.Error
-	if errors.As(err, &pErr) {
+	if pErr, ok := errors.AsType[*plugins.Error](err); ok {
 		l.errorTracker.Record(ctx, pErr)
 		return
 	}

@@ -1,13 +1,15 @@
-import { Scope, ScopeNode, store as storeImpl } from '@grafana/data';
+import { type ScopeNode, store as storeImpl } from '@grafana/data';
 import { config, locationService } from '@grafana/runtime';
-import { performanceUtils } from '@grafana/scenes';
+import { type performanceUtils } from '@grafana/scenes';
 import { getDashboardSceneProfiler } from 'app/features/dashboard/services/DashboardProfiler';
+import { isRenderTarget } from 'app/features/dashboard/services/isRenderTarget';
 
-import { ScopesApiClient } from '../ScopesApiClient';
+import { type ScopesApiClient } from '../ScopesApiClient';
 import { ScopesServiceBase } from '../ScopesServiceBase';
-import { ScopesDashboardsService } from '../dashboards/ScopesDashboardsService';
+import { type ScopesDashboardsService } from '../dashboards/ScopesDashboardsService';
 import { isCurrentPath } from '../dashboards/scopeNavgiationUtils';
 
+import { writeRecentScope } from './recentScopesStorage';
 import {
   closeNodes,
   expandNodes,
@@ -18,8 +20,7 @@ import {
   modifyTreeNodeAtPath,
   treeNodeAtPath,
 } from './scopesTreeUtils';
-import { NodesMap, RecentScope, RecentScopeSchema, ScopeSchema, ScopesMap, SelectedScope, TreeNode } from './types';
-export const RECENT_SCOPES_KEY = 'grafana.scopes.recent';
+import { type NodesMap, type ScopesMap, type SelectedScope, type TreeNode } from './types';
 
 export interface ScopesSelectorServiceState {
   // Used to indicate loading of the scopes themselves for example when applying them.
@@ -50,6 +51,12 @@ export interface ScopesSelectorServiceState {
 }
 
 export class ScopesSelectorService extends ScopesServiceBase<ScopesSelectorServiceState> {
+  private redirectEnabled = true;
+
+  public setRedirectEnabled(enabled: boolean) {
+    this.redirectEnabled = enabled;
+  }
+
   constructor(
     private apiClient: ScopesApiClient,
     private dashboardsService: ScopesDashboardsService,
@@ -77,10 +84,6 @@ export class ScopesSelectorService extends ScopesServiceBase<ScopesSelectorServi
         children: undefined,
       },
     });
-
-    // Load nodes from recent scopes so they are readily available
-    const parentNodes = this.getNodesFromRecentScopes();
-    this.updateState({ nodes: { ...this.state.nodes, ...parentNodes } });
   }
 
   // Loads a node from the API and adds it to the nodes cache
@@ -101,22 +104,74 @@ export class ScopesSelectorService extends ScopesServiceBase<ScopesSelectorServi
     }
   };
 
-  private getNodePath = async (scopeNodeId: string): Promise<ScopeNode[]> => {
+  private getNodePath = async (scopeNodeId: string, visited: Set<string> = new Set()): Promise<ScopeNode[]> => {
+    // Protect against circular references
+    if (visited.has(scopeNodeId)) {
+      console.error('Circular reference detected in node path', scopeNodeId);
+      return [];
+    }
+
     const node = await this.getScopeNode(scopeNodeId);
     if (!node) {
       return [];
     }
+
+    // Add current node to visited set
+    const newVisited = new Set(visited);
+    newVisited.add(scopeNodeId);
+
     const parentPath =
-      node.spec.parentName && node.spec.parentName !== '' ? await this.getNodePath(node.spec.parentName) : [];
+      node.spec.parentName && node.spec.parentName !== ''
+        ? await this.getNodePath(node.spec.parentName, newVisited)
+        : [];
 
     return [...parentPath, node];
   };
 
+  /**
+   * Determines the path to a scope node, preferring defaultPath from scope metadata.
+   * This is the single source of truth for path resolution.
+   *
+   * TODO: Consider making this public and exposing via a hook to avoid duplication
+   * with getScopesPath in ScopesInput.tsx
+   *
+   * @param scopeId - The scope ID to get the path for
+   * @param scopeNodeId - Optional scope node ID to fall back to if no defaultPath
+   * @returns Promise resolving to array of ScopeNode objects representing the path
+   */
+  private async getPathForScope(scopeId: string, scopeNodeId?: string): Promise<ScopeNode[]> {
+    // 1. Check if scope has defaultPath (preferred method)
+    const scope = this.state.scopes[scopeId];
+    if (scope?.spec.defaultPath && scope.spec.defaultPath.length > 0) {
+      // Batch fetch all nodes in defaultPath
+      return await this.getScopeNodes(scope.spec.defaultPath);
+    }
+
+    // 2. Fall back to calculating path from scopeNodeId
+    if (scopeNodeId) {
+      return await this.getNodePath(scopeNodeId);
+    }
+
+    return [];
+  }
+
   public resolvePathToRoot = async (
     scopeNodeId: string,
-    tree: TreeNode
+    tree: TreeNode,
+    scopeId?: string
   ): Promise<{ path: ScopeNode[]; tree: TreeNode }> => {
-    const nodePath = await this.getNodePath(scopeNodeId);
+    let nodePath: ScopeNode[];
+
+    // Check if scope has defaultPath for optimized resolution
+    const scope = scopeId ? this.state.scopes[scopeId] : undefined;
+    if (scope?.spec.defaultPath && scope.spec.defaultPath.length > 0) {
+      // Use batch-fetched defaultPath (most efficient)
+      nodePath = await this.getPathForScope(scopeId!, scopeNodeId);
+    } else {
+      // Fall back to node-based path resolution
+      nodePath = await this.getNodePath(scopeNodeId);
+    }
+
     const newTree = insertPathNodesIntoTree(tree, nodePath);
 
     this.updateState({ tree: newTree });
@@ -207,16 +262,39 @@ export class ScopesSelectorService extends ScopesServiceBase<ScopesSelectorServi
     }
 
     const newTree = modifyTreeNodeAtPath(this.state.tree, path, (treeNode) => {
-      // Set parent query only when filtering within existing children
-      treeNode.children = {};
+      // Preserve existing children that have nested structure (from insertPathNodesIntoTree)
+      const existingChildren = treeNode.children || {};
+      const childrenToPreserve: Record<string, TreeNode> = {};
+
+      // Keep children that have a children property (object, not undefined)
+      // This includes both empty objects {} (from path insertion) and populated ones
+      for (const [key, child] of Object.entries(existingChildren)) {
+        // Preserve if children is an object (not undefined)
+        if (child.children !== undefined && typeof child.children === 'object') {
+          childrenToPreserve[key] = child;
+        }
+      }
+
+      // Start with preserved children, then add/update with fetched children
+      treeNode.children = { ...childrenToPreserve };
+
       for (const node of childNodes) {
-        treeNode.children[node.metadata.name] = {
-          expanded: false,
-          scopeNodeId: node.metadata.name,
-          // Only set query on tree nodes if parent already has children (filtering vs first expansion). This is used for saerch highlighting.
-          query: query || '',
-          children: undefined,
-        };
+        // If this child was preserved, merge with fetched data
+        if (childrenToPreserve[node.metadata.name]) {
+          treeNode.children[node.metadata.name] = {
+            ...childrenToPreserve[node.metadata.name],
+            // Update query but keep nested children
+            query: query || '',
+          };
+        } else {
+          // New child from API
+          treeNode.children[node.metadata.name] = {
+            expanded: false,
+            scopeNodeId: node.metadata.name,
+            query: query || '',
+            children: undefined,
+          };
+        }
       }
       // Set loaded to true if node is a container
       treeNode.childrenLoaded = true;
@@ -265,7 +343,7 @@ export class ScopesSelectorService extends ScopesServiceBase<ScopesSelectorServi
     // something selected without knowing the parent so we default to assuming it's not the same parent.
     const sameParent =
       this.state.selectedScopes[0]?.scopeNodeId &&
-      this.state.nodes[this.state.selectedScopes[0].scopeNodeId].spec.parentName === scopeNode.spec.parentName;
+      this.state.nodes[this.state.selectedScopes[0].scopeNodeId]?.spec.parentName === scopeNode.spec.parentName;
 
     if (
       !sameParent ||
@@ -329,136 +407,141 @@ export class ScopesSelectorService extends ScopesServiceBase<ScopesSelectorServi
     // Apply the scopes right away even though we don't have the metadata yet.
     this.updateState({ appliedScopes: scopes, selectedScopes: scopes, loading: scopes.length > 0 });
 
-    // Fetches both dashboards and scope navigations
-    // We call this even if we have 0 scope because in that case it also closes the dashboard drawer.
-    // Only fetch dashboards based on the scopes if we don't have a navigation scope set.
-    if (!this.dashboardsService.state.navigationScope) {
-      this.dashboardsService.fetchDashboards(scopes.map((s) => s.scopeId)).then(() => {
-        const selectedScopeNode = scopes[0]?.scopeNodeId ? this.state.nodes[scopes[0]?.scopeNodeId] : undefined;
-        if (redirectOnApply) {
-          this.redirectAfterApply(selectedScopeNode);
-        }
-      });
-    }
+    // Start loading scope navigations in parallel with scope metadata. Later
+    // awaits on dashboardsPromise only wait for this in-flight request — they
+    // do not trigger a new fetch.
+    const shouldFetchDashboards = !this.dashboardsService.state.navigationScope;
+    const dashboardsPromise = shouldFetchDashboards
+      ? this.dashboardsService.fetchDashboards(scopes.map((s) => s.scopeId))
+      : undefined;
 
-    if (scopes.length > 0) {
-      const fetchedScopes = await this.apiClient.fetchMultipleScopes(scopes.map((s) => s.scopeId));
-
-      // Fetch the scope node if it is not available
-      let newNodesState = { ...this.state.nodes };
-      let scopeNode = scopes[0]?.scopeNodeId ? this.state.nodes[scopes[0]?.scopeNodeId] : undefined;
-
-      if (!scopeNode && config.featureToggles.useScopeSingleNodeEndpoint && scopes[0]?.scopeNodeId) {
-        scopeNode = await this.apiClient.fetchScopeNode(scopes[0]?.scopeNodeId);
-        if (scopeNode) {
-          newNodesState[scopeNode.metadata.name] = scopeNode;
-        }
+    if (scopes.length === 0) {
+      if (dashboardsPromise) {
+        // fetchDashboards([]) clears the drawer — wait for that reset to finish.
+        await dashboardsPromise;
       }
-
-      const newScopesState = { ...this.state.scopes };
-      for (const scope of fetchedScopes) {
-        newScopesState[scope.metadata.name] = scope;
-      }
-
-      // If not provided, try to get the parent from the scope node
-      // When selected from recent scopes, we don't have access to the scope node (if it hasn't been loaded), but we do have access to the parent node from local storage.
-      const parentNodeId = scopes[0]?.parentNodeId ?? scopeNode?.spec.parentName;
-      const parentNode = parentNodeId ? this.state.nodes[parentNodeId] : undefined;
-
-      this.addRecentScopes(fetchedScopes, parentNode, scopes[0]?.scopeNodeId);
-      this.updateState({ scopes: newScopesState, loading: false });
-    }
-  };
-
-  // Redirect to the scope node's redirect URL if it exists, otherwise redirect to the first scope navigation.
-  private redirectAfterApply = (scopeNode: ScopeNode | undefined) => {
-    // Check if the selected scope has a redirect path
-    if (scopeNode && scopeNode.spec.redirectPath && typeof scopeNode.spec.redirectPath === 'string') {
-      locationService.push(scopeNode.spec.redirectPath);
       return;
     }
 
-    // Redirect to first scopeNavigation if current URL isn't a scopeNavigation
-    const currentPath = locationService.getLocation().pathname;
+    const fetchedScopes = await this.apiClient.fetchMultipleScopes(scopes.map((s) => s.scopeId));
+
+    // Fetch the scope node if it is not available
+    let newNodesState = { ...this.state.nodes };
+    let scopeNode = scopes[0]?.scopeNodeId ? this.state.nodes[scopes[0]?.scopeNodeId] : undefined;
+
+    if (!scopeNode && scopes[0]?.scopeNodeId) {
+      scopeNode = await this.apiClient.fetchScopeNode(scopes[0]?.scopeNodeId);
+      if (scopeNode) {
+        newNodesState[scopeNode.metadata.name] = scopeNode;
+      }
+    }
+
+    const newScopesState = { ...this.state.scopes };
+
+    // Validate API response is an array
+    if (!Array.isArray(fetchedScopes)) {
+      console.error('Expected fetchedScopes to be an array, got:', typeof fetchedScopes);
+      this.updateState({ scopes: newScopesState, loading: false });
+      return;
+    }
+
+    for (const scope of fetchedScopes) {
+      newScopesState[scope.metadata.name] = scope;
+    }
+
+    // Pre-fetch the first scope's defaultPath to improve performance
+    // This makes the selector open instantly since all nodes are already cached
+    // We only need the first scope since that's what's used for expansion
+    const firstScope = fetchedScopes[0];
+    if (firstScope?.spec.defaultPath && firstScope.spec.defaultPath.length > 0) {
+      // Deduplicate and filter out already cached nodes
+      const uniqueNodeIds = [...new Set(firstScope.spec.defaultPath)];
+      const nodesToFetch = uniqueNodeIds.filter((nodeId) => !this.state.nodes[nodeId]);
+
+      if (nodesToFetch.length > 0) {
+        await this.getScopeNodes(nodesToFetch);
+      }
+    }
+
+    // Derive scopeNodeId, preferring defaultPath as the source of truth
+    let scopeNodeId: string | undefined;
+    const defaultPath = firstScope?.spec.defaultPath || [];
+
+    if (defaultPath.length > 1) {
+      // Extract from defaultPath (most reliable source)
+      // defaultPath format: ['', 'parent-id', 'scope-node-id', ...]
+      scopeNodeId = defaultPath[defaultPath.length - 1];
+    } else {
+      // Fallback to the scopeNodeId passed in
+      scopeNodeId = scopes[0]?.scopeNodeId;
+    }
+
+    // Backfill scopeNodeId from defaultPath so open() can expand the tree.
+    if (scopeNodeId && scopes[0] && !scopes[0].scopeNodeId) {
+      scopes[0] = { ...scopes[0], scopeNodeId };
+    }
+
+    let scopeNodeForRedirect =
+      scopeNodeId != null ? (newNodesState[scopeNodeId] ?? this.state.nodes[scopeNodeId]) : undefined;
+
+    if (!scopeNodeForRedirect && scopeNodeId) {
+      scopeNodeForRedirect = await this.apiClient.fetchScopeNode(scopeNodeId);
+      if (scopeNodeForRedirect) {
+        newNodesState[scopeNodeForRedirect.metadata.name] = scopeNodeForRedirect;
+      }
+    }
+
+    writeRecentScope(this.store, fetchedScopes, scopeNodeId);
+    this.updateState({ appliedScopes: scopes, selectedScopes: scopes, scopes: newScopesState, loading: false });
+
+    if (dashboardsPromise) {
+      // scopeNavigations must be loaded before redirectAfterApply checks active navigation.
+      await dashboardsPromise;
+    }
+
+    if (redirectOnApply && shouldFetchDashboards) {
+      this.redirectAfterApply(scopeNodeForRedirect);
+    }
+  };
+
+  // Redirect only when the scope node has an explicit redirectPath configured.
+  private redirectAfterApply = (scopeNode: ScopeNode | undefined) => {
+    if (!this.redirectEnabled) {
+      return;
+    }
+
+    // Never redirect during image/PDF capture — the renderer must stay on the requested dashboard
+    // so its panels can render. Checked synchronously here (not via setRedirectEnabled) because
+    // applyScopes runs during ScopesService boot, before any React effect can toggle the flag.
+    if (isRenderTarget()) {
+      return;
+    }
+
+    if (!scopeNode?.spec.redirectPath) {
+      return;
+    }
+
+    // Check if we are currently on an active scope navigation
+    const location = locationService.getLocation();
+    const currentPath = location.pathname;
+
     const activeScopeNavigation = this.dashboardsService.state.scopeNavigations.find((s) => {
-      if (!('url' in s.spec) || typeof s.spec.url !== 'string') {
+      if (!('url' in s.spec)) {
         return false;
       }
       return isCurrentPath(currentPath, s.spec.url);
     });
 
-    if (!activeScopeNavigation && this.dashboardsService.state.scopeNavigations.length > 0) {
-      // Redirect to the first available scopeNavigation
-      const firstScopeNavigation = this.dashboardsService.state.scopeNavigations[0];
-
-      if (
-        firstScopeNavigation &&
-        'url' in firstScopeNavigation.spec &&
-        typeof firstScopeNavigation.spec.url === 'string' &&
-        // Only redirect to dashboards TODO: Remove this once Logs Drilldown has Scopes support
-        firstScopeNavigation.spec.url.includes('/d/')
-      ) {
-        locationService.push(firstScopeNavigation.spec.url);
-      }
+    // Only redirect to redirectPath if we are not currently on an active scope navigation
+    // and not already on the target path.
+    if (!activeScopeNavigation && !isCurrentPath(currentPath, scopeNode.spec.redirectPath)) {
+      locationService.push(scopeNode.spec.redirectPath);
     }
   };
 
   public removeAllScopes = () => {
     this.applyScopes([], false);
-    this.dashboardsService.setNavigationScope(undefined);
-  };
-
-  private addRecentScopes = (scopes: Scope[], parentNode?: ScopeNode, scopeNodeId?: string) => {
-    if (scopes.length === 0) {
-      return;
-    }
-
-    const newScopes: RecentScope[] = structuredClone(scopes);
-    // Set parent node and scopeNodeId for the first scope. We don't currently support multiple parent nodes being displayed, hence we only add for the first one
-    if (parentNode) {
-      newScopes[0].parentNode = parentNode;
-    }
-    if (scopeNodeId) {
-      newScopes[0].scopeNodeId = scopeNodeId;
-    }
-
-    const RECENT_SCOPES_MAX_LENGTH = 5;
-
-    const recentScopes = this.getRecentScopes();
-    recentScopes.unshift(newScopes);
-    this.store.set(RECENT_SCOPES_KEY, JSON.stringify(recentScopes.slice(0, RECENT_SCOPES_MAX_LENGTH - 1)));
-  };
-
-  /**
-   * Returns recent scopes from local storage. It is array of array cause each item can represent application of
-   * multiple different scopes.
-   */
-  public getRecentScopes = (): RecentScope[][] => {
-    const content: string | undefined = this.store.get(RECENT_SCOPES_KEY);
-    const recentScopes = parseScopesFromLocalStorage(content);
-
-    // Filter out the current selection from recent scopes to avoid duplicates
-    return recentScopes.filter((scopes: RecentScope[]) => {
-      if (scopes.length !== this.state.appliedScopes.length) {
-        return true;
-      }
-      const scopeSet = new Set(scopes.map((s) => s.metadata.name));
-      return !this.state.appliedScopes.every((s) => scopeSet.has(s.scopeId));
-    });
-  };
-
-  private getNodesFromRecentScopes = (): Record<string, ScopeNode> => {
-    const content: string | undefined = this.store.get(RECENT_SCOPES_KEY);
-    const recentScopes = parseScopesFromLocalStorage(content);
-
-    // Load parent nodes for recent scopes
-    const parentNodes = Object.fromEntries(
-      recentScopes
-        .map((scopes) => [scopes[0]?.parentNode?.metadata?.name, scopes[0]?.parentNode])
-        .filter(([key, parentNode]) => parentNode !== undefined && key !== undefined)
-    );
-
-    return parentNodes;
+    this.dashboardsService.setNavigationScope(undefined, undefined, undefined);
   };
 
   /**
@@ -474,11 +557,7 @@ export class ScopesSelectorService extends ScopesServiceBase<ScopesSelectorServi
     }
 
     // If the scopeNode isn't avilable, fetch it and add it to the nodes cache
-    if (
-      config.featureToggles.useScopeSingleNodeEndpoint &&
-      this.state.selectedScopes[0]?.scopeNodeId &&
-      !this.state.nodes[this.state.selectedScopes[0].scopeNodeId]
-    ) {
+    if (this.state.selectedScopes[0]?.scopeNodeId && !this.state.nodes[this.state.selectedScopes[0].scopeNodeId]) {
       const scopeNode = await this.apiClient.fetchScopeNode(this.state.selectedScopes[0].scopeNodeId);
       if (scopeNode) {
         this.updateState({ nodes: { ...this.state.nodes, [scopeNode.metadata.name]: scopeNode } });
@@ -489,40 +568,42 @@ export class ScopesSelectorService extends ScopesServiceBase<ScopesSelectorServi
     let newTree = closeNodes(this.state.tree);
 
     if (this.state.selectedScopes.length && this.state.selectedScopes[0].scopeNodeId) {
-      let path = getPathOfNode(this.state.selectedScopes[0].scopeNodeId, this.state.nodes);
-
-      // Get node at path, and request it's children if they don't exist yet
-      let nodeAtPath = treeNodeAtPath(newTree, path);
-
-      // In the cases where nodes are not in the tree yet
-      if (!nodeAtPath) {
-        try {
-          const result = await this.resolvePathToRoot(this.state.selectedScopes[0].scopeNodeId, newTree);
-          newTree = result.tree;
-          // Update path to use the resolved path since nodes have been fetched
-          path = result.path.map((n) => n.metadata.name);
-          path.unshift('');
-          nodeAtPath = treeNodeAtPath(newTree, path);
-        } catch (error) {
-          console.error('Failed to resolve path to root', error);
-        }
-      }
-
-      // We have resolved to root, which means the parent node should be available
-      let parentPath = path.slice(0, -1);
-      let parentNodeAtPath = treeNodeAtPath(newTree, parentPath);
-
-      if (parentNodeAtPath && !parentNodeAtPath.childrenLoaded) {
-        // This will update the tree with the children
-        const { newTree: newTreeWithChildren } = await this.loadNodeChildren(parentPath, parentNodeAtPath, '');
-        newTree = newTreeWithChildren;
-      }
-
-      // Expand the nodes to the selected scope - must be done after loading children
       try {
-        newTree = expandNodes(newTree, parentPath);
+        // Get the path for the selected scope, preferring defaultPath from scope metadata
+        const pathNodes = await this.getPathForScope(
+          this.state.selectedScopes[0].scopeId,
+          this.state.selectedScopes[0].scopeNodeId
+        );
+
+        if (pathNodes.length > 0) {
+          // Convert to string path
+          const stringPath = pathNodes.map((n) => n.metadata.name);
+          stringPath.unshift(''); // Add root segment
+
+          // Check if nodes are in tree
+          let nodeAtPath = treeNodeAtPath(newTree, stringPath);
+
+          // If nodes aren't in tree yet, insert them
+          if (!nodeAtPath) {
+            newTree = insertPathNodesIntoTree(newTree, pathNodes);
+            // Update state so loadNodeChildren can see the inserted nodes
+            this.updateState({ tree: newTree });
+          }
+
+          // Load children of the parent node if needed to show all siblings
+          const parentPath = stringPath.slice(0, -1);
+          const parentNodeAtPath = treeNodeAtPath(newTree, parentPath);
+
+          if (parentNodeAtPath && !parentNodeAtPath.childrenLoaded) {
+            const { newTree: newTreeWithChildren } = await this.loadNodeChildren(parentPath, parentNodeAtPath, '');
+            newTree = newTreeWithChildren;
+          }
+
+          // Expand the nodes to show the selected scope
+          newTree = expandNodes(newTree, parentPath);
+        }
       } catch (error) {
-        console.error('Failed to expand nodes', error);
+        console.error('Failed to expand to selected scope', error);
       }
     }
 
@@ -570,9 +651,14 @@ export class ScopesSelectorService extends ScopesServiceBase<ScopesSelectorServi
     // Get nodes that are not in the cache
     const nodesToFetch = scopeNodeNames.filter((name) => !nodesMap[name]);
 
-    const nodes = await this.apiClient.fetchMultipleScopeNodes(nodesToFetch);
-    for (const node of nodes) {
-      nodesMap[node.metadata.name] = node;
+    if (nodesToFetch.length > 0) {
+      const nodes = await this.apiClient.fetchMultipleScopeNodes(nodesToFetch);
+      // Handle case where API returns undefined or non-array
+      if (Array.isArray(nodes)) {
+        for (const node of nodes) {
+          nodesMap[node.metadata.name] = node;
+        }
+      }
     }
 
     const newNodes = { ...this.state.nodes, ...nodesMap };
@@ -581,47 +667,4 @@ export class ScopesSelectorService extends ScopesServiceBase<ScopesSelectorServi
     this.updateState({ nodes: newNodes });
     return scopeNodeNames.map((name) => nodesMap[name]).filter((node) => node !== undefined);
   };
-}
-
-function isScopeLocalStorageV1(obj: unknown): obj is { scope: Scope } {
-  return typeof obj === 'object' && obj !== null && 'scope' in obj && isScopeObj(obj['scope']);
-}
-
-function isScopeObj(obj: unknown): obj is Scope {
-  return ScopeSchema.safeParse(obj).success;
-}
-
-function hasValidScopeParentNode(obj: unknown): obj is RecentScope {
-  return RecentScopeSchema.safeParse(obj).success;
-}
-
-function parseScopesFromLocalStorage(content: string | undefined): RecentScope[][] {
-  let recentScopes;
-  try {
-    recentScopes = JSON.parse(content || '[]');
-  } catch (e) {
-    console.error('Failed to parse recent scopes', e, content);
-    return [];
-  }
-  if (!(Array.isArray(recentScopes) && Array.isArray(recentScopes[0]))) {
-    return [];
-  }
-
-  if (isScopeLocalStorageV1(recentScopes[0]?.[0])) {
-    // Backward compatibility
-    recentScopes = recentScopes.map((s: Array<{ scope: Scope }>) => s.map((scope) => scope.scope));
-  } else if (!isScopeObj(recentScopes[0]?.[0])) {
-    return [];
-  }
-
-  // Verify the structure of the parent node for all recent scope sets, and remove it if it is not valid
-  for (const scopeSet of recentScopes) {
-    if (scopeSet[0]?.parentNode) {
-      if (!hasValidScopeParentNode(scopeSet[0])) {
-        scopeSet[0].parentNode = undefined;
-      }
-    }
-  }
-
-  return recentScopes;
 }

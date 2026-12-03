@@ -3,6 +3,7 @@ package resourcepermissions
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -86,6 +87,105 @@ func (s *store) DeleteResourcePermissions(ctx context.Context, orgID int64, cmd 
 	})
 
 	return err
+}
+
+func (s *store) GetPermissionIDByRoleName(ctx context.Context, orgID int64, roleName string) (int64, error) {
+	ctx, span := tracer.Start(ctx, "accesscontrol.resourcepermissions.GetPermissionIDByRoleName")
+	defer span.End()
+
+	var permissionID int64
+	err := s.sql.WithDbSession(ctx, func(sess *db.Session) error {
+		has, err := sess.SQL(`
+			SELECT p.id 
+			FROM permission p
+			INNER JOIN role r ON p.role_id = r.id
+			WHERE r.name = ? AND r.org_id = ?
+			LIMIT 1
+		`, roleName, orgID).Get(&permissionID)
+		if err != nil {
+			return err
+		}
+		if !has {
+			return fmt.Errorf("permission not found for role")
+		}
+		return nil
+	})
+
+	return permissionID, err
+}
+
+// permissionIDBatchSize keeps a single IN(...) list well below the placeholder
+// limits of the supported drivers.
+const permissionIDBatchSize = 500
+
+type roleNamePermissionID struct {
+	RoleName     string `xorm:"role_name"`
+	PermissionID int64  `xorm:"permission_id"`
+}
+
+// GetPermissionIDsByRoleNames resolves many managed role names to permission IDs
+// for one resource scope in one query per batch. A role with no permission on
+// that scope produces no row, so missing names are absent from the result.
+func (s *store) GetPermissionIDsByRoleNames(ctx context.Context, orgID int64, scope string, roleNames []string) (map[string]int64, error) {
+	ctx, span := tracer.Start(ctx, "accesscontrol.resourcepermissions.GetPermissionIDsByRoleNames")
+	defer span.End()
+
+	result := make(map[string]int64, len(roleNames))
+	if len(roleNames) == 0 {
+		return result, nil
+	}
+
+	unique := make([]string, 0, len(roleNames))
+	seen := make(map[string]struct{}, len(roleNames))
+	for _, name := range roleNames {
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		unique = append(unique, name)
+	}
+	if len(unique) == 0 {
+		return result, nil
+	}
+
+	err := s.sql.WithDbSession(ctx, func(sess *db.Session) error {
+		for chunk := range slices.Chunk(unique, permissionIDBatchSize) {
+			args := make([]any, 0, len(chunk)+2)
+			args = append(args, scope, orgID)
+			for _, name := range chunk {
+				args = append(args, name)
+			}
+
+			var rows []roleNamePermissionID
+			if err := sess.SQL(`
+				SELECT r.name AS role_name, p.id AS permission_id
+				FROM role r
+				INNER JOIN permission p ON p.id = (
+					SELECT p2.id
+					FROM permission p2
+					WHERE p2.role_id = r.id AND p2.scope = ?
+					ORDER BY p2.id
+					LIMIT 1
+				)
+				WHERE r.org_id = ? AND r.name IN (?`+strings.Repeat(",?", len(chunk)-1)+`)
+			`, args...).Find(&rows); err != nil {
+				return err
+			}
+
+			for _, row := range rows {
+				result[row.RoleName] = row.PermissionID
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return result, nil
 }
 
 func (s *store) SetUserResourcePermission(
@@ -408,7 +508,10 @@ func (s *store) getResourcePermissions(sess *db.Session, orgID int64, query GetR
 	where += `) AND p.action IN (?` + strings.Repeat(",?", len(query.Actions)-1) + `)`
 
 	if query.OnlyManaged {
-		where += `AND r.name LIKE 'managed:%'`
+		where += ` AND r.name LIKE 'managed:%'`
+	} else if query.ExcludeManaged {
+		//Exclude managed roles to only fetch provisioned permissions (custom:*, fixed:*, etc.)
+		where += ` AND r.name NOT LIKE 'managed:%'`
 	}
 
 	for _, a := range query.Actions {
@@ -437,14 +540,27 @@ func (s *store) getResourcePermissions(sess *db.Session, orgID int64, query GetR
 		args = append(args, saFilter.Args...)
 	}
 
-	teamFilter, err := accesscontrol.Filter(query.User, "t.id", "teams:id:", accesscontrol.ActionTeamsRead)
-	if err != nil {
-		return nil, err
+	var teamFilter *accesscontrol.SQLFilter
+	if !query.ExcludeManaged {
+		filter, err := accesscontrol.Filter(
+			query.User,
+			"t.id",
+			"teams:id:",
+			accesscontrol.ActionTeamsRead,
+		)
+		if err != nil {
+			return nil, err
+		}
+		teamFilter = &filter
 	}
 
-	team := teamSelect + teamFrom + where + " AND " + teamFilter.Where
+	team := teamSelect + teamFrom + where
 	args = append(args, args[:initialLength]...)
-	args = append(args, teamFilter.Args...)
+
+	if teamFilter != nil {
+		team += " AND " + teamFilter.Where
+		args = append(args, teamFilter.Args...)
+	}
 
 	builtin := builtinSelect + builtinFrom + where
 	args = append(args, args[:initialLength]...)
@@ -645,7 +761,7 @@ func (s *store) getOrCreateManagedRole(sess *db.Session, orgID int64, name strin
 }
 
 func generateNewRoleUID(sess *db.Session, orgID int64) (string, error) {
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		uid := util.GenerateShortUID()
 
 		exists, err := sess.Where("org_id=? AND uid=?", orgID, uid).Get(&accesscontrol.Role{})
@@ -707,6 +823,7 @@ func (s *store) createPermissions(sess *db.Session, roleID int64, cmd SetResourc
 		p.Created = time.Now()
 		p.Updated = time.Now()
 		p.Kind, p.Attribute, p.Identifier = p.SplitScope()
+		p.DatasourceType = cmd.DatasourceType
 		permissions = append(permissions, p)
 	}
 
@@ -787,22 +904,37 @@ func (s *InMemoryActionSets) ResolveActionSet(actionSet string) []string {
 }
 
 func (s *InMemoryActionSets) ExpandActionSetsWithFilter(permissions []accesscontrol.Permission, actionMatcher func(action string) bool) []accesscontrol.Permission {
-	var expandedPermissions []accesscontrol.Permission
+	// Count output size to avoid repeated reallocations when expanding action sets.
+	var n int
 	for _, permission := range permissions {
 		resolvedActions := s.ResolveActionSet(permission.Action)
 		if len(resolvedActions) == 0 {
-			expandedPermissions = append(expandedPermissions, permission)
+			n++
+			continue
+		}
+		for _, action := range resolvedActions {
+			if actionMatcher(action) {
+				n++
+			}
+		}
+	}
+
+	// here we know the size of the output, so we can allocate the array once
+	out := make([]accesscontrol.Permission, 0, n)
+	for _, permission := range permissions {
+		resolvedActions := s.ResolveActionSet(permission.Action)
+		if len(resolvedActions) == 0 {
+			out = append(out, permission)
 			continue
 		}
 		for _, action := range resolvedActions {
 			if !actionMatcher(action) {
 				continue
 			}
-			permission.Action = action
-			expandedPermissions = append(expandedPermissions, permission)
+			out = append(out, accesscontrol.Permission{Action: action, Scope: permission.Scope})
 		}
 	}
-	return expandedPermissions
+	return out
 }
 
 func (s *InMemoryActionSets) StoreActionSet(name string, actions []string) {

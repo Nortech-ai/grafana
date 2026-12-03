@@ -1,36 +1,18 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
 import path from 'path';
 
-import { Dashboard } from '@grafana/schema';
-import { Spec as DashboardV2Spec } from '@grafana/schema/dist/esm/schema/dashboard/v2';
-import { DashboardWithAccessInfo } from 'app/features/dashboard/api/types';
-import { DashboardDataDTO } from 'app/types/dashboard';
+import { type Dashboard } from '@grafana/schema';
+import { type Spec as DashboardV2Spec } from '@grafana/schema/apis/dashboard.grafana.app/v2';
+import { setTestFlags } from '@grafana/test-utils/unstable';
+import { type DashboardWithAccessInfo } from 'app/features/dashboard/api/types';
+import { type DashboardDataDTO } from 'app/types/dashboard';
 
+import { getSceneCreationOptions } from '../pages/DashboardScenePageStateManager';
+
+import { getFilesRecursively } from './serialization-test-utils';
 import { transformSaveModelSchemaV2ToScene } from './transformSaveModelSchemaV2ToScene';
 import { transformSaveModelToScene } from './transformSaveModelToScene';
 import { transformSceneToSaveModel } from './transformSceneToSaveModel';
-
-// Helper function to recursively get all files from a directory
-function getFilesRecursively(dir: string, baseDir: string = dir): Array<{ filePath: string; relativePath: string }> {
-  const files: Array<{ filePath: string; relativePath: string }> = [];
-  const entries = readdirSync(dir);
-
-  for (const entry of entries) {
-    const fullPath = path.join(dir, entry);
-    const stat = statSync(fullPath);
-
-    if (stat.isDirectory()) {
-      files.push(...getFilesRecursively(fullPath, baseDir));
-    } else if (entry.endsWith('.json')) {
-      files.push({
-        filePath: fullPath,
-        relativePath: path.relative(baseDir, fullPath),
-      });
-    }
-  }
-
-  return files;
-}
 
 // Mock the config to provide datasource information
 jest.mock('@grafana/runtime', () => {
@@ -75,11 +57,8 @@ jest.mock('@grafana/runtime', () => {
       '-- Mixed --': { type: 'mixed', uid: '-- Mixed --', name: '-- Mixed --', meta: { id: 'mixed' } },
     },
     featureToggles: {
-      dashboardNewLayouts: true,
-      kubernetesDashboards: true,
       unifiedAlertingEnabled: true,
       scopeFilters: false,
-      reloadDashboardsOnParamsChange: false,
       timeComparison: false,
     },
     dashboardPerformanceMetrics: [],
@@ -135,9 +114,14 @@ const TARGET_VERSIONS = ['v0alpha1', 'v1beta1'] as const;
 
 describe('V2 to V1 Dashboard Transformation Comparison', () => {
   beforeEach(() => {
+    setTestFlags({ dashboardNewLayouts: true });
     jest.clearAllMocks();
     jest.spyOn(console, 'error').mockImplementation(() => {});
     jest.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    setTestFlags({});
   });
 
   const inputDir = path.join(
@@ -170,6 +154,14 @@ describe('V2 to V1 Dashboard Transformation Comparison', () => {
     'testdata',
     'output'
   );
+
+  beforeAll(() => {
+    if (!existsSync(outputDir)) {
+      throw new Error(
+        `Golden files not found at ${outputDir}. Run "make generate-golden-files" from apps/dashboard/ to generate them.`
+      );
+    }
+  });
 
   // Get v2beta1 input files
   const v2beta1Inputs = getFilesRecursively(inputDir).filter(({ relativePath }) => {
@@ -213,7 +205,27 @@ describe('V2 to V1 Dashboard Transformation Comparison', () => {
 /** Remove metadata fields that differ between backend and frontend transformations */
 function removeMetadata(spec: Dashboard): Partial<Dashboard> {
   const { uid, version, id, ...rest } = spec;
+  stripEmptyPluginVersion(rest);
   return rest;
+}
+
+/**
+ * An empty-string `pluginVersion` and an absent one are equivalent in v1: both mean
+ * "no pinned version, stamp the running plugin's version on load". The frontend v2→v1
+ * transform now drops an empty `vizConfig.version` (leaving `pluginVersion` undefined),
+ * while the backend still emits `""`. Normalize both to keep the comparison focused on
+ * real conversion differences; a non-empty version mismatch is still caught.
+ */
+function stripEmptyPluginVersion(value: unknown): void {
+  if (Array.isArray(value)) {
+    value.forEach(stripEmptyPluginVersion);
+  } else if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    if ('pluginVersion' in obj && !obj.pluginVersion) {
+      delete obj.pluginVersion;
+    }
+    Object.values(obj).forEach(stripEmptyPluginVersion);
+  }
 }
 
 /**
@@ -228,22 +240,26 @@ function removeMetadata(spec: Dashboard): Partial<Dashboard> {
  * identical processing.
  */
 function loadAndSerializeV1SaveModel(dashboard: Dashboard): Dashboard {
-  const scene = transformSaveModelToScene({
-    dashboard: dashboard as DashboardDataDTO,
-    meta: {
-      isNew: false,
-      isFolder: false,
-      canSave: true,
-      canEdit: true,
-      canDelete: false,
-      canShare: false,
-      canStar: false,
-      canAdmin: false,
-      isSnapshot: false,
-      provisioned: false,
-      version: 1,
+  const scene = transformSaveModelToScene(
+    {
+      dashboard: dashboard as DashboardDataDTO,
+      meta: {
+        isNew: false,
+        isFolder: false,
+        canSave: true,
+        canEdit: true,
+        canDelete: false,
+        canShare: false,
+        canStar: false,
+        canAdmin: false,
+        isSnapshot: false,
+        provisioned: false,
+        version: 1,
+      },
     },
-  });
+    undefined,
+    getSceneCreationOptions()
+  );
 
   return transformSceneToSaveModel(scene, false);
 }

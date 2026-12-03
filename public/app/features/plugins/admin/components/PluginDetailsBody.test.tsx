@@ -1,23 +1,49 @@
+import { OpenFeatureProvider } from '@openfeature/react-sdk';
 import { act, render, screen } from '@testing-library/react';
 import type { JSX } from 'react';
 import { Provider } from 'react-redux';
 
-import { PluginType } from '@grafana/data';
+import { AppPlugin, PluginType } from '@grafana/data';
+import { getMockPlugin } from '@grafana/data/test';
+import { selectors } from '@grafana/e2e-selectors';
 import { config } from '@grafana/runtime';
+import { FlagKeys } from '@grafana/runtime/internal';
+import { getTestFeatureFlagClient, setTestFlags } from '@grafana/test-utils/unstable';
 import { configureStore } from 'app/store/configureStore';
 
+import { usePluginConfig } from '../hooks/usePluginConfig';
 import { getCatalogPluginMock } from '../mocks/mockHelpers';
 import { PluginTabIds } from '../types';
 
 import { PluginDetailsBody } from './PluginDetailsBody';
 
+jest.mock('../hooks/usePluginConfig', () => ({
+  usePluginConfig: jest.fn(),
+}));
+
+const usePluginConfigMock = jest.mocked(usePluginConfig);
+
 function renderWithStore(component: JSX.Element) {
   const store = configureStore();
 
-  return render(<Provider store={store}>{component}</Provider>);
+  return render(
+    <Provider store={store}>
+      <OpenFeatureProvider client={getTestFeatureFlagClient()}>{component}</OpenFeatureProvider>
+    </Provider>
+  );
 }
 
 describe('PluginDetailsBody', () => {
+  beforeEach(() => {
+    usePluginConfigMock.mockReturnValue({ value: null, loading: false });
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      setTestFlags({});
+    });
+  });
+
   const tcs = [
     {
       name: 'renderer type plugin',
@@ -97,7 +123,7 @@ describe('PluginDetailsBody', () => {
 
   it('should render data source connections tab content for installed data source plugin', async () => {
     const plugin = getCatalogPluginMock({ type: PluginType.datasource });
-    config.featureToggles.datasourceConnectionsTab = true;
+    setTestFlags({ [FlagKeys.DatasourceConnectionsTab]: true });
     await act(async () => {
       renderWithStore(
         <PluginDetailsBody
@@ -111,5 +137,28 @@ describe('PluginDetailsBody', () => {
     });
 
     expect(screen.getByText('No data sources defined')).toBeVisible();
+  });
+
+  it('should mark the plugin boundary on app config pages', async () => {
+    const plugin = getCatalogPluginMock({ id: 'my-app', type: PluginType.app });
+    const appPlugin = new AppPlugin();
+    appPlugin.meta = getMockPlugin({ id: 'my-app', type: PluginType.app });
+    appPlugin.addConfigPage({
+      title: 'Settings',
+      icon: 'cog',
+      id: 'settings',
+      body: () => <div>Config page body</div>,
+    });
+    usePluginConfigMock.mockReturnValue({ value: appPlugin, loading: false });
+
+    await act(async () => {
+      renderWithStore(
+        <PluginDetailsBody plugin={plugin} info={[]} queryParams={{}} pageId="settings" showDetails={false} />
+      );
+    });
+
+    const boundary = screen.getByTestId(selectors.components.Plugins.configPage('my-app', 'settings'));
+    expect(boundary).toHaveAttribute('data-plugin-id', 'my-app');
+    expect(screen.getByText('Config page body')).toBeVisible();
   });
 });

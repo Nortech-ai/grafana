@@ -2,17 +2,35 @@ package v0alpha1
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/grafana/grafana/pkg/apimachinery/utils"
 )
 
 const (
-	GROUP   = "*.datasource.grafana.app"
+	GROUP   = "datasource.grafana.app"
 	VERSION = "v0alpha1"
+
+	// LabelKeyGroup records which datasource API group a stored datasource belongs to.
+	// Every datasource type is persisted under GROUP, so this label tells them apart.
+	LabelKeyGroup = GROUP + "/group"
+)
+
+// GroupLabelValue returns the LabelKeyGroup value for a datasource API group.
+// Label values are limited to 63 characters, so the shared suffix is dropped:
+// testdata.datasource.grafana.app is stored as "testdata".
+func GroupLabelValue(group string) string {
+	return strings.TrimSuffix(group, "."+GROUP)
+}
+
+var (
+	// SchemeGroupVersion is group version used to register these objects
+	SchemeGroupVersion = schema.GroupVersion{Group: GROUP, Version: VERSION}
 )
 
 var DataSourceResourceInfo = utils.NewResourceInfo(GROUP, VERSION,
@@ -37,4 +55,11 @@ var DataSourceResourceInfo = utils.NewResourceInfo(GROUP, VERSION,
 			}, nil
 		},
 	},
+)
+
+var QueryTypeDefinitionResourceInfo = utils.NewResourceInfo(GROUP, VERSION,
+	"querytypes", "querytype", "QueryTypeDefinition",
+	func() runtime.Object { return &QueryTypeDefinition{} },
+	func() runtime.Object { return &QueryTypeDefinitionList{} },
+	utils.TableColumns{}, // default table converter
 )

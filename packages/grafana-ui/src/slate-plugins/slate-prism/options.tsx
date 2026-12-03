@@ -1,7 +1,7 @@
 import { Record } from 'immutable';
 import * as React from 'react';
-import { Mark, Node, Decoration } from 'slate';
-import { Editor } from 'slate-react';
+import { type Mark, type Node, type Decoration } from 'slate';
+import { type Editor } from 'slate-react';
 
 import TOKEN_MARK from './TOKEN_MARK';
 
@@ -34,7 +34,7 @@ function defaultGetSyntax(node: Node): string {
 function defaultRenderDecoration(
   props: { children: React.ReactNode; decoration: Decoration },
   editor: Editor,
-  next: () => any
+  next: () => React.ReactNode
 ): void | React.ReactNode {
   const { decoration } = props;
   if (decoration.type !== TOKEN_MARK) {
@@ -67,7 +67,7 @@ class Options
       children: React.ReactNode;
     },
     editor: Editor,
-    next: () => any
+    next: () => React.ReactNode
   ) => void | React.ReactNode;
 
   constructor(props: OptionsFormat) {

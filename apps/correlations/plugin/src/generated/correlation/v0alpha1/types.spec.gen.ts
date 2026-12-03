@@ -19,7 +19,9 @@ export const defaultDataSourceRef = (): DataSourceRef => ({
 	name: "",
 });
 
-// there was a deprecated field here called type, we will need to move that for conversion and provisioning
+/**
+ * there was a deprecated field here called type, we will need to move that for conversion and provisioning
+ */
 export interface ConfigSpec {
 	field: string;
 	target: TargetSpec;
@@ -37,22 +39,20 @@ export const defaultTargetSpec = (): TargetSpec => ({});
 
 export interface TransformationSpec {
 	type: "regex" | "logfmt";
-	expression: string;
-	field: string;
-	mapValue: string;
+	expression?: string;
+	field?: string;
+	mapValue?: string;
 }
 
 export const defaultTransformationSpec = (): TransformationSpec => ({
 	type: "regex",
-	expression: "",
-	field: "",
-	mapValue: "",
 });
 
 export interface Spec {
 	type: CorrelationType;
 	source: DataSourceRef;
-	target?: DataSourceRef;
+	// null is for PATCH/edit when we want to clear the value
+	target?: DataSourceRef | null;
 	description?: string;
 	label: string;
 	config: ConfigSpec;

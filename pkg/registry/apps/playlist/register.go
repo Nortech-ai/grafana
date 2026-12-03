@@ -1,60 +1,65 @@
 package playlist
 
 import (
+	"context"
 	"fmt"
-	"time"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/authorization/authorizer"
 	restclient "k8s.io/client-go/rest"
 
+	authlib "github.com/grafana/authlib/types"
+	"github.com/open-feature/go-sdk/openfeature"
+
 	"github.com/grafana/grafana-app-sdk/app"
-	appsdkapiserver "github.com/grafana/grafana-app-sdk/k8s/apiserver"
 	"github.com/grafana/grafana-app-sdk/simple"
-	"github.com/grafana/grafana/apps/playlist/pkg/apis"
-	playlistv0alpha1 "github.com/grafana/grafana/apps/playlist/pkg/apis/playlist/v0alpha1"
+
+	"github.com/grafana/grafana/apps/playlist/pkg/apis/manifestdata"
 	playlistapp "github.com/grafana/grafana/apps/playlist/pkg/app"
-	"github.com/grafana/grafana/pkg/apimachinery/utils"
-	grafanarest "github.com/grafana/grafana/pkg/apiserver/rest"
-	"github.com/grafana/grafana/pkg/services/apiserver/appinstaller"
-	"github.com/grafana/grafana/pkg/services/apiserver/endpoints/request"
+	"github.com/grafana/grafana/pkg/apimachinery/identity"
+	appsdkapiserver "github.com/grafana/grafana/pkg/apiserver/appsdk"
+	"github.com/grafana/grafana/pkg/infra/log"
+	"github.com/grafana/grafana/pkg/services/accesscontrol"
+	roleauthorizer "github.com/grafana/grafana/pkg/services/apiserver/auth/authorizer"
 	"github.com/grafana/grafana/pkg/services/featuremgmt"
-	playlistsvc "github.com/grafana/grafana/pkg/services/playlist"
+	"github.com/grafana/grafana/pkg/services/org"
 	"github.com/grafana/grafana/pkg/setting"
 )
 
 var (
-	_ appsdkapiserver.AppInstaller       = (*PlaylistAppInstaller)(nil)
-	_ appinstaller.LegacyStorageProvider = (*PlaylistAppInstaller)(nil)
+	_ appsdkapiserver.AppInstaller = (*AppInstaller)(nil)
 )
 
-type PlaylistAppInstaller struct {
+type AppInstaller struct {
 	appsdkapiserver.AppInstaller
-	cfg     *setting.Cfg
-	service playlistsvc.Service
+	accessClient authlib.AccessClient
+	logger       log.Logger
 }
 
 func RegisterAppInstaller(
-	p playlistsvc.Service,
 	cfg *setting.Cfg,
-	features featuremgmt.FeatureToggles,
-) (*PlaylistAppInstaller, error) {
-	installer := &PlaylistAppInstaller{
-		cfg:     cfg,
-		service: p,
+	accessControlService accesscontrol.Service,
+	accessClient authlib.AccessClient,
+) (*AppInstaller, error) {
+	if err := DeclareFixedRoles(accessControlService); err != nil {
+		return nil, fmt.Errorf("declaring fixed roles: %w", err)
 	}
-	specificConfig := any(&playlistapp.PlaylistConfig{
-		//nolint:staticcheck // not yet migrated to OpenFeature
-		EnableReconcilers: features.IsEnabledGlobally(featuremgmt.FlagPlaylistsReconciler),
-	})
-	provider := simple.NewAppProvider(apis.LocalManifest(), specificConfig, playlistapp.New)
+	return NewAppInstaller(accessClient, cfg.EnablePlaylistsReconciler)
+}
+
+func NewAppInstaller(accessClient authlib.AccessClient, enableReconcilers bool) (*AppInstaller, error) {
+	installer := &AppInstaller{
+		accessClient: accessClient,
+		logger:       log.New("playlist.api"),
+	}
+	specificConfig := any(&playlistapp.PlaylistConfig{})
+	provider := simple.NewAppProvider(manifestdata.LocalManifest(), specificConfig, playlistapp.New)
 
 	appConfig := app.Config{
 		KubeConfig:     restclient.Config{}, // this will be overridden by the installer's InitializeApp method
-		ManifestData:   *apis.LocalManifest().ManifestData,
+		ManifestData:   *manifestdata.LocalManifest().ManifestData,
 		SpecificConfig: specificConfig,
 	}
-	i, err := appsdkapiserver.NewDefaultAppInstaller(provider, appConfig, &apis.GoTypeAssociator{})
+	i, err := appsdkapiserver.NewDefaultAppInstaller(provider, appConfig, &manifestdata.GoTypeAssociator{})
 	if err != nil {
 		return nil, err
 	}
@@ -63,38 +68,55 @@ func RegisterAppInstaller(
 	return installer, nil
 }
 
-// GetLegacyStorage returns the legacy storage for the playlist app.
-func (p *PlaylistAppInstaller) GetLegacyStorage(requested schema.GroupVersionResource) grafanarest.Storage {
-	gvr := playlistv0alpha1.PlaylistKind().GroupVersionResource()
-	if requested.String() != gvr.String() {
-		return nil
-	}
-	legacyStore := &legacyStorage{
-		service:    p.service,
-		namespacer: request.GetNamespaceMapper(p.cfg),
-	}
-	legacyStore.tableConverter = utils.NewTableConverter(
-		gvr.GroupResource(),
-		utils.TableColumns{
-			Definition: []metav1.TableColumnDefinition{
-				{Name: "Name", Type: "string", Format: "name"},
-				{Name: "Title", Type: "string", Format: "string", Description: "The playlist name"},
-				{Name: "Interval", Type: "string", Format: "string", Description: "How often the playlist will update"},
-				{Name: "Created At", Type: "date"},
-			},
-			Reader: func(obj any) ([]interface{}, error) {
-				m, ok := obj.(*playlistv0alpha1.Playlist)
-				if !ok {
-					return nil, fmt.Errorf("expected playlist")
+func (p *AppInstaller) GetAuthorizer() authorizer.Authorizer {
+	return authorizer.AuthorizerFunc(
+		func(ctx context.Context, attr authorizer.Attributes) (authorizer.Decision, string, error) {
+			if !attr.IsResourceRequest() {
+				return authorizer.DecisionNoOpinion, "", nil
+			}
+
+			user, err := identity.GetRequester(ctx)
+			if err != nil {
+				return authorizer.DecisionDeny, "valid user is required", err
+			}
+
+			if !openfeature.NewDefaultClient().Boolean(ctx, featuremgmt.FlagPlaylistsRBAC, false, openfeature.TransactionContext(ctx)) {
+				// Hotfix: grant None-role users viewer-level access until the toggle is enabled.
+				// Other roles use the legacy org-role rules. Multi-tenant API servers have no
+				// role authorizer in their chain, so the rules are applied here.
+				if user.GetOrgRole() != org.RoleNone {
+					//nolint:staticcheck // legacy path behind the toggle
+					return roleauthorizer.NewRoleAuthorizer().Authorize(ctx, attr)
 				}
-				return []interface{}{
-					m.Name,
-					m.Spec.Title,
-					m.Spec.Interval,
-					m.CreationTimestamp.UTC().Format(time.RFC3339),
-				}, nil
-			},
+				switch attr.GetVerb() {
+				case "get", "list", "watch":
+					return authorizer.DecisionAllow, "", nil
+				default:
+					return authorizer.DecisionNoOpinion, "", nil
+				}
+			}
+
+			switch attr.GetVerb() {
+			case "get", "list", "watch", "create", "update", "patch", "delete", "deletecollection":
+			default:
+				return authorizer.DecisionDeny, "unsupported verb: " + attr.GetVerb(), nil
+			}
+
+			res, err := p.accessClient.Check(ctx, user, authlib.CheckRequest{
+				Verb:      attr.GetVerb(),
+				Group:     attr.GetAPIGroup(),
+				Resource:  attr.GetResource(),
+				Namespace: attr.GetNamespace(),
+			}, "")
+			if err != nil {
+				p.logger.Error("failed to evaluate permission", "error", err)
+				return authorizer.DecisionDeny, "permission evaluation failed", err
+			}
+			if !res.Allowed {
+				return authorizer.DecisionDeny, "insufficient permissions", nil
+			}
+
+			return authorizer.DecisionAllow, "", nil
 		},
 	)
-	return legacyStore
 }

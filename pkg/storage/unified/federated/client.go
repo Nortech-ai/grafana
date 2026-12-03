@@ -3,20 +3,24 @@ package federated
 import (
 	"context"
 
+	"go.opentelemetry.io/otel"
 	"google.golang.org/grpc"
 
+	"github.com/grafana/grafana/pkg/infra/tracing"
+	"github.com/grafana/grafana/pkg/setting"
 	"github.com/grafana/grafana/pkg/storage/legacysql"
 	"github.com/grafana/grafana/pkg/storage/unified/resource"
 	"github.com/grafana/grafana/pkg/storage/unified/resourcepb"
 )
 
-func NewFederatedClient(base resource.ResourceClient, sql legacysql.LegacyDatabaseProvider, disableDashboardsFallback bool, disableFoldersFallback bool) resource.ResourceClient {
+var tracer = otel.Tracer("github.com/grafana/grafana/pkg/storage/unified/federated")
+
+func NewFederatedClient(base resource.ResourceClient, sql legacysql.LegacyDatabaseProvider, cfg *setting.Cfg) resource.ResourceClient {
 	return &federatedClient{
 		ResourceClient: base,
 		stats: &LegacyStatsGetter{
-			SQL:                          sql,
-			DisableSQLFallbackDashboards: disableDashboardsFallback,
-			DisableSQLFallbackFolders:    disableFoldersFallback,
+			SQL: sql,
+			Cfg: cfg,
 		},
 	}
 }
@@ -30,16 +34,21 @@ type federatedClient struct {
 
 // Get the resource stats
 func (s *federatedClient) GetStats(ctx context.Context, in *resourcepb.ResourceStatsRequest, opts ...grpc.CallOption) (*resourcepb.ResourceStatsResponse, error) {
+	ctx, span := tracer.Start(ctx, "federated.federatedClient.GetStats")
+	defer span.End()
+
 	rsp, err := s.ResourceClient.GetStats(ctx, in, opts...)
-	if err != nil {
-		return nil, err
+	if err := resource.ErrorFromResponse(rsp.GetError(), err); err != nil {
+		return nil, tracing.Error(span, err)
 	}
 
-	// When folder stats are requested -- join in the legacy values
-	if in.Folder != "" {
+	// When folder stats are requested -- join in the legacy values. Folder
+	// holds the pre-expanded descendant set passed by callers that need
+	// recursive counts (see folders apiserver /counts subresource).
+	if len(in.Folder) > 0 {
 		more, err := s.stats.GetStats(ctx, in)
 		if err != nil {
-			return rsp, err
+			return rsp, tracing.Error(span, err)
 		}
 		rsp.Stats = append(rsp.Stats, more.Stats...)
 	}

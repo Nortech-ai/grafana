@@ -14,34 +14,85 @@ labels:
     - enterprise
     - oss
     - cloud
-title: New API Structure
+title: API structure in Grafana
+menuTitle: API Structure
+weight: 01
 ---
 
-# Grafana's New API Structure
+# The new HTTP API structure in Grafana
 
-## Overview
+{{< admonition type="note" >}}
+Available in Grafana 12 and later.
+{{< /admonition >}}
 
-Going forward, Grafana's HTTP API will follow a standardized API structure alongside consistent API versioning.
+This document explains how Grafana structures the `/apis` HTTP APIs, which use a Kubernetes-style API layer with a standardized structure and consistent versioning. Read on to understand request paths, versions, namespaces, and common response fields when you migrate from legacy `/api` endpoints or work with new APIs.
 
-## API Path Structure
+For information about a specific API, refer to its doc. You can find them in [List of available HTTP APIs](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/developer-resources/api-reference/http-api#list-of-available-http-apis).
+
+## Before you begin
+
+Before you begin, ensure you have the following:
+
+- **Grafana version:** Use Grafana 12 or later.
+- **API access:** Make sure you can send HTTP requests to your Grafana instance.
+- **Legacy API context:** Know which legacy `/api` endpoints you want to replace if you're planning a migration.
+
+## Migrate from legacy `api` endpoints
+
+Grafana 13 deprecates legacy API endpoints (`/api`) in favor of a new generation of improved APIs (`/apis`). **Legacy APIs are not being disabled for the moment**. Removal of legacy APIs is planned for a future major release, and any breaking changes will be announced well in advance to avoid disruptions.
+
+For more information, refer to [Migrate to the new APIs](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/developer-resources/api-reference/http-api/apis-migration).
+
+## API structure
+
+Grafana APIs use a common path format and a common response shape.
+
+### API path
 
 All Grafana APIs follow this standardized format:
 
-```
-/apis/<group>/<version>/namespaces/<namespace>/<resource>[/<name>]
+```text
+/apis/<GROUP>/<VERSION>/namespaces/<NAMESPACE>/<RESOURCE>[/<NAME>]
 ```
 
-Where the final `/<name>` segment is used for operations on individual resources (like Get, Update, Delete) and omitted for collection operations (like List, Create).
+Replace the placeholders with values for your API group, version, namespace, resource, and optional resource name. Use the final `/<NAME>` segment for operations on individual resources such as get, update, or delete. Omit it for collection operations such as list or create.
 
-## Understanding the Components
+### API response format
+
+All Grafana API responses follow this structure:
+
+```json
+{
+  "kind": "<KIND>",
+  "apiVersion": "<GROUP>/<VERSION>",
+  "metadata": {
+    "name": "<NAME>",
+    "namespace": "<NAMESPACE>",
+    "uid": "db323171-c78a-42fa-be98-16a3d799a779",
+    "resourceVersion": "1758777451428472",
+    "generation": 10,
+    "creationTimestamp": "2026-01-23T22:06:40Z",
+    "annotations": {}
+  },
+  "spec": {
+    // resource-specific fields
+  }
+}
+```
+
+Replace the placeholders with the values returned by the resource you request.
+
+## Understand the components
+
+Each part of the path and response has a specific purpose.
 
 ### Group (`<group>`)
 
-Groups organize related functionality into logical collections. For example `dashboard.grafana.app` will be used for all dashboard-related operations.
+Groups organize related functionality into logical collections. For example, `dashboard.grafana.app` is used for dashboard-related operations.
 
 ### Version (`<version>`)
 
-These APIs will also uses semantic versioning with three stability levels:
+Grafana APIs use semantic versioning with three stability levels:
 
 | Level | Format     | Description                                                                 | Use Case                 | Enabled By Default? |
 | ----- | ---------- | --------------------------------------------------------------------------- | ------------------------ | ------------------- |
@@ -62,43 +113,50 @@ While beta versions are no longer considered experimental like alpha versions, t
 
 #### GA
 
-GA versions are enabled by default, and can be treated as completely stable. The only changes that can be made to these APIs are bug fixes,
-and any other changes should instead result in a new published version of the API.
+GA versions are enabled by default, and can be treated as completely stable. The only changes that can be made to these APIs are bug fixes, and any other changes should instead result in a new published version of the API.
 
 ### Namespace (`<namespace>`)
 
 Namespaces isolate resources within your Grafana instance. The format varies by deployment type:
 
-#### OSS & On-Premise Grafana
+#### OSS and on-premise Grafana
 
-- Default organization (org 1): `default`
-- Additional organizations: `org-<org_id>`
+- **Default organization:** Use `default` for organization 1.
+- **Additional organizations:** Use `org-<ORG_ID>`.
 
 #### Grafana Cloud
 
-- Format: `stacks-<stack_id>`
-- Your instance ID is the `stack_id`. You can find this value by either:
-  - Going to grafana.com, clicking on your stack, and selecting "Details" on your Grafana instance
-  - Accessing the /swagger page in your cloud instance, where the namespace will be automatically populated on the relevant endpoints
+- **Format:** Use `stacks-<STACK_ID>`.
+- **Instance ID:** Your instance ID is the `STACK_ID`.
+
+You can find the instance ID in the following places:
+
+- **Grafana Cloud portal:** Go to `grafana.com`, open your stack, and select **Details** for your Grafana instance.
+- **Swagger UI:** Open the `/swagger` page in your Grafana Cloud instance, where the namespace is automatically populated for the relevant endpoints.
 
 ### Resource (`<resource>`)
 
-Represents the core resource you want to interact with, such as:
+The resource is the type you want to interact with. Common examples include the following:
 
-- `dashboards`
-- `playlists`
-- `folders`
+- **Dashboards:** Use `dashboards`.
+- **Playlists:** Use `playlists`.
+- **Folders:** Use `folders`.
 
-### Name (<name>)
+### Kind (`<kind>`)
 
-The `<name>` is the unique identifier for a specific instance of a resource within its namespace and resource type. `<name>` is distinct from the metadata.uid field. The URL path will always use the metadata.name.
+The kind identifies the resource type in API responses and corresponds to the singular form of the resource.
+For example, the `dashboards` resource has a kind of `Dashboard`.
+
+### Name (`<name>`)
+
+The `<name>` is the unique identifier for a specific instance of a resource within its namespace and resource type. `<name>` is distinct from the `metadata.uid` field. The URL path always uses `metadata.name`.
 
 For example, to get a dashboard defined as:
 
-```
+```json
 {
   "kind": "Dashboard",
-  "apiVersion": "dashboard.grafana.app/v1beta1",
+  "apiVersion": "dashboard.grafana.app/v1",
   "metadata": {
     "name": "production-overview", // This value IS used in the URL path
     "namespace": "default",
@@ -113,4 +171,57 @@ For example, to get a dashboard defined as:
 
 You would use the following API call:
 
-`GET /apis/dashboard.grafana.app/v1beta1/namespaces/default/dashboards/production-overview`
+`GET /apis/dashboard.grafana.app/v1/namespaces/default/dashboards/production-overview`
+
+### Metadata
+
+The metadata section contains information about the resource instance.
+This section includes [name](#name-name) and [namespace](#namespace-namespace), which are described earlier in this document, along with the following fields:
+
+#### UID
+
+An internal identifier that can be ignored for most use cases. Use the `name` field as the unique identifier instead. This value is _not_ the same as the Grafana UID.
+
+#### ResourceVersion
+
+A value that changes whenever any part of the resource changes, including metadata or status.
+
+Use this field for:
+
+- **Change detection:** Track whether the resource has changed.
+- **Optimistic concurrency control:** Prevent overwriting a newer version of the resource.
+
+#### Generation
+
+A monotonically increasing number that increments only when the spec changes.
+Updates to metadata or status don't affect this value.
+
+#### CreationTimestamp
+
+The time the object was created, formatted as an RFC 3339 UTC timestamp (for example, `2026-01-23T22:06:40Z`).
+
+#### Annotations
+
+A map of key-value pairs.
+
+Common annotations include:
+
+- **`grafana.app/createdBy` and `grafana.app/updatedBy`:** Identify who created or last updated the resource. Use the format `<USER_TYPE>:<UID>`, for example `user:u000000839`.
+- **`grafana.app/folder`:** If the resource supports folders, this contains the folder UID that the object belongs to.
+- **`grafana.app/updatedTimestamp`:** Stores the last update time as an RFC 3339 UTC timestamp, for example `2026-01-23T05:17:31Z`.
+
+#### Labels
+
+An optional map of key-value pairs for organizing and selecting resources.
+
+### Spec
+
+The spec field describes the desired state of the resource. Its structure depends on the resource type and API version. Refer to the Swagger or OpenAPI documentation for the exact schema for a resource's spec.
+
+## Related resources
+
+Use the following resources to keep working with Grafana APIs:
+
+- **Migration guide:** Refer to [Migrate to the new APIs](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/developer-resources/api-reference/http-api/apis-migration).
+- **HTTP API reference:** Refer to [HTTP API reference](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/developer-resources/api-reference/).
+- **Swagger UI:** Open the `/swagger` page in your Grafana instance to inspect endpoint schemas and try requests.

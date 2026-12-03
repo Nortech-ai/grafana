@@ -1,10 +1,9 @@
 import { css } from '@emotion/css';
-import { cloneDeep } from 'lodash';
 import { useEffect, useId, useRef, useState } from 'react';
 import { useWindowSize } from 'react-use';
 import { VariableSizeList as List } from 'react-window';
 
-import { DataFrame, Field as DataFrameField } from '@grafana/data';
+import { type DataFrame, type Field as DataFrameField } from '@grafana/data';
 import { Trans, t } from '@grafana/i18n';
 import { reportInteraction } from '@grafana/runtime';
 import { Field, Switch } from '@grafana/ui';
@@ -65,8 +64,7 @@ const numberOfColumnsBeforeExpandedViewIsDefault = 2;
  * @constructor
  */
 const RawListContainer = (props: RawListContainerProps) => {
-  const { tableResult } = props;
-  const dataFrame = cloneDeep(tableResult);
+  const { tableResult: dataFrame } = props;
   const listRef = useRef<List | null>(null);
 
   const valueLabels = dataFrame.fields.filter((field) => field.name.includes('Value'));

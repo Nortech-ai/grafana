@@ -4,7 +4,7 @@ import { FocusScope } from '@react-aria/focus';
 import { OverlayContainer, useOverlay } from '@react-aria/overlays';
 import { useState, useEffect, useRef, useId } from 'react';
 
-import { GrafanaTheme2 } from '@grafana/data';
+import { type GrafanaTheme2 } from '@grafana/data';
 import { t } from '@grafana/i18n';
 
 import { useStyles2 } from '../../themes/ThemeContext';
@@ -13,7 +13,7 @@ import { clearButtonStyles } from '../Button/Button';
 import { IconButton } from '../IconButton/IconButton';
 
 // Define the image item interface
-export interface CarouselImage {
+interface CarouselImage {
   path: string;
   name: string;
 }
@@ -91,7 +91,7 @@ export const Carousel: React.FC<CarouselProps> = ({ images }) => {
   const ref = useRef<HTMLDivElement>(null);
 
   const { overlayProps, underlayProps } = useOverlay({ isOpen: selectedIndex !== null, onClose: closePreview }, ref);
-  const { dialogProps } = useDialog({}, ref);
+  const { dialogProps } = useDialog({ 'aria-label': t('grafana-ui.carousel.dialog-label', 'Image preview') }, ref);
 
   if (validImages.length === 0) {
     return (

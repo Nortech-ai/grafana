@@ -1,9 +1,10 @@
-import { Dashboard } from '@grafana/schema';
-import { Spec as DashboardV2Spec } from '@grafana/schema/dist/esm/schema/dashboard/v2';
-import { AnnoKeyDashboardSnapshotOriginalUrl, ObjectMeta } from 'app/features/apiserver/types';
-import { DashboardWithAccessInfo } from 'app/features/dashboard/api/types';
+import { logWarning } from '@grafana/runtime';
+import { type Dashboard } from '@grafana/schema';
+import { type Spec as DashboardV2Spec } from '@grafana/schema/apis/dashboard.grafana.app/v2';
+import { AnnoKeyDashboardSnapshotOriginalUrl, type ObjectMeta } from 'app/features/apiserver/types';
+import { type DashboardWithAccessInfo } from 'app/features/dashboard/api/types';
 import { isDashboardV2Spec } from 'app/features/dashboard/api/utils';
-import { SaveDashboardAsOptions } from 'app/features/dashboard/components/SaveDashboard/types';
+import { type SaveDashboardAsOptions } from 'app/features/dashboard/components/SaveDashboard/types';
 import { DASHBOARD_SCHEMA_VERSION } from 'app/features/dashboard/state/DashboardMigrator';
 import { DashboardModel } from 'app/features/dashboard/state/DashboardModel';
 import {
@@ -11,15 +12,16 @@ import {
   getV1SchemaVariables,
   getV2SchemaVariables,
 } from 'app/features/dashboard/utils/tracking';
-import { DashboardJson } from 'app/features/manage-dashboards/types';
-import { DashboardMeta, SaveDashboardResponseDTO } from 'app/types/dashboard';
+import { type DashboardJson } from 'app/features/manage-dashboards/types';
+import { type DashboardMeta, type SaveDashboardResponseDTO } from 'app/types/dashboard';
 
 import { getRawDashboardChanges, getRawDashboardV2Changes } from '../saving/getDashboardChanges';
-import { DashboardChangeInfo } from '../saving/shared';
-import { DashboardScene } from '../scene/DashboardScene';
+import { type DashboardChangeInfo, isNewDashboard } from '../saving/shared';
+import { type DashboardScene } from '../scene/DashboardScene';
 import { makeExportableV1, makeExportableV2 } from '../scene/export/exporters';
 import { getVariablesCompatibility } from '../utils/getVariablesCompatibility';
-import { getVizPanelKeyForPanelId } from '../utils/utils';
+import { hasPredefinedVariablesAnnotationChanges } from '../utils/predefinedVariablesMetadata';
+import { getVizPanelKeyForPanelId } from '../utils/utils-panels';
 
 import { transformSceneToSaveModel } from './transformSceneToSaveModel';
 import { transformSceneToSaveModelSchemaV2 } from './transformSceneToSaveModelSchemaV2';
@@ -46,6 +48,7 @@ export interface DashboardSceneSerializerLike<T, M, I = T, E = T | { error: unkn
       saveTimeRange?: boolean;
       saveVariables?: boolean;
       saveRefresh?: boolean;
+      rawJson?: Dashboard | DashboardV2Spec;
     }
   ) => DashboardChangeInfo;
   onSaveComplete(saveModel: T, result: SaveDashboardResponseDTO): void;
@@ -58,6 +61,8 @@ export interface DashboardSceneSerializerLike<T, M, I = T, E = T | { error: unkn
   getDSReferencesMapping: () => DSReferencesMapping;
   makeExportableExternally: (s: DashboardScene) => Promise<E | { error: unknown }>;
   getK8SMetadata: () => Partial<ObjectMeta> | undefined;
+  /** Replace k8s annotations on the serializer metadata (V1 nests under meta.k8s; V2 is ObjectMeta). */
+  setK8SAnnotations: (annotations: Record<string, string>) => void;
 }
 
 export interface DashboardTrackingInfo {
@@ -66,7 +71,7 @@ export interface DashboardTrackingInfo {
   schemaVersion: number;
   panels_count: number;
   rowCount?: number;
-  settings_nowdelay?: number;
+  settings_nowdelay?: string;
   settings_livenow?: boolean;
 }
 
@@ -178,15 +183,21 @@ export class V1DashboardSerializer
       uid: '',
       title: options.title || '',
       description: options.description || undefined,
-      tags: options.isNew || options.copyTags ? saveModel.tags : [],
+      tags: options.copyTags === false ? [] : saveModel.tags,
     };
   }
 
   getDashboardChangesFromScene(
     scene: DashboardScene,
-    options: { saveTimeRange?: boolean; saveVariables?: boolean; saveRefresh?: boolean }
+    options: {
+      saveTimeRange?: boolean;
+      saveVariables?: boolean;
+      saveRefresh?: boolean;
+      rawJson?: Dashboard | DashboardV2Spec;
+    }
   ) {
-    const changedSaveModel = this.getSaveModel(scene);
+    const changedSaveModel =
+      options.rawJson && !isDashboardV2Spec(options.rawJson) ? options.rawJson : this.getSaveModel(scene);
     const changeInfo = getRawDashboardChanges(
       this.initialSaveModel!,
       changedSaveModel,
@@ -196,11 +207,14 @@ export class V1DashboardSerializer
     );
 
     const hasFolderChanges = scene.getInitialState()?.meta.folderUid !== scene.state.meta.folderUid;
+    const hasPredefinedVariablesChanges = hasPredefinedVariablesAnnotationChanges(scene);
 
     return {
       ...changeInfo,
       hasFolderChanges,
-      hasChanges: changeInfo.hasChanges || hasFolderChanges,
+      hasPredefinedVariablesChanges,
+      hasChanges: changeInfo.hasChanges || hasFolderChanges || hasPredefinedVariablesChanges,
+      isNew: isNewDashboard(scene.state),
       hasMigratedToV2: false,
     };
   }
@@ -208,7 +222,6 @@ export class V1DashboardSerializer
   onSaveComplete(saveModel: Dashboard, result: SaveDashboardResponseDTO): void {
     this.initialSaveModel = {
       ...saveModel,
-      id: result.id,
       uid: result.uid,
       version: result.version,
     };
@@ -223,6 +236,16 @@ export class V1DashboardSerializer
 
   getK8SMetadata() {
     return this.metadata?.k8s;
+  }
+
+  setK8SAnnotations(annotations: Record<string, string>) {
+    this.metadata = {
+      ...this.metadata,
+      k8s: {
+        ...this.metadata?.k8s,
+        annotations,
+      },
+    };
   }
 
   getTrackingInformation(): DashboardTrackingInfo | undefined {
@@ -338,10 +361,16 @@ export class V2DashboardSerializer
     // initialize autossigned variable ds references map
     if (saveModel?.variables) {
       for (const variable of saveModel.variables) {
-        // for query variables that dont have a ds defined add them to the list
-        if (variable.kind === 'QueryVariable' && !variable.spec.query.datasource?.name) {
-          const datasourceType = variable.spec.query.group || undefined;
-          this.defaultDsReferencesMap.variables.set(variable.spec.name, datasourceType);
+        if (variable) {
+          // for query variables that dont have a ds defined add them to the list
+          if (variable.kind === 'QueryVariable' && !variable.spec.query.datasource?.name) {
+            const datasourceType = variable.spec.query.group || undefined;
+            this.defaultDsReferencesMap.variables.set(variable.spec.name, datasourceType);
+          }
+        } else {
+          const warningMsg = 'Dashboard serializer: Undefined variable found in dashboard save model, ignoring it';
+          console.warn(warningMsg);
+          logWarning(warningMsg);
         }
       }
     }
@@ -390,15 +419,21 @@ export class V2DashboardSerializer
       ...saveModel,
       title: options.title || '',
       description: options.description || '',
-      tags: options.isNew || options.copyTags ? saveModel.tags : [],
+      tags: options.copyTags === false ? [] : saveModel.tags,
     };
   }
 
   getDashboardChangesFromScene(
     scene: DashboardScene,
-    options: { saveTimeRange?: boolean; saveVariables?: boolean; saveRefresh?: boolean }
+    options: {
+      saveTimeRange?: boolean;
+      saveVariables?: boolean;
+      saveRefresh?: boolean;
+      rawJson?: Dashboard | DashboardV2Spec;
+    }
   ) {
-    const changedSaveModel = this.getSaveModel(scene);
+    const changedSaveModel =
+      options.rawJson && isDashboardV2Spec(options.rawJson) ? options.rawJson : this.getSaveModel(scene);
     const changeInfo = getRawDashboardV2Changes(
       this.initialSaveModel!,
       changedSaveModel,
@@ -408,13 +443,14 @@ export class V2DashboardSerializer
     );
 
     const hasFolderChanges = scene.getInitialState()?.meta.folderUid !== scene.state.meta.folderUid;
-    const isNew = !Boolean(scene.getInitialState()?.uid);
+    const hasPredefinedVariablesChanges = hasPredefinedVariablesAnnotationChanges(scene);
 
     return {
       ...changeInfo,
       hasFolderChanges,
-      hasChanges: changeInfo.hasChanges || hasFolderChanges,
-      isNew,
+      hasPredefinedVariablesChanges,
+      hasChanges: changeInfo.hasChanges || hasFolderChanges || hasPredefinedVariablesChanges,
+      isNew: isNewDashboard(scene.state),
       hasMigratedToV2: !!changeInfo.hasMigratedToV2,
     };
   }
@@ -426,6 +462,9 @@ export class V2DashboardSerializer
     if (this.metadata) {
       this.metadata = {
         ...this.metadata,
+        // Save As create returns a new name; keep serializer metadata in sync so a follow-up
+        // save cannot accidentally PUT the source dashboard.
+        name: result.uid,
         generation: result.version,
       };
     }
@@ -433,6 +472,17 @@ export class V2DashboardSerializer
 
   getK8SMetadata() {
     return this.metadata;
+  }
+
+  setK8SAnnotations(annotations: Record<string, string>) {
+    this.metadata = {
+      ...(this.metadata ?? {
+        name: '',
+        resourceVersion: '',
+        creationTimestamp: '',
+      }),
+      annotations,
+    };
   }
 
   getTrackingInformation(s: DashboardScene): DashboardTrackingInfo | undefined {

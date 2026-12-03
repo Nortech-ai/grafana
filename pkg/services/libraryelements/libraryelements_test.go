@@ -15,7 +15,6 @@ import (
 
 	"github.com/grafana/grafana/pkg/api/response"
 	"github.com/grafana/grafana/pkg/apimachinery/identity"
-	"github.com/grafana/grafana/pkg/bus"
 	"github.com/grafana/grafana/pkg/infra/db"
 	"github.com/grafana/grafana/pkg/infra/log"
 	"github.com/grafana/grafana/pkg/infra/tracing"
@@ -28,21 +27,24 @@ import (
 	"github.com/grafana/grafana/pkg/services/folder"
 	"github.com/grafana/grafana/pkg/services/folder/foldertest"
 	"github.com/grafana/grafana/pkg/services/libraryelements/model"
-	ngstore "github.com/grafana/grafana/pkg/services/ngalert/store"
+	ngprovenance "github.com/grafana/grafana/pkg/services/ngalert/store/provenance"
+	ngrules "github.com/grafana/grafana/pkg/services/ngalert/store/rules"
 	"github.com/grafana/grafana/pkg/services/org"
 	"github.com/grafana/grafana/pkg/services/org/orgimpl"
 	"github.com/grafana/grafana/pkg/services/publicdashboards"
 	"github.com/grafana/grafana/pkg/services/quota/quotatest"
+	"github.com/grafana/grafana/pkg/services/sqlstore"
 	"github.com/grafana/grafana/pkg/services/supportbundles/supportbundlestest"
 	"github.com/grafana/grafana/pkg/services/user"
 	"github.com/grafana/grafana/pkg/services/user/userimpl"
+	"github.com/grafana/grafana/pkg/storage/legacysql"
 	"github.com/grafana/grafana/pkg/tests/testsuite"
 	"github.com/grafana/grafana/pkg/util/testutil"
 	"github.com/grafana/grafana/pkg/web"
 )
 
 const userInDbName = "user_in_db"
-const userInDbAvatar = "/avatar/402d08de060496d6b6874495fe20f5ad"
+const userInDbAvatar = "/avatar/949f63d8d8631e6a689c580bc977d933a0c2d6bec94eef583b09d1da3bd1bbc4"
 
 func TestMain(m *testing.M) {
 	testsuite.Run(m)
@@ -53,17 +55,27 @@ func TestIntegration_DeleteLibraryPanelsInFolder(t *testing.T) {
 
 	scenarioWithPanel(t, "When an admin tries to delete a folder that contains connected library elements, it should fail",
 		func(t *testing.T, sc scenarioContext) {
-			err := sc.service.ConnectElementsToDashboard(sc.reqContext.Req.Context(), sc.reqContext.SignedInUser, []string{sc.initialResult.Result.UID}, 1)
-			require.NoError(t, err)
+			sc.defaultGetDashByLP.Unset()
+			sc.dashboardSvc.On("GetDashboardsByLibraryPanelUID", mock.Anything, mock.Anything, mock.Anything).Return([]*dashboards.DashboardRef{
+				{UID: "connected-dash", ID: 1},
+			}, nil)
 
-			err = sc.service.DeleteLibraryElementsInFolder(sc.reqContext.Req.Context(), sc.reqContext.SignedInUser, sc.folder.UID)
+			err := sc.service.DeleteLibraryElementsInFolder(sc.reqContext.Req.Context(), sc.reqContext.SignedInUser, sc.folder.UID)
 			require.EqualError(t, err, model.ErrFolderHasConnectedLibraryElements.Error())
+		})
+
+	scenarioWithPanel(t, "When ConnectedDashboardsFinder isn't configured, deleting a folder with library elements should fail instead of panicking",
+		func(t *testing.T, sc scenarioContext) {
+			sc.service.ConnectedDashboardsFinder = nil
+
+			err := sc.service.DeleteLibraryElementsInFolder(sc.reqContext.Req.Context(), sc.reqContext.SignedInUser, sc.folder.UID)
+			require.EqualError(t, err, model.ErrConnectedDashboardsFinderNotConfigured.Error())
 		})
 
 	scenarioWithPanel(t, "When an admin tries to delete a folder uid that doesn't exist, it should fail",
 		func(t *testing.T, sc scenarioContext) {
 			sc.service.AccessControl = acimpl.ProvideAccessControl(featuremgmt.WithFeatures())
-			sc.service.AccessControl.RegisterScopeAttributeResolver(dashboards.NewFolderUIDScopeResolver(sc.service.folderService))
+			sc.service.AccessControl.RegisterScopeAttributeResolver(folder.NewFolderUIDScopeResolver(sc.service.folderService))
 			sc.ctx.Req = web.SetURLParams(sc.ctx.Req, map[string]string{":uid": sc.folder.UID + "xxxx"})
 			resp := sc.service.deleteHandler(sc.reqContext)
 			require.Equal(t, http.StatusNotFound, resp.Status())
@@ -94,6 +106,172 @@ func TestIntegration_DeleteLibraryPanelsInFolder(t *testing.T) {
 			require.NotNil(t, result.Result)
 			require.Equal(t, 0, len(result.Result.Elements))
 		})
+
+	scenarioWithPanel(t, "When an admin deletes a folder, the delete query is routed through LegacyDatabaseProvider",
+		func(t *testing.T, sc scenarioContext) {
+			var requestedTables []string
+			spy := &dbSpy{DB: sc.service.SQLStore}
+			sc.service.LegacyDatabaseProvider = func(ctx context.Context) (*legacysql.LegacyDatabaseHelper, error) {
+				return &legacysql.LegacyDatabaseHelper{
+					DB: spy,
+					Table: func(n string) string {
+						requestedTables = append(requestedTables, n) // record, but keep the query on the test DB
+						return n
+					},
+				}, nil
+			}
+
+			err := sc.service.DeleteLibraryElementsInFolder(sc.reqContext.Req.Context(), sc.reqContext.SignedInUser, sc.folder.UID)
+			require.NoError(t, err)
+			require.Contains(t, requestedTables, "library_element")
+			require.True(t, spy.withDbSessionCalled, "select should run on dbHelper.DB, not l.SQLStore directly")
+			require.True(t, spy.withTransactionalDbSessionCalled, "delete should run on dbHelper.DB, not l.SQLStore directly")
+		})
+
+	scenarioWithPanel(t, "the routed delete attaches the requester so a context-dependent provider can resolve the target database",
+		func(t *testing.T, sc scenarioContext) {
+			var gotCtx context.Context
+			sc.service.LegacyDatabaseProvider = func(ctx context.Context) (*legacysql.LegacyDatabaseHelper, error) {
+				gotCtx = ctx
+				return &legacysql.LegacyDatabaseHelper{
+					DB:    sc.service.SQLStore,
+					Table: func(n string) string { return n },
+				}, nil
+			}
+
+			// A bare context, not sc.reqContext.Req.Context(): that one already has the requester
+			// attached by test setup, which would make this pass without the fix under test.
+			err := sc.service.DeleteLibraryElementsInFolder(context.Background(), sc.reqContext.SignedInUser, sc.folder.UID)
+			require.NoError(t, err)
+
+			require.NotNil(t, gotCtx, "provider should have been called")
+			got, err := identity.GetRequester(gotCtx)
+			require.NoError(t, err, "requester should be attached to ctx, not just passed as an argument")
+			require.Same(t, sc.reqContext.SignedInUser, got)
+		})
+
+	scenarioWithPanel(t, "the routed delete does not reuse an ambient session from a different db.DB",
+		func(t *testing.T, sc scenarioContext) {
+			// sqlstore.startSessionOrUseExisting reuses whatever session is already on ctx
+			// regardless of which db.DB created it, so a routed delete must force a fresh session
+			// or it could silently run on the wrong connection.
+			spy := &dbSpy{DB: sc.service.SQLStore}
+			sc.service.LegacyDatabaseProvider = func(ctx context.Context) (*legacysql.LegacyDatabaseHelper, error) {
+				return &legacysql.LegacyDatabaseHelper{
+					DB:    spy,
+					Table: func(n string) string { return n },
+				}, nil
+			}
+
+			var ambientSess *db.Session
+			err := sc.service.SQLStore.InTransaction(sc.reqContext.Req.Context(), func(ctx context.Context) error {
+				if err := sc.service.SQLStore.WithDbSession(ctx, func(sess *db.Session) error {
+					ambientSess = sess
+					return nil
+				}); err != nil {
+					return err
+				}
+				return sc.service.DeleteLibraryElementsInFolder(ctx, sc.reqContext.SignedInUser, sc.folder.UID)
+			})
+			require.NoError(t, err)
+
+			require.NotNil(t, ambientSess)
+			require.NotNil(t, spy.lastSession)
+			require.NotSame(t, ambientSess, spy.lastSession, "routed delete should not reuse the ambient session from a different db.DB")
+		})
+
+	scenarioWithPanel(t, "the default delete (no routed database) joins the caller's ambient transaction",
+		func(t *testing.T, sc scenarioContext) {
+			// Without a configured provider, the delete must keep participating in the caller's
+			// transaction: if the caller later rolls back, the delete must roll back with it too.
+			spy := &dbSpy{DB: sc.service.SQLStore}
+			sc.service.SQLStore = spy
+
+			var ambientSess *db.Session
+			err := spy.InTransaction(sc.reqContext.Req.Context(), func(ctx context.Context) error {
+				if err := spy.WithDbSession(ctx, func(sess *db.Session) error {
+					ambientSess = sess
+					return nil
+				}); err != nil {
+					return err
+				}
+				spy.lastSession = nil // setup call above also recorded a session; reset it first
+				return sc.service.DeleteLibraryElementsInFolder(ctx, sc.reqContext.SignedInUser, sc.folder.UID)
+			})
+			require.NoError(t, err)
+
+			require.NotNil(t, ambientSess)
+			require.NotNil(t, spy.lastSession, "the target call itself must have used a session")
+			require.Same(t, ambientSess, spy.lastSession, "default delete should join the caller's ambient transaction")
+		})
+}
+
+func TestIntegration_DeleteLibraryElementsInFolderUnchecked(t *testing.T) {
+	testutil.SkipIntegrationTestInShortMode(t)
+
+	scenarioWithPanel(t, "refuses to run without the unchecked-delete marker, and runs once it's set",
+		func(t *testing.T, sc scenarioContext) {
+			orgID := sc.reqContext.GetOrgID()
+
+			err := sc.service.DeleteLibraryElementsInFolderUnchecked(context.Background(), orgID, sc.reqContext.SignedInUser, sc.folder.UID)
+			require.ErrorIs(t, err, folder.ErrUncheckedDeleteNotAuthorized)
+
+			ctx := folder.WithUncheckedDeleteAuthorized(context.Background(), orgID, sc.reqContext.SignedInUser, []string{sc.folder.UID}, true)
+			err = sc.service.DeleteLibraryElementsInFolderUnchecked(ctx, orgID, sc.reqContext.SignedInUser, sc.folder.UID)
+			require.NoError(t, err)
+
+			resp := sc.service.getAllHandler(sc.reqContext)
+			require.Equal(t, 200, resp.Status())
+			var result libraryElementsSearch
+			require.NoError(t, json.Unmarshal(resp.Body(), &result))
+			require.Equal(t, 0, len(result.Result.Elements))
+		})
+
+	scenarioWithPanel(t, "once marked, deletes elements without consulting AccessControl",
+		func(t *testing.T, sc scenarioContext) {
+			// noPermsUser, not sc.reqContext.SignedInUser, since the latter carries a wildcard that would mask a reintroduced permission check.
+			sc.service.AccessControl = acmock.New()
+			noPermsUser := &user.SignedInUser{OrgID: sc.user.OrgID}
+
+			ctx := folder.WithUncheckedDeleteAuthorized(sc.reqContext.Req.Context(), noPermsUser.OrgID, noPermsUser, []string{sc.folder.UID}, true)
+			err := sc.service.DeleteLibraryElementsInFolderUnchecked(ctx, noPermsUser.OrgID, noPermsUser, sc.folder.UID)
+			require.NoError(t, err)
+
+			var count int64
+			err = sc.sqlStore.WithDbSession(sc.reqContext.Req.Context(), func(session *db.Session) error {
+				_, err := session.SQL("SELECT COUNT(*) FROM library_element WHERE folder_uid=?", sc.folder.UID).Get(&count)
+				return err
+			})
+			require.NoError(t, err)
+			require.Equal(t, int64(0), count)
+		})
+}
+
+// dbSpy wraps a db.DB and records whether WithDbSession/WithTransactionalDbSession were called on
+// it, so a test can prove a query went through this specific connection rather than l.SQLStore.
+type dbSpy struct {
+	db.DB
+	withDbSessionCalled              bool
+	withTransactionalDbSessionCalled bool
+	// lastSession is the session actually used, so a test can prove it isn't the same session
+	// object as an ambient one from a different db.DB (which withoutAmbientSession forces).
+	lastSession *db.Session
+}
+
+func (s *dbSpy) WithDbSession(ctx context.Context, callback sqlstore.DBTransactionFunc) error {
+	s.withDbSessionCalled = true
+	return s.DB.WithDbSession(ctx, func(sess *db.Session) error {
+		s.lastSession = sess
+		return callback(sess)
+	})
+}
+
+func (s *dbSpy) WithTransactionalDbSession(ctx context.Context, callback sqlstore.DBTransactionFunc) error {
+	s.withTransactionalDbSessionCalled = true
+	return s.DB.WithTransactionalDbSession(ctx, func(sess *db.Session) error {
+		s.lastSession = sess
+		return callback(sess)
+	})
 }
 
 func TestIntegration_GetLibraryPanelConnections(t *testing.T) {
@@ -101,18 +279,11 @@ func TestIntegration_GetLibraryPanelConnections(t *testing.T) {
 
 	scenarioWithPanel(t, "When an admin tries to get connections of library panel, it should succeed and return correct result",
 		func(t *testing.T, sc scenarioContext) {
-			err := sc.service.ConnectElementsToDashboard(sc.reqContext.Req.Context(), sc.reqContext.SignedInUser, []string{sc.initialResult.Result.UID}, 1)
-			require.NoError(t, err)
-
-			// add a connection where the dashboard doesn't exist. Shouldn't be returned in the list
-			err = sc.service.ConnectElementsToDashboard(sc.reqContext.Req.Context(), sc.reqContext.SignedInUser, []string{sc.initialResult.Result.UID}, 99999999)
-			require.NoError(t, err)
-
 			var expected = func(res model.LibraryElementConnectionsResponse) model.LibraryElementConnectionsResponse {
 				return model.LibraryElementConnectionsResponse{
 					Result: []model.LibraryElementConnectionDTO{
 						{
-							ID:           sc.initialResult.Result.ID,
+							ID:           res.Result[0].ID, // nolint:staticcheck
 							Kind:         sc.initialResult.Result.Kind,
 							ElementID:    1,
 							ConnectionID: 1,
@@ -127,6 +298,7 @@ func TestIntegration_GetLibraryPanelConnections(t *testing.T) {
 				}
 			}
 
+			sc.defaultGetDashByLP.Unset()
 			sc.dashboardSvc.On("GetDashboardsByLibraryPanelUID", mock.Anything, mock.Anything, mock.Anything).Return([]*dashboards.DashboardRef{
 				{
 					ID:  1,
@@ -141,33 +313,6 @@ func TestIntegration_GetLibraryPanelConnections(t *testing.T) {
 			if diff := cmp.Diff(expected(result), result, getCompareOptions()...); diff != "" {
 				t.Fatalf("Result mismatch (-want +got):\n%s", diff)
 			}
-		})
-
-	scenarioWithPanel(t, "When an admin tries to create a connection with an element that exists, but the original folder does not, it should still succeed",
-		func(t *testing.T, sc scenarioContext) {
-			b, err := json.Marshal(map[string]string{"test": "test"})
-			require.NoError(t, err)
-			newFolder := createFolder(t, sc, "NewFolder", sc.folderSvc)
-			sc.reqContext.Permissions[sc.reqContext.OrgID][dashboards.ActionFoldersRead] = []string{dashboards.ScopeFoldersAll}
-			sc.reqContext.Permissions[sc.reqContext.OrgID][dashboards.ActionFoldersDelete] = []string{dashboards.ScopeFoldersAll}
-			_, err = sc.service.CreateElement(sc.reqContext.Req.Context(), sc.reqContext.SignedInUser, model.CreateLibraryElementCommand{
-				FolderID:  newFolder.ID, // nolint:staticcheck
-				FolderUID: &newFolder.UID,
-				Name:      "Testing Library Panel With Deleted Folder",
-				Kind:      1,
-				Model:     b,
-				UID:       "panel-with-deleted-folder",
-			})
-			require.NoError(t, err)
-			err = sc.service.folderService.Delete(sc.reqContext.Req.Context(), &folder.DeleteFolderCommand{
-				UID:          newFolder.UID,
-				OrgID:        sc.reqContext.OrgID,
-				SignedInUser: sc.reqContext.SignedInUser,
-			})
-			require.NoError(t, err)
-
-			err = sc.service.ConnectElementsToDashboard(sc.reqContext.Req.Context(), sc.reqContext.SignedInUser, []string{sc.initialResult.Result.UID}, 1)
-			require.NoError(t, err)
 		})
 }
 
@@ -232,16 +377,17 @@ func getCreateCommandWithModel(folderID int64, folderUID, name string, kind mode
 }
 
 type scenarioContext struct {
-	ctx           *web.Context
-	service       *LibraryElementService
-	reqContext    *contextmodel.ReqContext
-	user          user.SignedInUser
-	folder        *folder.Folder
-	initialResult libraryElementResult
-	sqlStore      db.DB
-	log           log.Logger
-	folderSvc     *foldertest.FakeService
-	dashboardSvc  *dashboards.FakeDashboardService
+	ctx                *web.Context
+	service            *LibraryElementService
+	reqContext         *contextmodel.ReqContext
+	user               user.SignedInUser
+	folder             *folder.Folder
+	initialResult      libraryElementResult
+	sqlStore           db.DB
+	log                log.Logger
+	folderSvc          *foldertest.FakeService
+	dashboardSvc       *dashboards.FakeDashboardService
+	defaultGetDashByLP *mock.Call
 }
 
 func createFolder(t *testing.T, sc scenarioContext, title string, folderSvc *foldertest.FakeService) *folder.Folder {
@@ -255,9 +401,9 @@ func createFolder(t *testing.T, sc scenarioContext, title string, folderSvc *fol
 	folderSvc.ExpectedFolders = append(folderSvc.ExpectedFolders, f)
 
 	// Set user permissions on the newly created folder so that they can interact with library elements stored in it
-	sc.reqContext.Permissions[sc.user.OrgID][dashboards.ActionFoldersWrite] = append(sc.reqContext.Permissions[sc.user.OrgID][dashboards.ActionFoldersWrite], dashboards.ScopeFoldersProvider.GetResourceScopeUID(f.UID))
-	sc.reqContext.Permissions[sc.user.OrgID][dashboards.ActionFoldersRead] = append(sc.reqContext.Permissions[sc.user.OrgID][dashboards.ActionFoldersRead], dashboards.ScopeFoldersProvider.GetResourceScopeUID(f.UID))
-	sc.reqContext.Permissions[sc.user.OrgID][dashboards.ActionDashboardsCreate] = append(sc.reqContext.Permissions[sc.user.OrgID][dashboards.ActionDashboardsCreate], dashboards.ScopeFoldersProvider.GetResourceScopeUID(f.UID))
+	sc.reqContext.Permissions[sc.user.OrgID][folder.ActionFoldersWrite] = append(sc.reqContext.Permissions[sc.user.OrgID][folder.ActionFoldersWrite], folder.ScopeFoldersProvider.GetResourceScopeUID(f.UID))
+	sc.reqContext.Permissions[sc.user.OrgID][folder.ActionFoldersRead] = append(sc.reqContext.Permissions[sc.user.OrgID][folder.ActionFoldersRead], folder.ScopeFoldersProvider.GetResourceScopeUID(f.UID))
+	sc.reqContext.Permissions[sc.user.OrgID][dashboards.ActionDashboardsCreate] = append(sc.reqContext.Permissions[sc.user.OrgID][dashboards.ActionDashboardsCreate], folder.ScopeFoldersProvider.GetResourceScopeUID(f.UID))
 
 	return f
 }
@@ -308,16 +454,17 @@ func setupTestScenario(t *testing.T) scenarioContext {
 		OrgID:      orgID,
 		OrgRole:    role,
 		LastSeenAt: time.Now(),
+		IDToken:    "test-id-token",
 		// Allow user to create folders and library elements
 		Permissions: map[int64]map[string][]string{
 			1: {
-				dashboards.ActionFoldersCreate: {dashboards.ScopeFoldersAll},
-				dashboards.ActionFoldersWrite:  {dashboards.ScopeFoldersAll},
-				dashboards.ActionFoldersRead:   {dashboards.ScopeFoldersAll},
-				ActionLibraryPanelsCreate:      {dashboards.ScopeFoldersAll},
-				ActionLibraryPanelsRead:        {ScopeLibraryPanelsAll},
-				ActionLibraryPanelsWrite:       {ScopeLibraryPanelsAll},
-				ActionLibraryPanelsDelete:      {ScopeLibraryPanelsAll},
+				folder.ActionFoldersCreate: {folder.ScopeFoldersAll},
+				folder.ActionFoldersWrite:  {folder.ScopeFoldersAll},
+				folder.ActionFoldersRead:   {folder.ScopeFoldersAll},
+				ActionLibraryPanelsCreate:  {folder.ScopeFoldersAll},
+				ActionLibraryPanelsRead:    {ScopeLibraryPanelsAll},
+				ActionLibraryPanelsWrite:   {ScopeLibraryPanelsAll},
+				ActionLibraryPanelsDelete:  {ScopeLibraryPanelsAll},
 			},
 		},
 	}
@@ -332,7 +479,7 @@ func setupTestScenario(t *testing.T) scenarioContext {
 
 	features := featuremgmt.WithFeatures()
 	tracer := tracing.InitializeTracerForTest()
-	sqlStore, cfg := db.InitTestDBWithCfg(t)
+	sqlStore, cfg := db.InitTestDBWithCfg(t) //nolint:staticcheck // legacy shared-DB test setup; migrate to NewTestStore
 	t.Cleanup(db.CleanupTestDB)
 	quotaService := quotatest.New(false, nil)
 	ac := acimpl.ProvideAccessControl(features)
@@ -343,7 +490,7 @@ func setupTestScenario(t *testing.T) scenarioContext {
 
 	folderSvc := foldertest.NewFakeService()
 	f := &folder.Folder{
-		ID:    1,
+		ID:    1, //nolint:staticcheck // Exercise legacy field compatibility.
 		OrgID: 1,
 		UID:   "uid_for_ScenarioFolder",
 		Title: "ScenarioFolder",
@@ -353,18 +500,21 @@ func setupTestScenario(t *testing.T) scenarioContext {
 
 	dashService := dashboards.NewFakeDashboardService(t)
 
-	alertStore, err := ngstore.ProvideDBStore(cfg, features, sqlStore, &foldertest.FakeService{}, &dashboards.FakeDashboardService{}, ac, bus.ProvideBus(tracing.InitializeTracerForTest()))
+	provenanceStore := ngprovenance.ProvideProvenanceStore(features, sqlStore)
+	alertStore, err := ngrules.ProvideRuleStore(cfg, features, sqlStore, &foldertest.FakeService{}, ac, provenanceStore)
 	require.NoError(t, err)
 	err = folderSvc.RegisterService(alertStore)
 	require.NoError(t, err)
 	service := LibraryElementService{
-		Cfg:               cfg,
-		features:          featuremgmt.WithFeatures(),
-		SQLStore:          sqlStore,
-		folderService:     folderSvc,
-		dashboardsService: dashService,
-		AccessControl:     ac,
-		log:               log.NewNopLogger(),
+		Cfg:                       cfg,
+		features:                  featuremgmt.WithFeatures(),
+		SQLStore:                  sqlStore,
+		folderService:             folderSvc,
+		dashboardsService:         dashService,
+		ConnectedDashboardsFinder: dashService,
+		AccessControl:             ac,
+		log:                       log.NewNopLogger(),
+		treeCache:                 newFolderTreeCache(folderSvc, false),
 	}
 
 	service.AccessControl.RegisterScopeAttributeResolver(LibraryPanelUIDScopeResolver(&service, folderSvc))
@@ -377,15 +527,17 @@ func setupTestScenario(t *testing.T) scenarioContext {
 		Name:  "User In DB",
 		Login: userInDbName,
 	}
-	orgSvc, err := orgimpl.ProvideService(sqlStore, cfg, quotaService)
+	orgSvc, err := orgimpl.ProvideService(legacysql.NewDatabaseProvider(sqlStore), cfg, quotaService)
 	require.NoError(t, err)
 	usrSvc, err := userimpl.ProvideService(
-		sqlStore, orgSvc, cfg, nil, nil, tracer,
-		quotaService, supportbundlestest.NewFakeBundleService(),
+		legacysql.NewDatabaseProvider(sqlStore), orgSvc, cfg, nil, nil, tracer,
+		quotaService, supportbundlestest.NewFakeBundleService(), nil,
 	)
 	require.NoError(t, err)
 	_, err = usrSvc.Create(context.Background(), &cmd)
 	require.NoError(t, err)
+
+	defaultGetDashByLP := dashService.On("GetDashboardsByLibraryPanelUID", mock.Anything, mock.Anything, mock.Anything).Maybe().Return([]*dashboards.DashboardRef{}, nil)
 
 	sc := scenarioContext{
 		user:     usr,
@@ -396,8 +548,9 @@ func setupTestScenario(t *testing.T) scenarioContext {
 			Context:      &webCtx,
 			SignedInUser: &usr,
 		},
-		folderSvc:    folderSvc,
-		dashboardSvc: dashService,
+		folderSvc:          folderSvc,
+		dashboardSvc:       dashService,
+		defaultGetDashByLP: defaultGetDashByLP,
 	}
 
 	sc.folder = createFolder(t, sc, "ScenarioFolder", folderSvc)

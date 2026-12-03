@@ -1,5 +1,6 @@
 import { contextSrv } from 'app/core/services/context_srv';
-import { RulerRuleDTO } from 'app/types/unified-alerting-dto';
+import { AccessControlAction } from 'app/types/accessControl';
+import { type RulerRuleDTO } from 'app/types/unified-alerting-dto';
 
 import { featureDiscoveryApi } from '../api/featureDiscoveryApi';
 import { getRulesPermissions } from '../utils/access-control';
@@ -27,7 +28,7 @@ export function useIsRuleEditable(rulesSourceName: string, rule?: RulerRuleDTO):
   const folderUID = rule && rulerRuleType.grafana.rule(rule) ? rule.grafana_alert.namespace_uid : undefined;
 
   const rulePermission = getRulesPermissions(rulesSourceName);
-  const { folder, loading } = useFolder(folderUID);
+  const { folder, loading, error: folderError } = useFolder(folderUID);
 
   // handle discovery and data source errors
   if (error) {
@@ -55,17 +56,25 @@ export function useIsRuleEditable(rulesSourceName: string, rule?: RulerRuleDTO):
     }
 
     if (!folder) {
-      // Loading or invalid folder UID
+      // The folder request only starts once the rule is known, so for a render the folder is neither
+      // loaded nor loading. Until the request fails, the answer is still pending, not "not editable".
       return {
         isRulerAvailable: true,
         isEditable: false,
         isRemovable: false,
-        loading,
+        loading: !folderError,
       };
     }
 
-    const canEditGrafanaRules = contextSrv.hasPermissionInMetadata(rulePermission.update, folder);
-    const canRemoveGrafanaRules = contextSrv.hasPermissionInMetadata(rulePermission.delete, folder);
+    // The backend requires alert.rules:read and folders:read as prerequisites for any
+    // write operation (POST /api/ruler/grafana/api/v1/rules/{Namespace}).
+    // Mirror that compound requirement here so the edit form is blocked before Save.
+    const canReadGrafanaRules = contextSrv.hasPermissionInMetadata(rulePermission.read, folder);
+    const canReadFolder = contextSrv.hasPermissionInMetadata(AccessControlAction.FoldersRead, folder);
+    const canEditGrafanaRules =
+      canReadGrafanaRules && canReadFolder && contextSrv.hasPermissionInMetadata(rulePermission.update, folder);
+    const canRemoveGrafanaRules =
+      canReadGrafanaRules && canReadFolder && contextSrv.hasPermissionInMetadata(rulePermission.delete, folder);
 
     return {
       isRulerAvailable: true,

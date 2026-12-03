@@ -1,10 +1,10 @@
 import { useState } from 'react';
 
-import { IconName } from '@grafana/data';
+import { type IconName } from '@grafana/data';
+import { selectors } from '@grafana/e2e-selectors';
 import { Trans, t } from '@grafana/i18n';
 import { reportInteraction, config } from '@grafana/runtime';
-import { Dropdown, Menu, MenuGroup, ButtonGroup, Button } from '@grafana/ui';
-import { copyStringToClipboard } from 'app/core/utils/explore';
+import { Dropdown, Menu, MenuGroup, ButtonGroup, Button, copyTextToClipboard } from '@grafana/ui';
 import { createAndCopyShortLink } from 'app/core/utils/shortLinks';
 import { useSelector } from 'app/types/store';
 
@@ -43,11 +43,11 @@ export function ShortLinkButtonMenu({ hideText }: { hideText: boolean }) {
       createAndCopyShortLink(url || global.location.href);
       reportInteraction('grafana_explore_shortened_link_clicked', { isAbsoluteTime: absTime });
     } else {
-      copyStringToClipboard(
+      copyTextToClipboard(
         url !== undefined
           ? `${window.location.protocol}//${window.location.host}${config.appSubUrl}${url}`
           : global.location.href
-      );
+      ).catch(console.error);
       reportInteraction('grafana_explore_copy_link_clicked', { isAbsoluteTime: absTime });
     }
   };
@@ -139,6 +139,7 @@ export function ShortLinkButtonMenu({ hideText }: { hideText: boolean }) {
           const url = lastSelected.getUrl();
           onCopyLink(lastSelected.shorten, lastSelected.absTime, url);
         }}
+        data-testid={selectors.pages.Explore.toolbar.share}
         aria-label={t('explore.toolbar.copy-shortened-link', 'Copy shortened URL')}
       >
         {!hideText && <Trans i18nKey="explore.toolbar.copy-shortened-link-label">Share</Trans>}
@@ -147,6 +148,7 @@ export function ShortLinkButtonMenu({ hideText }: { hideText: boolean }) {
         <Button
           variant={'secondary'}
           icon={isOpen ? 'angle-up' : 'angle-down'}
+          data-testid={selectors.pages.Explore.toolbar.copyLink}
           aria-label={t('explore.toolbar.copy-shortened-link-menu', 'Open copy link options')}
         />
       </Dropdown>

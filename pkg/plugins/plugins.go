@@ -14,20 +14,18 @@ import (
 
 	"github.com/grafana/grafana-plugin-sdk-go/backend"
 
+	v3 "github.com/grafana/grafana-app-sdk/plugin/client/v3"
+	"github.com/grafana/grafana/pkg/apimachinery/identity"
 	"github.com/grafana/grafana/pkg/plugins/auth"
 	"github.com/grafana/grafana/pkg/plugins/backendplugin"
-	"github.com/grafana/grafana/pkg/plugins/backendplugin/pluginextensionv2"
 	"github.com/grafana/grafana/pkg/plugins/log"
-	"github.com/grafana/grafana/pkg/services/org"
-	"github.com/grafana/grafana/pkg/util"
 )
 
 var (
-	ErrFileNotExist              = errors.New("file does not exist")
+	ErrFileNotExist              = fs.ErrNotExist
 	ErrPluginFileRead            = errors.New("file could not be read")
 	ErrUninstallInvalidPluginDir = errors.New("cannot recognize as plugin folder")
 	ErrInvalidPluginJSON         = errors.New("did not find valid type or id properties in plugin.json")
-	ErrUnsupportedAlias          = errors.New("can not set alias in plugin.json")
 )
 
 type Plugin struct {
@@ -50,16 +48,16 @@ type Plugin struct {
 	Error         *Error
 
 	// SystemJS fields
-	Module  string
-	BaseURL string
+	Module          string
+	BaseURL         string
+	LoadingStrategy LoadingStrategy
 
 	Angular AngularMeta
 
 	ExternalService *auth.ExternalService
 
-	Renderer pluginextensionv2.RendererPlugin
-	client   backendplugin.Plugin
-	log      log.Logger
+	client backendplugin.Plugin
+	log    log.Logger
 
 	SkipHostEnvVars bool
 
@@ -69,13 +67,14 @@ type Plugin struct {
 }
 
 var (
-	_ = backend.CollectMetricsHandler(&Plugin{})
-	_ = backend.CheckHealthHandler(&Plugin{})
-	_ = backend.QueryDataHandler(&Plugin{})
-	_ = backend.CallResourceHandler(&Plugin{})
-	_ = backend.StreamHandler(&Plugin{})
-	_ = backend.AdmissionHandler(&Plugin{})
-	_ = backend.ConversionHandler(&Plugin{})
+	_ backend.CollectMetricsHandler   = (*Plugin)(nil)
+	_ backend.CheckHealthHandler      = (*Plugin)(nil)
+	_ backend.QueryDataHandler        = (*Plugin)(nil)
+	_ backend.QueryChunkedDataHandler = (*Plugin)(nil)
+	_ backend.CallResourceHandler     = (*Plugin)(nil)
+	_ backend.StreamHandler           = (*Plugin)(nil)
+	_ backend.AdmissionHandler        = (*Plugin)(nil)
+	_ backend.ConversionHandler       = (*Plugin)(nil)
 )
 
 type AngularMeta struct {
@@ -187,11 +186,11 @@ func ReadPluginJSON(reader io.Reader) (JSONData, error) {
 
 	for _, include := range plugin.Includes {
 		if include.Role == "" {
-			include.Role = org.RoleViewer
+			include.Role = identity.RoleViewer
 		}
 
 		// Default to app access for app plugins
-		if plugin.Type == TypeApp && include.Role == org.RoleViewer && include.Action == "" {
+		if plugin.Type == TypeApp && include.Role == identity.RoleViewer && include.Action == "" {
 			include.Action = ActionAppAccess
 		}
 	}
@@ -220,17 +219,17 @@ func (d JSONData) DashboardIncludes() []*Includes {
 // Route describes a plugin route that is defined in
 // the plugin.json file for a plugin.
 type Route struct {
-	Path         string          `json:"path"`
-	Method       string          `json:"method"`
-	ReqRole      org.RoleType    `json:"reqRole"`
-	ReqAction    string          `json:"reqAction"`
-	URL          string          `json:"url"`
-	URLParams    []URLParam      `json:"urlParams"`
-	Headers      []Header        `json:"headers"`
-	AuthType     string          `json:"authType"`
-	TokenAuth    *JWTTokenAuth   `json:"tokenAuth"`
-	JwtTokenAuth *JWTTokenAuth   `json:"jwtTokenAuth"`
-	Body         json.RawMessage `json:"body"`
+	Path         string            `json:"path"`
+	Method       string            `json:"method"`
+	ReqRole      identity.RoleType `json:"reqRole"`
+	ReqAction    string            `json:"reqAction"`
+	URL          string            `json:"url"`
+	URLParams    []URLParam        `json:"urlParams"`
+	Headers      []Header          `json:"headers"`
+	AuthType     string            `json:"authType"`
+	TokenAuth    *JWTTokenAuth     `json:"tokenAuth"`
+	JwtTokenAuth *JWTTokenAuth     `json:"jwtTokenAuth"`
+	Body         json.RawMessage   `json:"body"`
 }
 
 // Header describes an HTTP header that is forwarded with
@@ -338,6 +337,14 @@ func (p *Plugin) QueryData(ctx context.Context, req *backend.QueryDataRequest) (
 	return pluginClient.QueryData(ctx, req)
 }
 
+func (p *Plugin) QueryChunkedData(ctx context.Context, req *backend.QueryChunkedDataRequest, w backend.ChunkedDataWriter) error {
+	pluginClient, ok := p.Client()
+	if !ok {
+		return ErrPluginUnavailable
+	}
+	return pluginClient.QueryChunkedData(ctx, req, w)
+}
+
 func (p *Plugin) CallResource(ctx context.Context, req *backend.CallResourceRequest, sender backend.CallResourceResponseSender) error {
 	pluginClient, ok := p.Client()
 	if !ok {
@@ -414,7 +421,7 @@ func (p *Plugin) ConvertObjects(ctx context.Context, req *backend.ConversionRequ
 }
 
 func (p *Plugin) File(name string) (fs.File, error) {
-	cleanPath, err := util.CleanRelativePath(name)
+	cleanPath, err := CleanRelativePath(name)
 	if err != nil {
 		// CleanRelativePath should clean and make the path relative so this is not expected to fail
 		return nil, err
@@ -443,6 +450,14 @@ func (p *Plugin) Client() (PluginClient, bool) {
 	return nil, false
 }
 
+func (p *Plugin) ClientV3(ctx context.Context) (v3.Client, bool) {
+	client, ok := p.client.(backendplugin.PluginV3)
+	if !ok {
+		return nil, false
+	}
+	return client.ClientV3(ctx)
+}
+
 func (p *Plugin) ExecutablePath() string {
 	if p.IsRenderer() {
 		return p.executablePath("plugin_start")
@@ -464,6 +479,7 @@ func (p *Plugin) executablePath(f string) string {
 
 type PluginClient interface {
 	backend.QueryDataHandler
+	backend.QueryChunkedDataHandler
 	backend.CollectMetricsHandler
 	backend.CheckHealthHandler
 	backend.CallResourceHandler

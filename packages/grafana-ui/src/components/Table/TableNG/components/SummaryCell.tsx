@@ -1,17 +1,18 @@
 import { css } from '@emotion/css';
 import clsx from 'clsx';
-import { ReactNode, useMemo } from 'react';
+import { type ReactNode, useMemo } from 'react';
 
-import { GrafanaTheme2, Field, fieldReducers, ReducerID } from '@grafana/data';
+import { type GrafanaTheme2, type Field, fieldReducers, ReducerID } from '@grafana/data';
 import { selectors } from '@grafana/e2e-selectors';
 import { t } from '@grafana/i18n';
-import { TableFooterOptions } from '@grafana/schema';
+import { type TableFooterOptions } from '@grafana/schema';
 
 import { useStyles2, useTheme2 } from '../../../../themes/ThemeContext';
+import { OVERFLOW_CELL_CLASS } from '../constants';
 import { useReducerEntries } from '../hooks';
-import { getDefaultCellStyles } from '../styles';
-import { TableRow } from '../types';
-import { getDisplayName, getJustifyContent, TextAlign } from '../utils';
+import { getDefaultCellStyles, getJustifyContent, type TextAlign } from '../styles';
+import { type TableRow } from '../types';
+import { getDisplayName } from '../utils';
 
 interface SummaryCellProps {
   rows: TableRow[];
@@ -44,11 +45,12 @@ export const SummaryCell = ({
   const defaultFooterCellStyles = getDefaultCellStyles(theme, {
     textAlign: 'left', // alignment is set in footerItem
     shouldOverflow: true,
+    hoverOverflow: true,
     textWrap: false,
   });
   const displayName = getDisplayName(field);
   const reducerResultsEntries = useReducerEntries(field, rows, displayName, colIdx);
-  const cellClass = clsx(styles.footerCell, defaultFooterCellStyles);
+  const cellClass = clsx(styles.footerCell, defaultFooterCellStyles, OVERFLOW_CELL_CLASS);
   const firstFooterReducers = useMemo(() => {
     for (const footer of footers) {
       if (footer?.reducers?.length ?? 0 > 0) {
@@ -113,7 +115,7 @@ export const SummaryCell = ({
   );
 };
 
-export const getStyles = (theme: GrafanaTheme2, textAlign: TextAlign, hideLabel: boolean) => ({
+const getStyles = (theme: GrafanaTheme2, textAlign: TextAlign, hideLabel: boolean) => ({
   footerCell: css({
     flexDirection: 'column',
     minHeight: '100%',

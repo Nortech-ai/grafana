@@ -1,12 +1,12 @@
 import { css } from '@emotion/css';
-import { PropsWithChildren, ReactNode } from 'react';
+import { type PropsWithChildren, type ReactNode } from 'react';
 import { useToggle } from 'react-use';
 
-import { GrafanaTheme2 } from '@grafana/data';
+import { type GrafanaTheme2 } from '@grafana/data';
 import { Trans, t } from '@grafana/i18n';
 import { Button, IconButton, LinkButton, Stack, Text, Toggletip, useStyles2 } from '@grafana/ui';
-import { GrafanaRulesSourceSymbol, RulesSourceIdentifier } from 'app/types/unified-alerting';
-import { RulesSourceApplication } from 'app/types/unified-alerting-dto';
+import { GrafanaRulesSourceSymbol, type RulesSourceIdentifier } from 'app/types/unified-alerting';
+import { type RulesSourceApplication } from 'app/types/unified-alerting-dto';
 
 import { Spacer } from '../../components/Spacer';
 import { WithReturnButton } from '../../components/WithReturnButton';
@@ -23,6 +23,9 @@ export interface DataSourceSectionProps extends PropsWithChildren {
   isLoading?: boolean;
   description?: ReactNode;
   error?: unknown;
+  /** Extra content for the right hand side of the header row, before the "Configure" link. */
+  actions?: ReactNode;
+  collapsible?: boolean;
 }
 
 export const DataSourceSection = ({
@@ -34,8 +37,11 @@ export const DataSourceSection = ({
   error,
   isLoading = false,
   description = null,
+  actions = null,
+  collapsible = true,
 }: DataSourceSectionProps) => {
-  const [isCollapsed, toggleCollapsed] = useToggle(false);
+  const [collapsed, toggleCollapsed] = useToggle(false);
+  const isCollapsed = collapsible && collapsed;
   const styles = useStyles2((theme) => getStyles(theme, isCollapsed));
 
   const configureLink = (() => {
@@ -57,12 +63,14 @@ export const DataSourceSection = ({
           <div className={styles.dataSourceSectionTitle}>
             {loader ?? (
               <Stack alignItems="center">
-                <IconButton
-                  name={isCollapsed ? 'angle-right' : 'angle-down'}
-                  onClick={toggleCollapsed}
-                  aria-label={t('common.collapse', 'Collapse')}
-                  disabled={Boolean(error)}
-                />
+                {collapsible && (
+                  <IconButton
+                    name={isCollapsed ? 'angle-right' : 'angle-down'}
+                    onClick={toggleCollapsed}
+                    aria-label={t('common.collapse', 'Collapse')}
+                    disabled={Boolean(error)}
+                  />
+                )}
                 {application && <DataSourceIcon application={application} />}
 
                 <Text variant="body" weight="bold" element="h2" id={`datasource-${String(uid)}-heading`}>
@@ -75,6 +83,8 @@ export const DataSourceSection = ({
                 )}
 
                 <Spacer />
+
+                {actions}
 
                 {Boolean(error) && (
                   <Toggletip
@@ -114,5 +124,6 @@ const getStyles = (theme: GrafanaTheme2, isCollapsed = false) => ({
   dataSourceSectionTitle: css({
     background: theme.colors.background.secondary,
     padding: theme.spacing(1, 1.5),
+    borderRadius: theme.shape.radius.default,
   }),
 });

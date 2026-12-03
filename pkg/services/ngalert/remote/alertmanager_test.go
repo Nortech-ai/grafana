@@ -2,7 +2,6 @@ package remote
 
 import (
 	"context"
-	"crypto/md5"
 	"embed"
 	"encoding/base64"
 	"encoding/json"
@@ -21,11 +20,15 @@ import (
 	"github.com/go-openapi/strfmt"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/grafana/alerting/http/v0mimir"
+	"github.com/grafana/alerting/utils/hash"
 	amv2 "github.com/prometheus/alertmanager/api/v2/models"
 	"github.com/prometheus/alertmanager/config"
+	"github.com/prometheus/alertmanager/config/common"
 	"github.com/prometheus/alertmanager/pkg/labels"
 	"github.com/prometheus/client_golang/prometheus"
 	common_config "github.com/prometheus/common/config"
+	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v3"
 
@@ -37,13 +40,17 @@ import (
 	"github.com/grafana/grafana/pkg/infra/db"
 	"github.com/grafana/grafana/pkg/infra/log"
 	"github.com/grafana/grafana/pkg/infra/tracing"
+	"github.com/grafana/grafana/pkg/services/featuremgmt"
+	policy_exports "github.com/grafana/grafana/pkg/services/ngalert/api/test-data/policy-exports"
 	apimodels "github.com/grafana/grafana/pkg/services/ngalert/api/tooling/definitions"
 	"github.com/grafana/grafana/pkg/services/ngalert/metrics"
 	ngmodels "github.com/grafana/grafana/pkg/services/ngalert/models"
 	"github.com/grafana/grafana/pkg/services/ngalert/notifier"
+	"github.com/grafana/grafana/pkg/services/ngalert/notifier/legacy_storage"
+	v1 "github.com/grafana/grafana/pkg/services/ngalert/notifier/legacy_storage/v1"
+	v1store "github.com/grafana/grafana/pkg/services/ngalert/notifier/legacy_storage/v1/store"
 	"github.com/grafana/grafana/pkg/services/ngalert/remote/client"
 	ngfakes "github.com/grafana/grafana/pkg/services/ngalert/tests/fakes"
-	"github.com/grafana/grafana/pkg/services/secrets"
 	"github.com/grafana/grafana/pkg/services/secrets/database"
 	"github.com/grafana/grafana/pkg/services/secrets/fakes"
 	secretsManager "github.com/grafana/grafana/pkg/services/secrets/manager"
@@ -58,16 +65,13 @@ var testData embed.FS
 
 var (
 	defaultGrafanaConfig = setting.GetAlertmanagerDefaultConfiguration()
-	errTest              = errors.New("test")
 )
 
 const (
-	testPassword = "test"
-
 	// Valid Grafana Alertmanager configurations.
-	testGrafanaConfig                               = `{"template_files":{},"alertmanager_config":{"time_intervals":[{"name":"weekends","time_intervals":[{"weekdays":["saturday","sunday"],"location":"Africa/Accra"}]}],"route":{"receiver":"grafana-default-email","group_by":["grafana_folder","alertname"]},"receivers":[{"name":"grafana-default-email","grafana_managed_receiver_configs":[{"uid":"","name":"some other name","type":"email","disableResolveMessage":false,"settings":{"addresses":"\u003cexample@email.com\u003e"}}]}]}}`
-	testGrafanaConfigWithSecret                     = `{"template_files":{},"alertmanager_config":{"time_intervals":[{"name":"weekends","time_intervals":[{"weekdays":["saturday","sunday"],"location":"Africa/Accra"}]}],"route":{"receiver":"grafana-default-email","group_by":["grafana_folder","alertname"]},"receivers":[{"name":"grafana-default-email","grafana_managed_receiver_configs":[{"uid":"dde6ntuob69dtf","name":"WH","type":"webhook","disableResolveMessage":false,"settings":{"url":"http://localhost:8080","username":"test","password":"test"}}]}]}}`
-	testGrafanaDefaultConfigWithDifferentFieldOrder = `{"alertmanager_config":{"route":{"group_by":["alertname","grafana_folder"],"receiver":"grafana-default-email"},"receivers":[{"grafana_managed_receiver_configs":[{"uid":"","name":"email receiver","type":"email","settings":{"addresses":"<example@email.com>"}}],"name":"grafana-default-email"}]}}`
+	testGrafanaConfig                               = `{"template_files":{},"alertmanager_config":{"time_intervals":[{"name":"weekends","time_intervals":[{"weekdays":["saturday","sunday"],"location":"Africa/Accra"}]}],"route":{"receiver":"grafana-default-email","group_by":["grafana_folder","alertname"]},"receivers":[{"name":"grafana-default-email","grafana_managed_receiver_configs":[{"uid":"","name":"some other name","type":"email","disableResolveMessage":false,"settings":{"addresses":"\u003cexample@example.com\u003e"}}]}]}}`
+	testGrafanaConfigWithSecret                     = `{"template_files":{},"alertmanager_config":{"time_intervals":[{"name":"weekends","time_intervals":[{"weekdays":["saturday","sunday"],"location":"Africa/Accra"}]}],"route":{"receiver":"grafana-default-email","group_by":["grafana_folder","alertname"]},"receivers":[{"name":"grafana-default-email","grafana_managed_receiver_configs":[{"uid":"dde6ntuob69dtf","name":"WH","type":"webhook","version":"v1","disableResolveMessage":false,"settings":{"url":"http://localhost:8080","username":"test","password":"test"}}]}]}}`
+	testGrafanaDefaultConfigWithDifferentFieldOrder = `{"alertmanager_config":{"route":{"group_by":["alertname","grafana_folder"],"receiver":"grafana-default-email"},"receivers":[{"grafana_managed_receiver_configs":[{"uid":"","name":"email receiver","type":"email","settings":{"addresses":"<example@example.com>"}}],"name":"grafana-default-email"}]}}`
 
 	// Valid Alertmanager state base64 encoded.
 	testSilence1 = "lwEKhgEKATESFxIJYWxlcnRuYW1lGgp0ZXN0X2FsZXJ0EiMSDmdyYWZhbmFfZm9sZGVyGhF0ZXN0X2FsZXJ0X2ZvbGRlchoMCN2CkbAGEJbKrMsDIgwI7Z6RsAYQlsqsywMqCwiAkrjDmP7///8BQgxHcmFmYW5hIFRlc3RKDFRlc3QgU2lsZW5jZRIMCO2ekbAGEJbKrMsD"
@@ -124,8 +128,15 @@ func TestNewAlertmanager(t *testing.T) {
 				BasicAuthPassword: test.password,
 				DefaultConfig:     defaultGrafanaConfig,
 			}
-			m := metrics.NewRemoteAlertmanagerMetrics(prometheus.NewRegistry())
-			am, err := NewAlertmanager(context.Background(), cfg, nil, notifier.NewCrypto(secretsService, nil, log.NewNopLogger()), NoopAutogenFn, m, tracing.InitializeTracerForTest())
+			am, err := NewAlertmanager(
+				context.Background(),
+				cfg,
+				nil,
+				notifier.NewCrypto(secretsService, nil, log.NewNopLogger()),
+				metrics.NewRemoteAlertmanagerMetrics(prometheus.NewRegistry()),
+				tracing.InitializeTracerForTest(),
+				featuremgmt.WithFeatures(),
+			)
 			if test.expErr != "" {
 				require.EqualError(tt, err, test.expErr)
 				return
@@ -143,11 +154,7 @@ func TestNewAlertmanager(t *testing.T) {
 func TestGetRemoteState(t *testing.T) {
 	const tenantID = "test"
 	ctx := context.Background()
-	store := ngfakes.NewFakeKVStore(t)
-	fstore := notifier.NewFileStore(1, store)
-	secretsService := secretsManager.SetupTestService(t, database.ProvideSecretsStore(db.InitTestDB(t)))
-	tc := notifier.NewCrypto(secretsService, nil, log.NewNopLogger())
-	m := metrics.NewRemoteAlertmanagerMetrics(prometheus.NewRegistry())
+	secretsService := secretsManager.SetupTestService(t, database.ProvideSecretsStore(db.InitTestDB(t))) //nolint:staticcheck // legacy shared-DB test setup; migrate to NewTestStore
 
 	// getOkHandler allows us to specify a full state the test server is going to respond with.
 	getOkHandler := func(state string) http.HandlerFunc {
@@ -204,9 +211,9 @@ func TestGetRemoteState(t *testing.T) {
 			expErr:  "failed to base64-decode remote state: illegal base64 data at input byte 7",
 		},
 		{
-			name:    "error from the Mimir API",
+			name:    "error from the Alertmanager",
 			handler: errorHandler,
-			expErr:  "failed to pull remote state: Response content-type is not application/json: text/html; charset=utf-8",
+			expErr:  "failed to pull remote state: received status code 500 from the remote Alertmanager",
 		},
 		{
 			name:    "invalid state, base64-encoded",
@@ -226,7 +233,7 @@ func TestGetRemoteState(t *testing.T) {
 		},
 	}
 	for _, test := range tests {
-		t.Run(test.name, func(tt *testing.T) {
+		t.Run(test.name, func(t *testing.T) {
 			server := httptest.NewServer(test.handler)
 			cfg := AlertmanagerConfig{
 				OrgID:         1,
@@ -234,15 +241,7 @@ func TestGetRemoteState(t *testing.T) {
 				URL:           server.URL,
 				DefaultConfig: defaultGrafanaConfig,
 			}
-			am, err := NewAlertmanager(ctx,
-				cfg,
-				fstore,
-				tc,
-				NoopAutogenFn,
-				m,
-				tracing.InitializeTracerForTest(),
-			)
-			require.NoError(t, err)
+			_, am := newRemoteMOA(t, cfg, nil, featuremgmt.WithFeatures(), secretsService)
 
 			s, err := am.GetRemoteState(ctx)
 			if test.expErr != "" {
@@ -295,17 +294,11 @@ func TestIntegrationApplyConfig(t *testing.T) {
 	})
 
 	// Encrypt receivers to save secrets in the database.
-	var c apimodels.PostableUserConfig
+	var c v1store.AMConfigDB
 	require.NoError(t, json.Unmarshal([]byte(testGrafanaConfigWithSecret), &c))
-	secretsService := secretsManager.SetupTestService(t, database.ProvideSecretsStore(db.InitTestDB(t)))
-	encryptedReceivers, err := notifier.EncryptedReceivers(c.AlertmanagerConfig.Receivers, func(payload string) (string, error) {
-		encrypted, err := secretsService.Encrypt(context.Background(), []byte(payload), secrets.WithoutScope())
-		if err != nil {
-			return "", err
-		}
-		return base64.StdEncoding.EncodeToString(encrypted), nil
-	})
-	c.AlertmanagerConfig.Receivers = encryptedReceivers
+	secretsService := secretsManager.SetupTestService(t, database.ProvideSecretsStore(db.InitTestDB(t))) //nolint:staticcheck // legacy shared-DB test setup; migrate to NewTestStore
+	var err error
+	c.AlertmanagerConfig.Receivers, err = encryptedGrafanaReceivers(c.AlertmanagerConfig.Receivers, notifier.EncryptIntegrationSettings(context.Background(), secretsService))
 	require.NoError(t, err)
 
 	// The encrypted configuration should be different than the one we will send.
@@ -313,9 +306,23 @@ func TestIntegrationApplyConfig(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, testGrafanaConfigWithSecret, encryptedConfig)
 
+	expectedSentConfig := func(cfg string) client.GrafanaAlertmanagerConfig {
+		postable, err := loadDBModel([]byte(cfg))
+		require.NoError(t, err)
+		return client.GrafanaAlertmanagerConfig{
+			AlertmanagerConfig: dbAlertingConfigToAPI(postable.AlertmanagerConfig),
+			Templates:          definition.TemplatesMapToPostableAPITemplates(postable.TemplateFiles, definition.GrafanaTemplateKind),
+		}
+	}
+
 	// ApplyConfig performs a readiness check at startup.
 	// A non-200 response should result in an error.
 	server := httptest.NewServer(errorHandler)
+	var smtpErr error
+	smtp := client.SmtpConfig{
+		FromAddress:   "test-instance@grafana.net",
+		StaticHeaders: map[string]string{"Header-1": "Value-1", "Header-2": "Value-2"},
+	}
 	cfg := AlertmanagerConfig{
 		OrgID:         1,
 		TenantID:      tenantID,
@@ -324,81 +331,87 @@ func TestIntegrationApplyConfig(t *testing.T) {
 		PromoteConfig: true,
 		SyncInterval:  1 * time.Hour,
 		ExternalURL:   "https://test.grafana.com",
-		SmtpConfig: client.SmtpConfig{
-			FromAddress:   "test-instance@grafana.net",
-			StaticHeaders: map[string]string{"Header-1": "Value-1", "Header-2": "Value-2"},
-		},
+		SmtpConfig:    func(context.Context) (client.SmtpConfig, error) { return smtp, smtpErr },
 	}
 
 	ctx := context.Background()
 	store := ngfakes.NewFakeKVStore(t)
-	fstore := notifier.NewFileStore(1, store)
 	require.NoError(t, store.Set(ctx, cfg.OrgID, "alertmanager", notifier.SilencesFilename, testSilence1))
 	require.NoError(t, store.Set(ctx, cfg.OrgID, "alertmanager", notifier.NotificationLogFilename, testNflog1))
 
-	// An error response from the remote Alertmanager should result in the readiness check failing.
-	m := metrics.NewRemoteAlertmanagerMetrics(prometheus.NewRegistry())
-	am, err := NewAlertmanager(ctx, cfg, fstore, notifier.NewCrypto(secretsService, nil, log.NewNopLogger()), NoopAutogenFn, m, tracing.InitializeTracerForTest())
-	require.NoError(t, err)
-
-	config := &ngmodels.AlertConfiguration{
-		AlertmanagerConfiguration: string(encryptedConfig),
+	newAm := func(cfg AlertmanagerConfig) (*notifier.MultiOrgAlertmanager, *Alertmanager) {
+		moa, am := newRemoteMOA(t, cfg, nil, featuremgmt.WithFeatures(), secretsService)
+		am.state = notifier.NewFileStore(1, store)
+		return moa, am
 	}
-	require.Error(t, am.ApplyConfig(ctx, config))
+
+	// An error response from the remote Alertmanager should result in the readiness check failing.
+	moa, am := newAm(cfg)
+
+	orig := client.ReadinessTimeout
+	client.ReadinessTimeout = 200 * time.Millisecond // Speed up the test.
+	applied, err := moa.ApplyConfig(ctx, 1, &ngmodels.AlertConfiguration{AlertmanagerConfiguration: string(encryptedConfig)})
+	client.ReadinessTimeout = orig
+	require.Error(t, err)
+	require.False(t, applied)
 	require.False(t, am.Ready())
 	require.Equal(t, 0, stateSyncs)
 	require.Equal(t, 0, configSyncs)
 
 	// A 200 status code response should make the check succeed.
 	server.Config.Handler = okHandler
-	require.NoError(t, am.ApplyConfig(ctx, config))
+	applied, err = moa.ApplyConfig(ctx, 1, &ngmodels.AlertConfiguration{AlertmanagerConfiguration: string(encryptedConfig)})
+	require.NoError(t, err)
+	require.True(t, applied)
 	require.True(t, am.Ready())
 	require.Equal(t, 1, stateSyncs)
 	require.Equal(t, 1, configSyncs)
 
 	// The sent configuration should be unencrypted and promoted.
-	amCfg, err := json.Marshal(configSent.GrafanaAlertmanagerConfig)
-	require.NoError(t, err)
-	require.JSONEq(t, testGrafanaConfigWithSecret, string(amCfg))
+	verifyAutogenExistsAndRemove(t, &configSent)
+	require.Empty(t, cmp.Diff(expectedSentConfig(testGrafanaConfigWithSecret), configSent.GrafanaAlertmanagerConfig, cmpopts.EquateEmpty(), cmpopts.IgnoreUnexported(time.Location{})))
 	require.True(t, configSent.Promoted)
 
 	// Grafana's URL, email "from" address, and static headers should be sent alongside the configuration.
 	require.Equal(t, cfg.ExternalURL, configSent.ExternalURL)
-	require.Equal(t, cfg.SmtpConfig.FromAddress, configSent.SmtpConfig.FromAddress)
-	require.Equal(t, cfg.SmtpConfig.StaticHeaders, configSent.SmtpConfig.StaticHeaders)
+	require.Equal(t, smtp.FromAddress, configSent.SmtpConfig.FromAddress)
+	require.Equal(t, smtp.StaticHeaders, configSent.SmtpConfig.StaticHeaders)
 
 	// If we already got a 200 status code response and the sync interval hasn't elapsed,
 	// we shouldn't send the state/configuration again.
-	require.NoError(t, am.ApplyConfig(ctx, config))
+	applied, err = moa.ApplyConfig(ctx, 1, &ngmodels.AlertConfiguration{AlertmanagerConfiguration: string(encryptedConfig)})
+	require.NoError(t, err)
+	require.False(t, applied) // Not applied.
 	require.Equal(t, 1, stateSyncs)
 	require.Equal(t, 1, configSyncs)
 
 	// Changing the sync interval and calling ApplyConfig again with a new config
 	// should result in us sending the configuration but not the state.
 	am.syncInterval = 0
-	config = &ngmodels.AlertConfiguration{
-		AlertmanagerConfiguration: testGrafanaConfig,
-	}
-	require.NoError(t, am.ApplyConfig(ctx, config))
+	applied, err = moa.ApplyConfig(ctx, 1, &ngmodels.AlertConfiguration{AlertmanagerConfiguration: testGrafanaConfig})
+	require.NoError(t, err)
+	require.True(t, applied)
 	require.Equal(t, 2, configSyncs)
 	require.Equal(t, 1, stateSyncs)
 
 	// After a restart, the Alertmanager shouldn't send the configuration if it has not changed.
-	am, err = NewAlertmanager(context.Background(), cfg, fstore, notifier.NewCrypto(secretsService, nil, log.NewNopLogger()), NoopAutogenFn, m, tracing.InitializeTracerForTest())
+	moa, am = newAm(cfg)
+	am.syncInterval = 0
+	applied, err = moa.ApplyConfig(ctx, 1, &ngmodels.AlertConfiguration{AlertmanagerConfiguration: testGrafanaConfig})
 	require.NoError(t, err)
-	require.NoError(t, am.ApplyConfig(ctx, config))
+	require.False(t, applied) // Not applied.
 	require.Equal(t, 2, configSyncs)
 
-	// Changing the "from" address should result in the configuration being updated.
-	cfg.SmtpConfig.FromAddress = "new-address@test.com"
-	am, err = NewAlertmanager(context.Background(), cfg, fstore, notifier.NewCrypto(secretsService, nil, log.NewNopLogger()), NoopAutogenFn, m, tracing.InitializeTracerForTest())
+	// Changing the "from" address should result in the configuration being updated without a restart.
+	smtp.FromAddress = "new-address@test.com"
+	applied, err = moa.ApplyConfig(ctx, 1, &ngmodels.AlertConfiguration{AlertmanagerConfiguration: testGrafanaConfig})
 	require.NoError(t, err)
-	require.NoError(t, am.ApplyConfig(ctx, config))
+	require.True(t, applied)
 	require.Equal(t, 3, configSyncs)
-	require.Equal(t, am.smtp.FromAddress, configSent.SmtpConfig.FromAddress)
+	require.Equal(t, smtp.FromAddress, configSent.SmtpConfig.FromAddress)
 
 	// Changing fields in the SMTP config should result in the configuration being updated.
-	cfg.SmtpConfig = client.SmtpConfig{
+	smtp = client.SmtpConfig{
 		EhloIdentity:   "test",
 		FromAddress:    "test@test.com",
 		FromName:       "Test Name",
@@ -409,39 +422,49 @@ func TestIntegrationApplyConfig(t *testing.T) {
 		StaticHeaders:  map[string]string{"test": "true"},
 		User:           "Test User",
 	}
-	am, err = NewAlertmanager(context.Background(), cfg, fstore, notifier.NewCrypto(secretsService, nil, log.NewNopLogger()), NoopAutogenFn, m, tracing.InitializeTracerForTest())
+	applied, err = moa.ApplyConfig(ctx, 1, &ngmodels.AlertConfiguration{AlertmanagerConfiguration: testGrafanaConfig})
 	require.NoError(t, err)
-	require.NoError(t, am.ApplyConfig(ctx, config))
+	require.True(t, applied)
 	require.Equal(t, 4, configSyncs)
-	require.Equal(t, am.smtp, configSent.SmtpConfig)
+	require.Equal(t, smtp, configSent.SmtpConfig)
 
-	// Failing to add the auto-generated routes should not result in an error.
-	_, err = NewAlertmanager(context.Background(), cfg, fstore, notifier.NewCrypto(secretsService, nil, log.NewNopLogger()), errAutogenFn, m, tracing.InitializeTracerForTest())
-	require.NoError(t, err, errTest)
+	// If the SMTP settings can't be read, the configuration shouldn't be sent.
+	smtpErr = errors.New("unable to read settings")
+	applied, err = moa.ApplyConfig(ctx, 1, &ngmodels.AlertConfiguration{AlertmanagerConfiguration: string(encryptedConfig)})
+	require.ErrorContains(t, err, "unable to read SMTP settings")
+	require.False(t, applied)
+	require.Equal(t, 4, configSyncs)
 }
 
 func TestCompareAndSendConfiguration(t *testing.T) {
 	const tenantID = "test"
-	secretsService := secretsManager.SetupTestService(t, database.ProvideSecretsStore(db.InitTestDB(t)))
-
-	testCrypto := notifier.NewCrypto(secretsService, nil, log.NewNopLogger())
+	secretsService := secretsManager.SetupTestService(t, database.ProvideSecretsStore(db.InitTestDB(t))) //nolint:staticcheck // legacy shared-DB test setup; migrate to NewTestStore
 
 	var got string
+	var gotCnt int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, tenantID, r.Header.Get(client.MimirTenantHeader))
+
+		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/config") {
+			b, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			require.NoError(t, r.Body.Close())
+			got = string(b)
+		} else if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/config") {
+			w.Header().Add("content-type", "application/json")
+			configSent := client.UserGrafanaConfig{}
+			if got != "" {
+				require.NoError(t, json.Unmarshal([]byte(got), &configSent))
+			}
+
+			require.NoError(t, json.NewEncoder(w).Encode(configSent))
+			return
+		}
+
 		w.Header().Add("content-type", "application/json")
-
-		b, err := io.ReadAll(r.Body)
-		require.NoError(t, err)
-		require.NoError(t, r.Body.Close())
-		got = string(b)
-
-		_, err = w.Write([]byte(`{"status": "success"}`))
-		require.NoError(t, err)
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]string{"status": "success"}))
 	}))
 
-	fstore := notifier.NewFileStore(1, ngfakes.NewFakeKVStore(t))
-	m := metrics.NewRemoteAlertmanagerMetrics(prometheus.NewRegistry())
 	cfg := AlertmanagerConfig{
 		OrgID:         1,
 		TenantID:      tenantID,
@@ -449,201 +472,271 @@ func TestCompareAndSendConfiguration(t *testing.T) {
 		DefaultConfig: defaultGrafanaConfig,
 	}
 
-	testAutogenFn := func(_ context.Context, _ log.Logger, _ int64, config *apimodels.PostableApiAlertingConfig, _ notifier.InvalidReceiversAction) error {
-		newRoute := definition.Route{
-			Receiver: config.Receivers[0].Name,
-			Match:    map[string]string{"auto-gen-test": "true"},
-		}
-
-		config.Route.Routes = append(config.Route.Routes, &newRoute)
-		return nil
+	cloneConfig := func(c v1store.AMConfigDB) v1store.AMConfigDB {
+		clone, err := json.Marshal(c)
+		require.NoError(t, err)
+		var cloneCfg v1store.AMConfigDB
+		require.NoError(t, json.Unmarshal(clone, &cloneCfg))
+		return cloneCfg
 	}
 
 	// Create a config with correctly encrypted and encoded secrets.
-	var inputCfg apimodels.PostableUserConfig
+	var inputCfg v1store.AMConfigDB
 	require.NoError(t, json.Unmarshal([]byte(testGrafanaConfigWithSecret), &inputCfg))
-	encryptedReceivers, err := notifier.EncryptedReceivers(inputCfg.AlertmanagerConfig.Receivers, func(payload string) (string, error) {
-		encrypted, err := secretsService.Encrypt(context.Background(), []byte(payload), secrets.WithoutScope())
-		if err != nil {
-			return "", err
-		}
-		return base64.StdEncoding.EncodeToString(encrypted), nil
-	})
-	inputCfg.AlertmanagerConfig.Receivers = encryptedReceivers
+	var err error
+	inputCfg.AlertmanagerConfig.Receivers, err = encryptedGrafanaReceivers(inputCfg.AlertmanagerConfig.Receivers, notifier.EncryptIntegrationSettings(context.Background(), secretsService))
 	require.NoError(t, err)
-	testGrafanaConfigWithEncryptedSecret, err := json.Marshal(inputCfg)
-	require.NoError(t, err)
+	testGrafanaConfigWithEncryptedSecret := cloneConfig(inputCfg)
 
 	// Created a config with invalid base64 encoding in the secret.
-	inputCfg.AlertmanagerConfig.Receivers[0].PostableGrafanaReceivers.GrafanaManagedReceivers[0].SecureSettings["password"] = "!"
-	testGrafanaConfigWithBadEncoding, err := json.Marshal(inputCfg)
-	require.NoError(t, err)
+	inputCfg.AlertmanagerConfig.Receivers[0].GrafanaManagedReceivers[0].SecureSettings["password"] = "!"
+	testGrafanaConfigWithBadEncoding := cloneConfig(inputCfg)
 
 	// Create a config with a valid base64 encoding but an invalid encryption.
-	inputCfg.AlertmanagerConfig.Receivers[0].PostableGrafanaReceivers.GrafanaManagedReceivers[0].SecureSettings["password"] = base64.StdEncoding.EncodeToString([]byte("test"))
-	testGrafanaConfigWithBadEncryption, err := json.Marshal(inputCfg)
-	require.NoError(t, err)
+	inputCfg.AlertmanagerConfig.Receivers[0].GrafanaManagedReceivers[0].SecureSettings["password"] = base64.StdEncoding.EncodeToString([]byte("test"))
+	testGrafanaConfigWithBadEncryption := cloneConfig(inputCfg)
 
-	test, err := notifier.Load([]byte(testGrafanaConfigWithSecret))
+	test, err := loadDBModel([]byte(testGrafanaConfigWithSecret))
 	require.NoError(t, err)
 	cfgWithDecryptedSecret := client.GrafanaAlertmanagerConfig{
 		TemplateFiles:      test.TemplateFiles,
-		AlertmanagerConfig: test.AlertmanagerConfig,
-	}
-
-	testAutogenRoutes, err := notifier.Load([]byte(testGrafanaConfigWithSecret))
-	require.NoError(t, err)
-	require.NoError(t, testAutogenFn(nil, nil, 0, &testAutogenRoutes.AlertmanagerConfig, notifier.ErrorOnInvalidReceivers))
-	cfgWithAutogenRoutes := client.GrafanaAlertmanagerConfig{
-		TemplateFiles:      testAutogenRoutes.TemplateFiles,
-		AlertmanagerConfig: testAutogenRoutes.AlertmanagerConfig,
-	}
-
-	cfgWithExtraUnmergedBytes, err := testData.ReadFile(path.Join("test-data", "config-with-extra.json"))
-	require.NoError(t, err)
-	cfgWithExtraUnmerged, err := notifier.Load(cfgWithExtraUnmergedBytes)
-	require.NoError(t, err)
-	r, err := cfgWithExtraUnmerged.GetMergedAlertmanagerConfig()
-	require.NoError(t, err)
-	cfgWithExtraMerged := client.GrafanaAlertmanagerConfig{
-		TemplateFiles:      cfgWithExtraUnmerged.TemplateFiles,
-		AlertmanagerConfig: r.Config,
-		Templates:          definition.TemplatesMapToPostableAPITemplates(cfgWithExtraUnmerged.ExtraConfigs[0].TemplateFiles, definition.MimirTemplateKind),
+		AlertmanagerConfig: dbAlertingConfigToAPI(test.AlertmanagerConfig),
 	}
 
 	tests := []struct {
 		name           string
-		config         string
-		autogenFn      AutogenFn
+		config         v1store.AMConfigDB
+		autogenConfig  map[int64]map[ngmodels.AlertRuleKey]ngmodels.ContactPointRouting
 		expCfg         *client.UserGrafanaConfig
 		expErrContains []string
 	}{
 		{
-			"invalid config",
-			"{}",
-			NoopAutogenFn,
-			nil,
-			[]string{"no route provided in config"},
+			name:           "invalid config",
+			config:         v1store.AMConfigDB{},
+			expErrContains: []string{"no routes provided"},
 		},
 		{
-			"invalid base-64 in key",
-			string(testGrafanaConfigWithBadEncoding),
-			NoopAutogenFn,
-			nil,
-			[]string{`"grafana-default-email"`, "dde6ntuob69dtf", "password", "illegal base64 data at input byte 0"},
+			name:           "invalid base-64 in key",
+			config:         testGrafanaConfigWithBadEncoding,
+			expErrContains: []string{`"grafana-default-email"`, "dde6ntuob69dtf", "password", "illegal base64 data at input byte 0"},
 		},
 		{
-			"decrypt error",
-			string(testGrafanaConfigWithBadEncryption),
-			NoopAutogenFn,
-			nil,
-			[]string{`"grafana-default-email"`, "dde6ntuob69dtf", "password", "unable to compute salt"},
+			name:           "decrypt error",
+			config:         testGrafanaConfigWithBadEncryption,
+			expErrContains: []string{`"grafana-default-email"`, "dde6ntuob69dtf", "password", "unable to compute salt"},
 		},
 		{
-			"error from autogen function",
-			string(testGrafanaConfigWithEncryptedSecret),
-			errAutogenFn,
-			nil,
-			[]string{errTest.Error()},
+			name:   "no error, and ignores invalid autogen",
+			config: testGrafanaConfigWithEncryptedSecret,
+			autogenConfig: map[int64]map[ngmodels.AlertRuleKey]ngmodels.ContactPointRouting{
+				1: {
+					ngmodels.AlertRuleKey{OrgID: 1, UID: "rule-uid-test"}: {
+						Receiver: "some non-existent receiver", // Invalid will be ignored.
+					},
+					ngmodels.AlertRuleKey{OrgID: 1, UID: "rule-uid-test"}: {
+						Receiver: "grafana-default-email", // Should generate some rule-level routes.
+						GroupBy:  []string{"something else"},
+					},
+				},
+			},
+			expCfg: func() *client.UserGrafanaConfig {
+				testAutogenRoutes, err := loadDBModel([]byte(testGrafanaConfigWithSecret))
+				require.NoError(t, err)
+				matcher := func(key, val string) definition.ObjectMatchers {
+					m, err := labels.NewMatcher(labels.MatchEqual, key, val)
+					require.NoError(t, err)
+					return definition.ObjectMatchers{m}
+				}
+				autogenCfg := dbAlertingConfigToAPI(testAutogenRoutes.AlertmanagerConfig)
+				autogenCfg.Route.Routes = append([]*definition.Route{
+					{
+						Receiver:       "grafana-default-email",
+						ObjectMatchers: matcher(ngmodels.AutogeneratedRouteLabel, "true"),
+						Routes: []*definition.Route{
+							{
+								Receiver:       "grafana-default-email",
+								ObjectMatchers: matcher(ngmodels.AutogeneratedRouteReceiverNameLabel, "grafana-default-email"),
+								GroupByStr:     []string{ngmodels.FolderTitleLabel, model.AlertNameLabel},
+								GroupBy:        []model.LabelName{ngmodels.FolderTitleLabel, model.AlertNameLabel},
+								Routes: []*definition.Route{
+									{
+										Receiver:       "grafana-default-email",
+										ObjectMatchers: matcher(ngmodels.AutogeneratedRouteSettingsHashLabel, "4e716e64d08f7456"),
+										GroupByStr:     []string{ngmodels.FolderTitleLabel, model.AlertNameLabel, "something else"},
+										GroupBy:        []model.LabelName{ngmodels.FolderTitleLabel, model.AlertNameLabel, "something else"},
+									},
+								},
+							},
+						},
+					},
+				}, autogenCfg.Route.Routes...)
+
+				return &client.UserGrafanaConfig{
+					GrafanaAlertmanagerConfig: client.GrafanaAlertmanagerConfig{
+						TemplateFiles:      testAutogenRoutes.TemplateFiles,
+						AlertmanagerConfig: autogenCfg,
+					},
+				}
+			}(),
 		},
 		{
-			"no error",
-			string(testGrafanaConfigWithEncryptedSecret),
-			NoopAutogenFn,
-			&client.UserGrafanaConfig{
+			name:   "no error",
+			config: testGrafanaConfigWithEncryptedSecret,
+			expCfg: &client.UserGrafanaConfig{
 				GrafanaAlertmanagerConfig: cfgWithDecryptedSecret,
 			},
-			nil,
 		},
 		{
-			"no error, with auto-generated routes",
-			string(testGrafanaConfigWithEncryptedSecret),
-			testAutogenFn,
-			&client.UserGrafanaConfig{
-				GrafanaAlertmanagerConfig: cfgWithAutogenRoutes,
+			name:   "no error, with auto-generated routes",
+			config: testGrafanaConfigWithEncryptedSecret,
+			autogenConfig: map[int64]map[ngmodels.AlertRuleKey]ngmodels.ContactPointRouting{
+				1: {
+					ngmodels.AlertRuleKey{OrgID: 1, UID: "rule-uid-test"}: {
+						Receiver: "grafana-default-email", // Some existing receiver.
+					},
+				},
 			},
-			nil,
+			expCfg: func() *client.UserGrafanaConfig {
+				testAutogenRoutes, err := loadDBModel([]byte(testGrafanaConfigWithSecret))
+				require.NoError(t, err)
+				matcher := func(key, val string) definition.ObjectMatchers {
+					m, err := labels.NewMatcher(labels.MatchEqual, key, val)
+					require.NoError(t, err)
+					return definition.ObjectMatchers{m}
+				}
+				autogenCfg := dbAlertingConfigToAPI(testAutogenRoutes.AlertmanagerConfig)
+				autogenCfg.Route.Routes = append([]*definition.Route{
+					{
+						Receiver:       "grafana-default-email",
+						ObjectMatchers: matcher(ngmodels.AutogeneratedRouteLabel, "true"),
+						Routes: []*definition.Route{
+							{
+								Receiver:       "grafana-default-email",
+								ObjectMatchers: matcher(ngmodels.AutogeneratedRouteReceiverNameLabel, "grafana-default-email"),
+								GroupByStr:     []string{ngmodels.FolderTitleLabel, model.AlertNameLabel},
+								GroupBy:        []model.LabelName{ngmodels.FolderTitleLabel, model.AlertNameLabel},
+							},
+						},
+					},
+				}, autogenCfg.Route.Routes...)
+
+				return &client.UserGrafanaConfig{
+					GrafanaAlertmanagerConfig: client.GrafanaAlertmanagerConfig{
+						TemplateFiles:      testAutogenRoutes.TemplateFiles,
+						AlertmanagerConfig: autogenCfg,
+					},
+				}
+			}(),
 		},
 		{
-			name:      "no error, with extra configurations",
-			config:    string(cfgWithExtraUnmergedBytes),
-			autogenFn: NoopAutogenFn,
+			name:   "no error, with managed routes",
+			config: mustToAMConfigDB(t, policy_exports.Config()),
 			expCfg: &client.UserGrafanaConfig{
-				GrafanaAlertmanagerConfig: cfgWithExtraMerged,
+				GrafanaAlertmanagerConfig: client.GrafanaAlertmanagerConfig{
+					AlertmanagerConfig: func() definition.PostableApiAlertingConfig {
+						c := policy_exports.Config()
+						apiCfg := notifier.PostableApiAlertingConfigToAPI(c.AlertmanagerConfig, c.SortedTimeIntervals())
+						apiCfg.Route = notifier.WithManagedRoutes(c)
+						return definition.PostableApiAlertingConfig{
+							Config:    apiCfg,
+							Receivers: notifier.ReceiversToAPI(c.GetReceivers()),
+						}
+					}(),
+				},
 			},
 		},
 	}
 
 	for _, test := range tests {
-		t.Run(test.name, func(tt *testing.T) {
+		t.Run(test.name, func(t *testing.T) {
 			ctx := context.Background()
-			am, err := NewAlertmanager(ctx,
-				cfg,
-				fstore,
-				testCrypto,
-				NoopAutogenFn,
-				m,
-				tracing.InitializeTracerForTest(),
-			)
-			require.NoError(t, err)
 
-			// Adding the autogenFn after creating the Alertmanager
-			// to simulate errors when comparing the configuration.
-			am.autogenFn = test.autogenFn
+			features := featuremgmt.WithFeatures()
+			moa, _ := newRemoteMOA(t, cfg, test.autogenConfig, features, secretsService)
 
-			cfg := ngmodels.AlertConfiguration{
-				AlertmanagerConfiguration: test.config,
-			}
-			err = am.CompareAndSendConfiguration(ctx, &cfg)
+			dbConfig := func() *ngmodels.AlertConfiguration {
+				raw, err := json.Marshal(test.config)
+				require.NoError(t, err)
+				return &ngmodels.AlertConfiguration{
+					AlertmanagerConfiguration: string(raw),
+					CreatedAt:                 time.Now().Unix(),
+				}
+			}()
+			applied, err := moa.ApplyConfig(ctx, 1, dbConfig)
 			if len(test.expErrContains) == 0 {
-				require.NoError(tt, err)
+				require.NoError(t, err)
+				require.True(t, applied)
 
 				var gotCfg client.UserGrafanaConfig
-				require.NoError(tt, json.Unmarshal([]byte(got), &gotCfg))
+				require.NoError(t, json.Unmarshal([]byte(got), &gotCfg))
 
-				require.NotEmpty(tt, gotCfg.Hash)
-				require.Empty(tt, cmp.Diff(test.expCfg, &gotCfg,
-					cmpopts.IgnoreFields(client.UserGrafanaConfig{}, "Hash"), // do not compare hashes because the config is processed slightly different: empty maps are nils.
+				require.NotEmpty(t, gotCfg.Hash)
+				require.NotEmpty(t, gotCfg.CreatedAt)
+
+				if test.autogenConfig == nil {
+					// For tests that aren't specifically testing autogenerated routes, we simply check if the routes
+					// exist and remove them for the config comparison.
+					verifyAutogenExistsAndRemove(t, &gotCfg)
+				}
+
+				require.Empty(t, cmp.Diff(test.expCfg, &gotCfg,
+					// do not compare hashes because the config is processed slightly different: empty maps are nils.
+					cmpopts.IgnoreFields(client.UserGrafanaConfig{}, "Hash", "CreatedAt"),
 					cmpopts.EquateEmpty(),
 					cmpopts.IgnoreUnexported(
 						time.Location{},
 						labels.Matcher{},
+						v0mimir.ProxyConfig{},
 						common_config.ProxyConfig{})))
 
-				got1 := got
+				gotCnt1 := gotCnt
 				got = ""
-				err = am.CompareAndSendConfiguration(ctx, &cfg)
-				require.NoError(tt, err)
+				applied, err = moa.ApplyConfig(ctx, 1, dbConfig)
+				require.NoError(t, err)
+				require.True(t, applied)
 
-				got2 := got
-				require.Equalf(tt, got1, got2, "Configuration is not idempotent")
+				gotCnt2 := gotCnt
+				require.Equal(t, gotCnt1, gotCnt2, "Configuration is not idempotent, should not have updated config")
 				return
 			}
 			for _, expErr := range test.expErrContains {
-				require.ErrorContains(tt, err, expErr)
+				require.ErrorContains(t, err, expErr)
 			}
+			require.False(t, applied)
 		})
 	}
 }
 
-func Test_TestReceiversDecryptsSecureSettings(t *testing.T) {
+// TestCompareAndSendConfigurationConvertsMimirReceivers verifies that when an imported
+// (Mimir-format) extra config is merged, its V0/Mimir receivers are converted to Grafana
+// managed receivers before being sent to the remote Alertmanager.
+func TestCompareAndSendConfigurationConvertsMimirReceivers(t *testing.T) {
 	const tenantID = "test"
-	secretsService := secretsManager.SetupTestService(t, database.ProvideSecretsStore(db.InitTestDB(t)))
+	secretsService := secretsManager.SetupTestService(t, database.ProvideSecretsStore(db.InitTestDB(t))) //nolint:staticcheck // legacy shared-DB test setup; migrate to NewTestStore
 
-	testCrypto := notifier.NewCrypto(secretsService, nil, log.NewNopLogger())
-
-	var got apimodels.TestReceiversConfigBodyParams
+	var got string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, tenantID, r.Header.Get(client.MimirTenantHeader))
-		w.Header().Add("Content-Type", "application/json")
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&got))
-		require.NoError(t, r.Body.Close())
-		_, err := w.Write([]byte(`{"status": "success"}`))
-		require.NoError(t, err)
+
+		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/config") {
+			b, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			require.NoError(t, r.Body.Close())
+			got = string(b)
+		} else if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/config") {
+			w.Header().Add("content-type", "application/json")
+			configSent := client.UserGrafanaConfig{}
+			if got != "" {
+				require.NoError(t, json.Unmarshal([]byte(got), &configSent))
+			}
+			require.NoError(t, json.NewEncoder(w).Encode(configSent))
+			return
+		}
+
+		w.Header().Add("content-type", "application/json")
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]string{"status": "success"}))
 	}))
 
-	fstore := notifier.NewFileStore(1, ngfakes.NewFakeKVStore(t))
-	m := metrics.NewRemoteAlertmanagerMetrics(prometheus.NewRegistry())
 	cfg := AlertmanagerConfig{
 		OrgID:         1,
 		TenantID:      tenantID,
@@ -651,86 +744,245 @@ func Test_TestReceiversDecryptsSecureSettings(t *testing.T) {
 		DefaultConfig: defaultGrafanaConfig,
 	}
 
-	am, err := NewAlertmanager(context.Background(),
-		cfg,
-		fstore,
-		testCrypto,
-		NoopAutogenFn,
-		m,
-		tracing.InitializeTracerForTest(),
-	)
+	cfgWithExtraUnmergedBytes, err := testData.ReadFile(path.Join("test-data", "config-with-extra.json"))
+	require.NoError(t, err)
+	cfgWithExtraUnmerged, err := loadDBModel(cfgWithExtraUnmergedBytes)
 	require.NoError(t, err)
 
-	var inputCfg apimodels.PostableUserConfig
-	require.NoError(t, json.Unmarshal([]byte(testGrafanaConfigWithSecret), &inputCfg))
-	encryptedReceivers, err := notifier.EncryptedReceivers(inputCfg.AlertmanagerConfig.Receivers, func(payload string) (string, error) {
-		encrypted, err := secretsService.Encrypt(context.Background(), []byte(payload), secrets.WithoutScope())
-		if err != nil {
-			return "", err
-		}
-		return base64.StdEncoding.EncodeToString(encrypted), nil
-	})
-	inputCfg.AlertmanagerConfig.Receivers = encryptedReceivers
-	require.NoError(t, err)
-
-	params := apimodels.TestReceiversConfigBodyParams{
-		Alert:     &apimodels.TestReceiversConfigAlertParams{},
-		Receivers: inputCfg.AlertmanagerConfig.Receivers,
+	tests := []struct {
+		name   string
+		config v1store.AMConfigDB
+		expErr string
+	}{
+		{
+			name:   "converts mimir receivers from extra config",
+			config: *cfgWithExtraUnmerged,
+		},
+		{
+			name: "fails when extra config identifier conflicts with an existing managed route",
+			config: func() v1store.AMConfigDB {
+				c, err := loadDBModel(cfgWithExtraUnmergedBytes)
+				require.NoError(t, err)
+				c.ManagedRoutes = map[string]*v1store.ManagedRouteDB{
+					"imported": {Receiver: "grafana-default-email"},
+				}
+				return *c
+			}(),
+			expErr: "imported",
+		},
 	}
 
-	_, _, err = am.TestReceivers(context.Background(), params)
-	require.NoError(t, err)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			got = ""
 
-	expectedSettings, err := json.Marshal(map[string]any{
-		"url":      "http://localhost:8080",
-		"username": "test",
-		"password": testPassword,
-	})
-	require.NoError(t, err)
-	require.EqualValues(t, expectedSettings, got.Receivers[0].PostableGrafanaReceivers.GrafanaManagedReceivers[0].Settings)
+			features := featuremgmt.WithFeatures(featuremgmt.FlagAlertingImportAlertmanagerAPI)
+			moa, _ := newRemoteMOA(t, cfg, nil, features, secretsService)
+
+			dbConfig := func() *ngmodels.AlertConfiguration {
+				raw, err := json.Marshal(test.config)
+				require.NoError(t, err)
+				return &ngmodels.AlertConfiguration{
+					AlertmanagerConfiguration: string(raw),
+					CreatedAt:                 time.Now().Unix(),
+				}
+			}()
+			applied, err := moa.ApplyConfig(ctx, 1, dbConfig)
+			if test.expErr != "" {
+				require.ErrorContains(t, err, test.expErr)
+				require.False(t, applied)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, applied)
+
+			var gotCfg client.UserGrafanaConfig
+			require.NoError(t, json.Unmarshal([]byte(got), &gotCfg))
+
+			// The merged config-with-extra has a `webhook` receiver coming from
+			// the Mimir extra config. After conversion it should be a Grafana
+			// managed receiver, with no Mimir-format webhook_configs left.
+			var webhookRecv *definition.PostableApiReceiver
+			for _, r := range gotCfg.GrafanaAlertmanagerConfig.AlertmanagerConfig.Receivers {
+				if r.Name == "webhook" {
+					webhookRecv = r
+					break
+				}
+			}
+			require.NotNil(t, webhookRecv, "expected webhook receiver in merged config")
+			require.Len(t, webhookRecv.GrafanaManagedReceivers, 1)
+			gr := webhookRecv.GrafanaManagedReceivers[0]
+			require.Equal(t, "webhook", gr.Type)
+			require.Equal(t, "webhook", gr.Name)
+		})
+	}
 }
 
 func Test_isDefaultConfiguration(t *testing.T) {
-	parsedDefaultConfig, _ := notifier.Load([]byte(defaultGrafanaConfig))
-	parsedTestConfig, _ := notifier.Load([]byte(testGrafanaConfig))
-	parsedDefaultConfigWithDifferentFieldOrder, _ := notifier.Load([]byte(testGrafanaDefaultConfigWithDifferentFieldOrder))
-	rawDefaultCfg, _ := json.Marshal(parsedDefaultConfig)
+	mustLoad := func(raw string) *v1store.AMConfigDB {
+		parsed, err := loadDBModel([]byte(raw))
+		require.NoError(t, err)
+		return parsed
+	}
 
 	tests := []struct {
-		name     string
-		config   *apimodels.PostableUserConfig
-		expected bool
+		name                 string
+		config               *v1store.AMConfigDB
+		notificationSettings map[int64]map[ngmodels.AlertRuleKey]ngmodels.ContactPointRouting
+		features             featuremgmt.FeatureToggles
+		expected             bool
 	}{
 		{
-			"empty configuration",
-			nil,
-			false,
+			name:     "valid configuration",
+			config:   mustLoad(testGrafanaConfig),
+			expected: false,
 		},
 		{
-			"valid configuration",
-			parsedTestConfig,
-			false,
+			name:     "default configuration",
+			config:   mustLoad(defaultGrafanaConfig),
+			expected: true,
 		},
 		{
-			"default configuration",
-			parsedDefaultConfig,
-			true,
+			name:     "default configuration with different field order",
+			config:   mustLoad(testGrafanaDefaultConfigWithDifferentFieldOrder),
+			expected: false,
 		},
 		{
-			"default configuration with different field order",
-			parsedDefaultConfigWithDifferentFieldOrder,
-			false,
+			name:     "other valid config",
+			config:   mustLoad(testGrafanaConfigWithSecret),
+			expected: false,
+		},
+		{
+			name: "default config with ManagedRoutes",
+			config: func() *v1store.AMConfigDB {
+				c := mustLoad(defaultGrafanaConfig)
+				c.ManagedRoutes = map[string]*v1store.ManagedRouteDB{
+					"imported": {Receiver: "empty"},
+				}
+				return c
+			}(),
+			expected: false,
+		},
+		{
+			name: "default config with ExtraConfig",
+			config: func() *v1store.AMConfigDB {
+				cfgWithExtraUnmergedBytes, err := testData.ReadFile(path.Join("test-data", "config-with-extra.json"))
+				require.NoError(t, err)
+				cfgWithExtraUnmerged, err := loadDBModel(cfgWithExtraUnmergedBytes)
+				require.NoError(t, err)
+				return cfgWithExtraUnmerged
+			}(),
+			expected: false,
+		},
+		{
+			name: "default config with TemplateFiles",
+			config: func() *v1store.AMConfigDB {
+				c := mustLoad(defaultGrafanaConfig)
+				c.TemplateFiles = map[string]string{"test": "test"}
+				return c
+			}(),
+			expected: false,
+		},
+		{
+			name: "default config with MuteTimeInterval",
+			config: func() *v1store.AMConfigDB {
+				c := mustLoad(defaultGrafanaConfig)
+				c.AlertmanagerConfig.MuteTimeIntervals = []v1store.TimeIntervalDB{{Name: "test"}}
+				return c
+			}(),
+			expected: false,
+		},
+		{
+			name: "default config with TimeIntervals",
+			config: func() *v1store.AMConfigDB {
+				c := mustLoad(defaultGrafanaConfig)
+				c.AlertmanagerConfig.TimeIntervals = []v1store.TimeIntervalDB{{Name: "test"}}
+				return c
+			}(),
+			expected: false,
+		},
+		{
+			name: "default config with InhibitRules",
+			config: func() *v1store.AMConfigDB {
+				c := mustLoad(defaultGrafanaConfig)
+				c.AlertmanagerConfig.InhibitRules = []common.InhibitRule{{}}
+				return c
+			}(),
+			expected: false,
+		},
+		{
+			name: "default config with ManagedInhibitionRules",
+			config: func() *v1store.AMConfigDB {
+				c := mustLoad(defaultGrafanaConfig)
+				c.ManagedInhibitionRules = map[string]*v1store.InhibitionRuleDB{
+					"imported": {Name: "imported"},
+				}
+				return c
+			}(),
+			expected: false,
+		},
+		{
+			name:   "default config with rule notification settings",
+			config: mustLoad(defaultGrafanaConfig),
+			notificationSettings: map[int64]map[ngmodels.AlertRuleKey]ngmodels.ContactPointRouting{
+				1: {
+					ngmodels.AlertRuleKey{OrgID: 1, UID: "rule-uid-test"}: {
+						Receiver: "empty",
+						GroupBy:  []string{"something else"},
+					},
+				},
+			},
+			expected: false,
 		},
 	}
 	for _, test := range tests {
-		t.Run(test.name, func(tt *testing.T) {
-			am := &Alertmanager{
-				defaultConfig:     string(rawDefaultCfg),
-				defaultConfigHash: fmt.Sprintf("%x", md5.Sum(rawDefaultCfg)),
+		t.Run(test.name, func(t *testing.T) {
+			const tenantID = "test"
+
+			var configSent client.UserGrafanaConfig
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				require.Equal(t, tenantID, r.Header.Get(client.MimirTenantHeader))
+
+				if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/config") {
+					require.NoError(t, json.NewDecoder(r.Body).Decode(&configSent))
+				}
+
+				w.Header().Add("content-type", "application/json")
+				require.NoError(t, json.NewEncoder(w).Encode(map[string]string{"status": "success"}))
+			}))
+			defer server.Close()
+
+			secretsService := secretsManager.SetupTestService(t, database.ProvideSecretsStore(db.InitTestDB(t))) //nolint:staticcheck // legacy shared-DB test setup; migrate to NewTestStore
+			c := AlertmanagerConfig{
+				OrgID:         1,
+				TenantID:      tenantID,
+				URL:           server.URL,
+				DefaultConfig: defaultGrafanaConfig,
+				PromoteConfig: true,
 			}
-			raw, err := json.Marshal(test.config)
-			require.NoError(tt, err)
-			require.Equal(tt, test.expected, am.isDefaultConfiguration(fmt.Sprintf("%x", md5.Sum(raw))))
+
+			features := featuremgmt.WithFeatures()
+			if test.features != nil {
+				features = test.features
+			}
+
+			moa, _ := newRemoteMOA(t, c, test.notificationSettings, features, secretsService)
+
+			dbConfig := func() *ngmodels.AlertConfiguration {
+				raw, err := json.Marshal(test.config)
+				require.NoError(t, err)
+				return &ngmodels.AlertConfiguration{
+					AlertmanagerConfiguration: string(raw),
+					CreatedAt:                 time.Now().Unix(),
+				}
+			}()
+			applied, err := moa.ApplyConfig(context.Background(), 1, dbConfig)
+			require.NoError(t, err)
+			require.True(t, applied)
+
+			require.Equalf(t, test.expected, configSent.Default, "expected default configuration to be %v, config: %v", test.expected, hash.Dump(configSent))
+			require.NotEmpty(t, configSent.Hash)
 		})
 	}
 }
@@ -751,19 +1003,12 @@ func TestApplyConfigWithExtraConfigs(t *testing.T) {
 	}))
 	defer server.Close()
 
-	var cfg apimodels.PostableUserConfig
+	var cfg v1store.AMConfigDB
 	require.NoError(t, json.Unmarshal([]byte(testGrafanaConfig), &cfg))
 
-	cfg.ExtraConfigs = []apimodels.ExtraConfiguration{
+	cfg.ExtraConfigs = []v1store.ExtraConfigurationDB{
 		{
-			Identifier: "test-external",
-			MergeMatchers: []*labels.Matcher{
-				{
-					Type:  labels.MatchEqual,
-					Name:  "test",
-					Value: "value",
-				},
-			},
+			Identifier:    "test-external",
 			TemplateFiles: map[string]string{},
 			AlertmanagerConfig: `global:
   smtp_smarthost: localhost:587
@@ -777,9 +1022,7 @@ receivers:
 		},
 	}
 
-	secretsService := secretsManager.SetupTestService(t, database.ProvideSecretsStore(db.InitTestDB(t)))
-	tc := notifier.NewCrypto(secretsService, nil, log.NewNopLogger())
-	ctx := context.Background()
+	secretsService := secretsManager.SetupTestService(t, database.ProvideSecretsStore(db.InitTestDB(t))) //nolint:staticcheck // legacy shared-DB test setup; migrate to NewTestStore
 
 	c := AlertmanagerConfig{
 		OrgID:         1,
@@ -789,17 +1032,19 @@ receivers:
 		PromoteConfig: true,
 	}
 
-	store := ngfakes.NewFakeKVStore(t)
-	fstore := notifier.NewFileStore(1, store)
-	require.NoError(t, store.Set(ctx, c.OrgID, "alertmanager", notifier.SilencesFilename, ""))
-	require.NoError(t, store.Set(ctx, c.OrgID, "alertmanager", notifier.NotificationLogFilename, ""))
+	moa, _ := newRemoteMOA(t, c, nil, featuremgmt.WithFeatures(featuremgmt.FlagAlertingImportAlertmanagerAPI), secretsService)
 
-	m := metrics.NewRemoteAlertmanagerMetrics(prometheus.NewRegistry())
-	am, err := NewAlertmanager(ctx, c, fstore, tc, NoopAutogenFn, m, tracing.InitializeTracerForTest())
+	dbConfig := func() *ngmodels.AlertConfiguration {
+		raw, err := json.Marshal(cfg)
+		require.NoError(t, err)
+		return &ngmodels.AlertConfiguration{
+			AlertmanagerConfiguration: string(raw),
+			CreatedAt:                 time.Now().Unix(),
+		}
+	}()
+	applied, err := moa.ApplyConfig(context.Background(), 1, dbConfig)
 	require.NoError(t, err)
-
-	err = am.SaveAndApplyConfig(ctx, &cfg)
-	require.NoError(t, err)
+	require.True(t, applied)
 
 	require.Equal(t, len(configSent.GrafanaAlertmanagerConfig.AlertmanagerConfig.Receivers), 2)
 
@@ -811,8 +1056,8 @@ receivers:
 		}
 	}
 	require.NotNil(t, extraReceiver)
-	require.Len(t, extraReceiver.EmailConfigs, 1)
-	require.Equal(t, "alerts@grafana.com", extraReceiver.EmailConfigs[0].To)
+	require.Len(t, extraReceiver.GrafanaManagedReceivers, 1)
+	require.Equal(t, "email", extraReceiver.GrafanaManagedReceivers[0].Type)
 	require.NotEmpty(t, configSent.Hash)
 }
 
@@ -840,38 +1085,29 @@ func TestCompareAndSendConfigurationWithExtraConfigs(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cfg := apimodels.PostableUserConfig{
-		AlertmanagerConfig: apimodels.PostableApiAlertingConfig{
-			Config: apimodels.Config{
-				Route: &apimodels.Route{
+	cfg := v1.AMConfigV1{
+		AlertmanagerConfig: v1.PostableApiAlertingConfig{
+			Config: v1.Config{
+				Route: &v1.Route{
 					Receiver: "grafana-default-email",
 				},
 			},
-			Receivers: []*apimodels.PostableApiReceiver{
-				{
-					Receiver: config.Receiver{Name: "grafana-default-email"},
-					PostableGrafanaReceivers: apimodels.PostableGrafanaReceivers{
-						GrafanaManagedReceivers: []*apimodels.PostableGrafanaReceiver{
-							{
-								Name:     "email receiver",
-								Type:     "email",
-								Settings: apimodels.RawMessage(`{"addresses":"<example@email.com>"}`),
-							},
-						},
+		},
+		Receivers: v1.ReceiversFromSlice([]*v1.PostableApiReceiver{
+			{
+				Name: "grafana-default-email",
+				GrafanaManagedReceivers: []*v1.PostableGrafanaReceiver{
+					{
+						Name:     "email receiver",
+						Type:     "email",
+						Settings: apimodels.RawMessage(`{"addresses":"<example@example.com>"}`),
 					},
 				},
 			},
-		},
-		ExtraConfigs: []apimodels.ExtraConfiguration{
+		}),
+		ExtraConfigs: []v1.ExtraConfiguration{
 			{
 				Identifier: "test-external",
-				MergeMatchers: []*labels.Matcher{
-					{
-						Type:  labels.MatchEqual,
-						Name:  "test",
-						Value: "test",
-					},
-				},
 				AlertmanagerConfig: `global:
   smtp_smarthost: localhost:587
   smtp_from: alerts@grafana.com
@@ -885,7 +1121,7 @@ receivers:
 		},
 	}
 
-	secretsService := secretsManager.SetupTestService(t, database.ProvideSecretsStore(db.InitTestDB(t)))
+	secretsService := secretsManager.SetupTestService(t, database.ProvideSecretsStore(db.InitTestDB(t))) //nolint:staticcheck // legacy shared-DB test setup; migrate to NewTestStore
 	tc := notifier.NewCrypto(secretsService, nil, log.NewNopLogger())
 	ctx := context.Background()
 
@@ -901,23 +1137,19 @@ receivers:
 		PromoteConfig: true,
 	}
 
-	store := ngfakes.NewFakeKVStore(t)
-	fstore := notifier.NewFileStore(1, store)
-	require.NoError(t, store.Set(ctx, c.OrgID, "alertmanager", notifier.SilencesFilename, ""))
-	require.NoError(t, store.Set(ctx, c.OrgID, "alertmanager", notifier.NotificationLogFilename, ""))
+	moa, _ := newRemoteMOA(t, c, nil, featuremgmt.WithFeatures(featuremgmt.FlagAlertingImportAlertmanagerAPI), secretsService)
 
-	m := metrics.NewRemoteAlertmanagerMetrics(prometheus.NewRegistry())
-	am, err := NewAlertmanager(ctx, c, fstore, tc, NoopAutogenFn, m, tracing.InitializeTracerForTest())
+	dbConfig := func() *ngmodels.AlertConfiguration {
+		raw, err := legacy_storage.SerializeAlertmanagerConfig(cfg)
+		require.NoError(t, err)
+		return &ngmodels.AlertConfiguration{
+			AlertmanagerConfiguration: string(raw),
+			CreatedAt:                 time.Now().Unix(),
+		}
+	}()
+	applied, err := moa.ApplyConfig(ctx, 1, dbConfig)
 	require.NoError(t, err)
-
-	configJSON, err := json.Marshal(cfg)
-	require.NoError(t, err)
-	config := &ngmodels.AlertConfiguration{
-		AlertmanagerConfiguration: string(configJSON),
-	}
-
-	err = am.CompareAndSendConfiguration(ctx, config)
-	require.NoError(t, err)
+	require.True(t, applied)
 
 	require.Equal(t, len(configSent.GrafanaAlertmanagerConfig.AlertmanagerConfig.Receivers), 2)
 	found := slices.ContainsFunc(configSent.GrafanaAlertmanagerConfig.AlertmanagerConfig.Receivers, func(rcv *apimodels.PostableApiReceiver) bool {
@@ -948,26 +1180,17 @@ func TestIntegrationRemoteAlertmanagerConfiguration(t *testing.T) {
 		DefaultConfig:     defaultGrafanaConfig,
 	}
 
-	testConfigCreatedAt := time.Now().Unix()
-	testConfig := &ngmodels.AlertConfiguration{
-		AlertmanagerConfiguration: testGrafanaConfig,
-		ConfigurationHash:         "",
-		ConfigurationVersion:      "v2",
-		CreatedAt:                 testConfigCreatedAt,
-		OrgID:                     1,
-	}
+	var testConfigCreatedAt int64
 
 	store := ngfakes.NewFakeKVStore(t)
-	fstore := notifier.NewFileStore(cfg.OrgID, store)
+	secretsService := secretsManager.SetupTestService(t, database.ProvideSecretsStore(db.InitTestDB(t))) //nolint:staticcheck // legacy shared-DB test setup; migrate to NewTestStore
+
+	moa, am := newRemoteMOA(t, cfg, nil, featuremgmt.WithFeatures(), secretsService)
+	am.state = notifier.NewFileStore(1, store)
 
 	ctx := context.Background()
 	require.NoError(t, store.Set(ctx, cfg.OrgID, "alertmanager", notifier.SilencesFilename, testSilence1))
 	require.NoError(t, store.Set(ctx, cfg.OrgID, "alertmanager", notifier.NotificationLogFilename, testNflog1))
-
-	secretsService := secretsManager.SetupTestService(t, database.ProvideSecretsStore(db.InitTestDB(t)))
-	m := metrics.NewRemoteAlertmanagerMetrics(prometheus.NewRegistry())
-	am, err := NewAlertmanager(ctx, cfg, fstore, notifier.NewCrypto(secretsService, nil, log.NewNopLogger()), NoopAutogenFn, m, tracing.InitializeTracerForTest())
-	require.NoError(t, err)
 
 	encodedFullState, err := am.getFullState(ctx)
 	require.NoError(t, err)
@@ -983,10 +1206,21 @@ func TestIntegrationRemoteAlertmanagerConfiguration(t *testing.T) {
 		require.Equal(t, "Error response from the Mimir API: alertmanager storage object not found", err.Error())
 	}
 
+	expectedSentConfig := func(cfg string) client.GrafanaAlertmanagerConfig {
+		postable, err := loadDBModel([]byte(cfg))
+		require.NoError(t, err)
+		return client.GrafanaAlertmanagerConfig{
+			AlertmanagerConfig: dbAlertingConfigToAPI(postable.AlertmanagerConfig),
+			Templates:          definition.TemplatesMapToPostableAPITemplates(postable.TemplateFiles, definition.GrafanaTemplateKind),
+		}
+	}
+
 	// Using `ApplyConfig` as a heuristic of a function that gets called when the Alertmanager starts
 	// We call it as if the Alertmanager were starting.
 	{
-		require.NoError(t, am.ApplyConfig(ctx, testConfig))
+		applied, err := moa.ApplyConfig(ctx, 1, &ngmodels.AlertConfiguration{AlertmanagerConfiguration: testGrafanaConfig, CreatedAt: time.Now().Unix()})
+		require.NoError(t, err)
+		require.True(t, applied)
 
 		// First, we need to verify that the readiness check passes.
 		require.True(t, am.Ready())
@@ -995,23 +1229,25 @@ func TestIntegrationRemoteAlertmanagerConfiguration(t *testing.T) {
 		config, err := am.mimirClient.GetGrafanaAlertmanagerConfig(ctx)
 		require.NoError(t, err)
 
-		rawCfg, err := json.Marshal(config.GrafanaAlertmanagerConfig)
-		require.NoError(t, err)
-		require.JSONEq(t, testGrafanaConfig, string(rawCfg))
-		require.Equal(t, testConfigCreatedAt, config.CreatedAt)
-		require.Equal(t, testConfig.Default, config.Default)
+		verifyAutogenExistsAndRemove(t, config)
+
+		require.Empty(t, cmp.Diff(expectedSentConfig(testGrafanaConfig), config.GrafanaAlertmanagerConfig, cmpopts.EquateEmpty(), cmpopts.IgnoreUnexported(time.Location{})))
+		require.False(t, config.Default)
 
 		state, err := am.mimirClient.GetGrafanaAlertmanagerState(ctx)
 		require.NoError(t, err)
 		require.Equal(t, encodedFullState, state.State)
+
+		testConfigCreatedAt = config.CreatedAt
 	}
 
-	// Calling `ApplyConfig` again with a changed configuration and state yields no effect.
+	// Calling `ApplyConfig` again with an unchanged configuration and state yields no effect.
 	{
 		require.NoError(t, store.Set(ctx, cfg.OrgID, "alertmanager", "silences", testSilence2))
 		require.NoError(t, store.Set(ctx, cfg.OrgID, "alertmanager", "notifications", testNflog2))
-		testConfig.CreatedAt = time.Now().Unix()
-		require.NoError(t, am.ApplyConfig(ctx, testConfig))
+		applied, err := moa.ApplyConfig(ctx, 1, &ngmodels.AlertConfiguration{AlertmanagerConfiguration: testGrafanaConfig, CreatedAt: time.Now().Unix()})
+		require.NoError(t, err)
+		require.False(t, applied)
 
 		// The remote Alertmanager continues to be ready.
 		require.True(t, am.Ready())
@@ -1020,9 +1256,9 @@ func TestIntegrationRemoteAlertmanagerConfiguration(t *testing.T) {
 		config, err := am.mimirClient.GetGrafanaAlertmanagerConfig(ctx)
 		require.NoError(t, err)
 
-		rawCfg, err := json.Marshal(config.GrafanaAlertmanagerConfig)
-		require.NoError(t, err)
-		require.JSONEq(t, testGrafanaConfig, string(rawCfg))
+		verifyAutogenExistsAndRemove(t, config)
+
+		require.Empty(t, cmp.Diff(expectedSentConfig(testGrafanaConfig), config.GrafanaAlertmanagerConfig, cmpopts.EquateEmpty(), cmpopts.IgnoreUnexported(time.Location{})))
 		require.Equal(t, testConfigCreatedAt, config.CreatedAt)
 		require.False(t, config.Default)
 
@@ -1035,16 +1271,9 @@ func TestIntegrationRemoteAlertmanagerConfiguration(t *testing.T) {
 	// `SaveAndApplyConfig` is called whenever a user manually changes the Alertmanager configuration.
 	// Calling this method should decrypt and send a configuration to the remote Alertmanager.
 	{
-		postableCfg, err := notifier.Load([]byte(testGrafanaConfigWithSecret))
+		postableCfg, err := loadDBModel([]byte(testGrafanaConfigWithSecret))
 		require.NoError(t, err)
-		encryptedReceivers, err := notifier.EncryptedReceivers(postableCfg.AlertmanagerConfig.Receivers, func(payload string) (string, error) {
-			encrypted, err := secretsService.Encrypt(context.Background(), []byte(payload), secrets.WithoutScope())
-			if err != nil {
-				return "", err
-			}
-			return base64.StdEncoding.EncodeToString(encrypted), nil
-		})
-		postableCfg.AlertmanagerConfig.Receivers = encryptedReceivers
+		postableCfg.AlertmanagerConfig.Receivers, err = encryptedGrafanaReceivers(postableCfg.AlertmanagerConfig.Receivers, notifier.EncryptIntegrationSettings(context.Background(), secretsService))
 		require.NoError(t, err)
 
 		// The encrypted configuration should be different than the one we will send.
@@ -1053,8 +1282,9 @@ func TestIntegrationRemoteAlertmanagerConfiguration(t *testing.T) {
 		require.NotEqual(t, testGrafanaConfigWithSecret, encryptedConfig)
 
 		// Call `SaveAndApplyConfig` with the encrypted configuration.
+		applied, err := moa.ApplyConfig(ctx, 1, &ngmodels.AlertConfiguration{AlertmanagerConfiguration: string(encryptedConfig), CreatedAt: time.Now().Unix()})
 		require.NoError(t, err)
-		require.NoError(t, am.SaveAndApplyConfig(ctx, postableCfg))
+		require.True(t, applied)
 
 		// Check that the original configuration is not modified (decrypted).
 		currentJSON, err := json.Marshal(postableCfg)
@@ -1064,47 +1294,42 @@ func TestIntegrationRemoteAlertmanagerConfiguration(t *testing.T) {
 		// Check that the configuration was uploaded to the remote Alertmanager.
 		config, err := am.mimirClient.GetGrafanaAlertmanagerConfig(ctx)
 		require.NoError(t, err)
-		got, err := json.Marshal(config.GrafanaAlertmanagerConfig)
-		require.NoError(t, err)
 
-		require.JSONEq(t, testGrafanaConfigWithSecret, string(got))
+		verifyAutogenExistsAndRemove(t, config)
+
+		require.Empty(t, cmp.Diff(expectedSentConfig(testGrafanaConfigWithSecret), config.GrafanaAlertmanagerConfig, cmpopts.EquateEmpty(), cmpopts.IgnoreUnexported(time.Location{})))
 
 		require.False(t, config.Default)
-
-		// An error while adding auto-generated rutes should be returned.
-		am.autogenFn = errAutogenFn
-		require.ErrorIs(t, am.SaveAndApplyConfig(ctx, postableCfg), errTest)
-		am.autogenFn = NoopAutogenFn
 	}
 
-	// `SaveAndApplyDefaultConfig` should send the default Alertmanager configuration to the remote Alertmanager.
+	// Calling `ApplyConfig` with the default config should send Default=true.
 	{
-		require.NoError(t, am.SaveAndApplyDefaultConfig(ctx))
+		applied, err := moa.ApplyConfig(ctx, 1, &ngmodels.AlertConfiguration{AlertmanagerConfiguration: am.defaultConfig, CreatedAt: time.Now().Unix()})
+		require.NoError(t, err)
+		require.True(t, applied)
 
-		// Check that the default configuration was uploaded.
+		// The remote Alertmanager continues to be ready.
+		require.True(t, am.Ready())
+
+		// Next, we need to verify that the config that was uploaded remains the same.
 		config, err := am.mimirClient.GetGrafanaAlertmanagerConfig(ctx)
 		require.NoError(t, err)
 
-		pCfg, err := notifier.Load([]byte(defaultGrafanaConfig))
-		require.NoError(t, err)
-
-		want, err := json.Marshal(pCfg)
-		require.NoError(t, err)
-
-		got, err := json.Marshal(config.GrafanaAlertmanagerConfig)
-		require.NoError(t, err)
-
-		require.JSONEq(t, string(want), string(got))
 		require.True(t, config.Default)
-
-		// An error while adding auto-generated rutes should be returned.
-		am.autogenFn = errAutogenFn
-		require.ErrorIs(t, am.SaveAndApplyDefaultConfig(ctx), errTest)
-		am.autogenFn = NoopAutogenFn
 	}
 
-	// TODO: Now, shutdown the Alertmanager and we expect the latest configuration to be uploaded.
 	{
+		// Invalid contact point routing while adding auto-generated routes should be ignored.
+		moa, _ := newRemoteMOA(t, cfg, map[int64]map[ngmodels.AlertRuleKey]ngmodels.ContactPointRouting{
+			1: {
+				ngmodels.AlertRuleKey{OrgID: 1, UID: "rule-uid-test"}: {
+					Receiver: "some non-existent receiver",
+				},
+			},
+		}, featuremgmt.WithFeatures(), secretsService)
+		applied, err := moa.ApplyConfig(ctx, 1, &ngmodels.AlertConfiguration{AlertmanagerConfiguration: testGrafanaConfig, CreatedAt: time.Now().Unix()})
+		require.NoError(t, err)
+		require.True(t, applied)
 	}
 }
 
@@ -1128,9 +1353,7 @@ func TestIntegrationRemoteAlertmanagerGetStatus(t *testing.T) {
 
 	ctx := context.Background()
 	secretsService := secretsManager.SetupTestService(t, fakes.NewFakeSecretsStore())
-	m := metrics.NewRemoteAlertmanagerMetrics(prometheus.NewRegistry())
-	am, err := NewAlertmanager(ctx, cfg, nil, notifier.NewCrypto(secretsService, nil, log.NewNopLogger()), NoopAutogenFn, m, tracing.InitializeTracerForTest())
-	require.NoError(t, err)
+	_, am := newRemoteMOA(t, cfg, nil, featuremgmt.WithFeatures(), secretsService)
 
 	// We should get the default Cloud Alertmanager configuration.
 	status, err := am.GetStatus(ctx)
@@ -1160,9 +1383,7 @@ func TestIntegrationRemoteAlertmanagerSilences(t *testing.T) {
 
 	ctx := context.Background()
 	secretsService := secretsManager.SetupTestService(t, fakes.NewFakeSecretsStore())
-	m := metrics.NewRemoteAlertmanagerMetrics(prometheus.NewRegistry())
-	am, err := NewAlertmanager(ctx, cfg, nil, notifier.NewCrypto(secretsService, nil, log.NewNopLogger()), NoopAutogenFn, m, tracing.InitializeTracerForTest())
-	require.NoError(t, err)
+	_, am := newRemoteMOA(t, cfg, nil, featuremgmt.WithFeatures(), secretsService)
 
 	// We should have no silences at first.
 	silences, err := am.ListSilences(ctx, []string{})
@@ -1244,9 +1465,7 @@ func TestIntegrationRemoteAlertmanagerAlerts(t *testing.T) {
 
 	ctx := context.Background()
 	secretsService := secretsManager.SetupTestService(t, fakes.NewFakeSecretsStore())
-	m := metrics.NewRemoteAlertmanagerMetrics(prometheus.NewRegistry())
-	am, err := NewAlertmanager(ctx, cfg, nil, notifier.NewCrypto(secretsService, nil, log.NewNopLogger()), NoopAutogenFn, m, tracing.InitializeTracerForTest())
-	require.NoError(t, err)
+	_, am := newRemoteMOA(t, cfg, nil, featuremgmt.WithFeatures(), secretsService)
 
 	// Wait until the Alertmanager is ready to send alerts.
 	require.NoError(t, am.checkReadiness(ctx))
@@ -1267,9 +1486,9 @@ func TestIntegrationRemoteAlertmanagerAlerts(t *testing.T) {
 	// Let's create two active alerts and one expired one.
 	// UTF-8 label names should be preserved.
 	utf8LabelName := "test utf-8 label 😳"
-	alert1 := genAlert(true, map[string]string{utf8LabelName: "test_1", "empty": "", alertingModels.NamespaceUIDLabel: "test_1"})
-	alert2 := genAlert(true, map[string]string{utf8LabelName: "test_2", "empty": "", alertingModels.NamespaceUIDLabel: "test_2"})
-	alert3 := genAlert(false, map[string]string{utf8LabelName: "test_3", "empty": "", alertingModels.NamespaceUIDLabel: "test_3"})
+	alert1 := genAlert(true, map[string]string{utf8LabelName: "test_1", "empty": "", "": "empty_name", alertingModels.NamespaceUIDLabel: "test_1"})
+	alert2 := genAlert(true, map[string]string{utf8LabelName: "test_2", "empty": "", "": "empty_name", alertingModels.NamespaceUIDLabel: "test_2"})
+	alert3 := genAlert(false, map[string]string{utf8LabelName: "test_3", "empty": "", "": "empty_name", alertingModels.NamespaceUIDLabel: "test_3"})
 	postableAlerts := apimodels.PostableAlerts{
 		PostableAlerts: []amv2.PostableAlert{alert1, alert2, alert3},
 	}
@@ -1287,12 +1506,13 @@ func TestIntegrationRemoteAlertmanagerAlerts(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, len(alertGroups))
 
-	// Labels with empty values and the namespace UID label should be removed.
+	// Labels with empty names, empty values, and the namespace UID label should be removed.
 	// UTF-8 label names should remain unchanged.
 	for _, a := range alertGroups {
 		require.Len(t, a.Alerts, 2)
 		for _, a := range a.Alerts {
 			require.NotContains(t, a.Labels, "empty")
+			require.NotContains(t, a.Labels, "")
 			require.NotContains(t, a.Labels, alertingModels.NamespaceUIDLabel)
 			require.Contains(t, a.Labels, utf8LabelName)
 		}
@@ -1320,18 +1540,16 @@ func TestIntegrationRemoteAlertmanagerReceivers(t *testing.T) {
 
 	ctx := context.Background()
 	secretsService := secretsManager.SetupTestService(t, fakes.NewFakeSecretsStore())
-	m := metrics.NewRemoteAlertmanagerMetrics(prometheus.NewRegistry())
-	am, err := NewAlertmanager(ctx, cfg, nil, notifier.NewCrypto(secretsService, nil, log.NewNopLogger()), NoopAutogenFn, m, tracing.InitializeTracerForTest())
-	require.NoError(t, err)
+	_, am := newRemoteMOA(t, cfg, nil, featuremgmt.WithFeatures(), secretsService)
 
 	// We should start with the default config.
 	rcvs, err := am.GetReceivers(ctx)
 	require.NoError(t, err)
-	require.Equal(t, []apimodels.Receiver{
+	require.Equal(t, []alertingModels.ReceiverStatus{
 		{
 			Active:       true,
 			Name:         "empty-receiver",
-			Integrations: []apimodels.Integration{},
+			Integrations: []alertingModels.IntegrationStatus{},
 		},
 	}, rcvs)
 }
@@ -1357,9 +1575,7 @@ func TestIntegrationRemoteAlertmanagerTestTemplates(t *testing.T) {
 
 	ctx := context.Background()
 	secretsService := secretsManager.SetupTestService(t, fakes.NewFakeSecretsStore())
-	m := metrics.NewRemoteAlertmanagerMetrics(prometheus.NewRegistry())
-	am, err := NewAlertmanager(ctx, cfg, nil, notifier.NewCrypto(secretsService, nil, log.NewNopLogger()), NoopAutogenFn, m, tracing.InitializeTracerForTest())
-	require.NoError(t, err)
+	_, am := newRemoteMOA(t, cfg, nil, featuremgmt.WithFeatures(), secretsService)
 
 	// Valid template
 	c := apimodels.TestTemplatesConfigBodyParams{
@@ -1395,6 +1611,45 @@ func TestIntegrationRemoteAlertmanagerTestTemplates(t *testing.T) {
 	require.Equal(t, notify.ExecutionError, res.Errors[0].Kind)
 }
 
+func TestIntegrationRemoteAlertmanagerTestIntegration(t *testing.T) {
+	testutil.SkipIntegrationTestInShortMode(t)
+
+	amURL, ok := os.LookupEnv("AM_URL")
+	if !ok {
+		t.Skip("No Alertmanager URL provided")
+	}
+
+	tenantID := os.Getenv("AM_TENANT_ID")
+	password := os.Getenv("AM_PASSWORD")
+
+	cfg := AlertmanagerConfig{
+		OrgID:             1,
+		URL:               amURL,
+		TenantID:          tenantID,
+		BasicAuthPassword: password,
+		DefaultConfig:     defaultGrafanaConfig,
+	}
+
+	ctx := context.Background()
+	secretsService := secretsManager.SetupTestService(t, fakes.NewFakeSecretsStore())
+	_, am := newRemoteMOA(t, cfg, nil, featuremgmt.WithFeatures(), secretsService)
+
+	integration := ngmodels.IntegrationGen(ngmodels.IntegrationMuts.WithValidConfig("webhook"))()
+	integration.Settings["url"] = "grafana://noop" // TODO remove later if https://github.com/grafana/alerting/pull/465 merged
+	testAlert := alertingModels.TestReceiversConfigAlertParams{
+		Annotations: model.LabelSet{
+			"annotations_label": "annotations_value",
+		},
+		Labels: model.LabelSet{
+			"alertname": "test",
+			"severity":  "critical",
+		},
+	}
+	result, err := am.TestIntegration(ctx, "test-receiver", integration, testAlert)
+	require.NoError(t, err)
+	require.NotEmpty(t, result.LastNotifyAttemptDuration)
+}
+
 func genAlert(active bool, labels map[string]string) amv2.PostableAlert {
 	endsAt := time.Now()
 	if active {
@@ -1410,11 +1665,6 @@ func genAlert(active bool, labels map[string]string) amv2.PostableAlert {
 			Labels:       labels,
 		},
 	}
-}
-
-// errAutogenFn is an AutogenFn that always returns an error.
-func errAutogenFn(_ context.Context, _ log.Logger, _ int64, _ *definition.PostableApiAlertingConfig, _ notifier.InvalidReceiversAction) error {
-	return errTest
 }
 
 const defaultCloudAMConfig = `
@@ -1437,3 +1687,172 @@ route:
 receivers:
     - name: empty-receiver
 `
+
+func newRemoteMOA(t *testing.T, cfg AlertmanagerConfig, notificationSettings map[int64]map[ngmodels.AlertRuleKey]ngmodels.ContactPointRouting, features featuremgmt.FeatureToggles,
+	secretsService *secretsManager.SecretsService, //nolint:staticcheck // SA1019: Legacy envelope encryption for single-tenant feature
+) (*notifier.MultiOrgAlertmanager, *Alertmanager) {
+	cfgStore := notifier.NewFakeNotificationStore(t, notificationSettings)
+	testCrypto := notifier.NewCrypto(secretsService, nil, log.NewNopLogger())
+	fstore := notifier.NewFileStore(1, ngfakes.NewFakeKVStore(t))
+
+	am, err := NewAlertmanager(
+		context.Background(),
+		cfg,
+		fstore,
+		testCrypto,
+		metrics.NewRemoteAlertmanagerMetrics(prometheus.NewRegistry()),
+		tracing.InitializeTracerForTest(),
+		features,
+	)
+	require.NoError(t, err)
+
+	return notifier.NewTestMultiOrgAlertmanager(t,
+		notifier.WithFeatureToggles(am.features),
+		notifier.WithSecretService(secretsService),
+		notifier.WithConfigStore(cfgStore),
+		notifier.WithAlertmanagers(map[int64]notifier.Alertmanager{
+			1: am,
+		}),
+		notifier.WithSkipLoad(),
+	), am
+}
+
+// verifyAutogenExistsAndRemove is a helper function to ensure autogenerated routes were created but without validating them exactly.
+func verifyAutogenExistsAndRemove(t *testing.T, cfg *client.UserGrafanaConfig) {
+	// First ensure there are some autogenerated routes.
+	require.Truef(t, slices.ContainsFunc(cfg.GrafanaAlertmanagerConfig.AlertmanagerConfig.Route.Routes, func(route *apimodels.Route) bool {
+		if !isAutogenRoute(route) {
+			return false
+		}
+		return len(route.Routes) > 0
+	}), "No autogenerated routes found")
+	// Now remove them for the config comparison.
+	removeAutogenConfigIfExists(cfg.GrafanaAlertmanagerConfig.AlertmanagerConfig.Route)
+}
+
+func isAutogenRoute(route *apimodels.Route) bool {
+	return notifier.IsAutogeneratedRoot(route)
+}
+
+func removeAutogenConfigIfExists(route *apimodels.Route) {
+	route.Routes = slices.DeleteFunc(route.Routes, func(route *apimodels.Route) bool {
+		return isAutogenRoute(route)
+	})
+}
+
+func loadDBModel(rawConfig []byte) (*v1store.AMConfigDB, error) {
+	cfg := &v1store.AMConfigDB{}
+
+	if err := json.Unmarshal(rawConfig, cfg); err != nil {
+		return nil, fmt.Errorf("unable to parse Alertmanager configuration: %w", err)
+	}
+
+	return cfg, nil
+}
+
+// receiverDBToAPI converts the persisted ReceiverDB shape into the shared upstream
+// definition.PostableApiReceiver.
+func receiverDBToAPI(r *v1store.ReceiverDB) *definition.PostableApiReceiver {
+	return &definition.PostableApiReceiver{
+		Name:                    r.Name,
+		GrafanaManagedReceivers: integrationsDBToAPI(r.GrafanaManagedReceivers),
+	}
+}
+
+// receiverAPIToDB converts the shared upstream definition.PostableApiReceiver into the
+// persisted ReceiverDB shape.
+func receiverAPIToDB(r *definition.PostableApiReceiver) *v1store.ReceiverDB {
+	return &v1store.ReceiverDB{
+		Name:                    r.Name,
+		GrafanaManagedReceivers: integrationsAPIToDB(r.GrafanaManagedReceivers),
+	}
+}
+
+func integrationsDBToAPI(in []*v1store.PostableGrafanaReceiverDB) []*definition.PostableGrafanaReceiver {
+	out := make([]*definition.PostableGrafanaReceiver, 0, len(in))
+	for _, r := range in {
+		out = append(out, &definition.PostableGrafanaReceiver{
+			UID:                   r.UID,
+			Name:                  r.Name,
+			Type:                  r.Type,
+			Version:               r.Version,
+			DisableResolveMessage: r.DisableResolveMessage,
+			Settings:              r.Settings,
+			SecureSettings:        r.SecureSettings,
+		})
+	}
+	return out
+}
+
+func integrationsAPIToDB(in []*definition.PostableGrafanaReceiver) []*v1store.PostableGrafanaReceiverDB {
+	out := make([]*v1store.PostableGrafanaReceiverDB, 0, len(in))
+	for _, r := range in {
+		out = append(out, &v1store.PostableGrafanaReceiverDB{
+			UID:                   r.UID,
+			Name:                  r.Name,
+			Type:                  r.Type,
+			Version:               r.Version,
+			DisableResolveMessage: r.DisableResolveMessage,
+			Settings:              r.Settings,
+			SecureSettings:        r.SecureSettings,
+		})
+	}
+	return out
+}
+
+// encryptedGrafanaReceivers encrypts each receiver's secure settings.
+func encryptedGrafanaReceivers(receivers []*v1store.ReceiverDB, encryptFn ngmodels.EncryptFn) ([]*v1store.ReceiverDB, error) {
+	encrypted := make([]*v1store.ReceiverDB, len(receivers))
+	for i, r := range receivers {
+		// We don't care about the provenance here, so we pass ProvenanceNone.
+		rcv, err := PostableApiReceiverToReceiver(receiverDBToAPI(r), ngmodels.ProvenanceNone, ngmodels.ResourceOriginGrafana)
+		if err != nil {
+			return nil, err
+		}
+
+		if err := rcv.Encrypt(encryptFn); err != nil {
+			return nil, fmt.Errorf("failed to encrypt receiver %q: %w", rcv.Name, err)
+		}
+
+		postable, err := ReceiverToPostableApiReceiver(rcv)
+		if err != nil {
+			return nil, fmt.Errorf("failed to convert Receiver %q to APIReceiver: %w", rcv.Name, err)
+		}
+		encrypted[i] = receiverAPIToDB(postable)
+	}
+	return encrypted, nil
+}
+
+// dbAlertingConfigToAPI converts the persisted DB shape of the alerting config into the
+// public/API-compatible representation used by client.GrafanaAlertmanagerConfig in these tests.
+func dbAlertingConfigToAPI(in v1store.AlertingConfigDB) definition.PostableApiAlertingConfig {
+	receivers := make([]*definition.PostableApiReceiver, 0, len(in.Receivers))
+	for _, r := range in.Receivers {
+		receivers = append(receivers, receiverDBToAPI(r))
+	}
+	timeIntervals := make([]config.TimeInterval, 0, len(in.TimeIntervals))
+	for _, ti := range in.TimeIntervals {
+		timeIntervals = append(timeIntervals, config.TimeInterval{Name: ti.Name, TimeIntervals: ti.TimeIntervals})
+	}
+	muteTimeIntervals := make([]config.MuteTimeInterval, 0, len(in.MuteTimeIntervals))
+	for _, mti := range in.MuteTimeIntervals {
+		muteTimeIntervals = append(muteTimeIntervals, config.MuteTimeInterval{Name: mti.Name, TimeIntervals: mti.TimeIntervals})
+	}
+	return definition.PostableApiAlertingConfig{
+		Config: definition.Config{
+			Global:            nil, // Grafana does not have global.
+			Route:             notifier.RouteToAPI(v1.RouteToModel(in.Route)),
+			InhibitRules:      in.InhibitRules,
+			TimeIntervals:     timeIntervals,
+			MuteTimeIntervals: muteTimeIntervals,
+			Templates:         nil, // we do not use this.
+		},
+		Receivers: receivers,
+	}
+}
+
+func mustToAMConfigDB(t *testing.T, in *v1.AMConfigV1) v1store.AMConfigDB {
+	dbModel, err := v1.ToDBModel(in)
+	require.NoError(t, err)
+	return *dbModel
+}

@@ -6,17 +6,23 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/bwmarrin/snowflake"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/grafana/grafana/pkg/apimachinery/validation"
+	"github.com/grafana/grafana/pkg/storage/unified/resource/kv"
 )
 
 const (
-	eventsSection        = "unified/events"
+	eventsSection        = kv.EventsSection
 	deleteEventBatchSize = 50
+	readEventBatchSize   = 50
 )
 
 // eventStore is a store for events.
@@ -30,8 +36,9 @@ type EventKey struct {
 	Resource        string
 	Name            string
 	ResourceVersion int64
-	Action          DataAction
+	Action          kv.DataAction
 	Folder          string
+	GUID            string
 }
 
 func (k EventKey) String() string {
@@ -39,9 +46,6 @@ func (k EventKey) String() string {
 }
 
 func (k EventKey) Validate() error {
-	if k.Namespace == "" {
-		return NewValidationError("namespace", k.Namespace, ErrNamespaceRequired)
-	}
 	if k.ResourceVersion < 0 {
 		return errors.New(ErrResourceVersionInvalid)
 	}
@@ -49,9 +53,8 @@ func (k EventKey) Validate() error {
 		return NewValidationError("action", string(k.Action), ErrActionRequired)
 	}
 
-	// Validate each field against the naming rules
 	// Validate naming conventions for all required fields
-	if k.Namespace != clusterScopeNamespace {
+	if k.Namespace != "" {
 		if err := validation.IsValidNamespace(k.Namespace); err != nil {
 			return NewValidationError("namespace", k.Namespace, err[0])
 		}
@@ -80,14 +83,16 @@ func (k EventKey) Validate() error {
 }
 
 type Event struct {
-	Namespace       string     `json:"namespace"`
-	Group           string     `json:"group"`
-	Resource        string     `json:"resource"`
-	Name            string     `json:"name"`
-	ResourceVersion int64      `json:"resource_version"`
-	Action          DataAction `json:"action"`
-	Folder          string     `json:"folder"`
-	PreviousRV      int64      `json:"previous_rv"`
+	Namespace       string        `json:"namespace"`
+	Group           string        `json:"group"`
+	Resource        string        `json:"resource"`
+	Name            string        `json:"name"`
+	ResourceVersion int64         `json:"resource_version"`
+	Action          kv.DataAction `json:"action"`
+	Folder          string        `json:"folder"`
+	PreviousRV      int64         `json:"previous_rv"`
+	PreviousAction  kv.DataAction `json:"previous_action,omitempty"`
+	PreviousFolder  string        `json:"previous_folder"`
 }
 
 func newEventStore(kv KV) *eventStore {
@@ -114,7 +119,7 @@ func ParseEventKey(key string) (EventKey, error) {
 		Group:           parts[2],
 		Resource:        parts[3],
 		Name:            parts[4],
-		Action:          DataAction(parts[5]),
+		Action:          kv.DataAction(parts[5]),
 		Folder:          parts[6],
 	}, nil
 }
@@ -122,6 +127,9 @@ func ParseEventKey(key string) (EventKey, error) {
 // LastEventKey returns the Event Key of the event with the highest resource version.
 // If no events are found, it returns ErrNotFound.
 func (n *eventStore) LastEventKey(ctx context.Context) (EventKey, error) {
+	ctx, span := tracer.Start(ctx, "resource.eventStore.LastEventKey")
+	defer span.End()
+
 	for key, err := range n.kv.Keys(ctx, eventsSection, ListOptions{Sort: SortOrderDesc, Limit: 1}) {
 		if err != nil {
 			return EventKey{}, err
@@ -152,6 +160,11 @@ func (n *eventStore) Save(ctx context.Context, event Event) error {
 		return fmt.Errorf("invalid event key: %w", err)
 	}
 
+	ctx, span := tracer.Start(ctx, "resource.eventStore.Save", trace.WithAttributes(
+		attribute.String("action", string(event.Action)),
+	))
+	defer span.End()
+
 	writer, err := n.kv.Save(ctx, eventsSection, eventKey.String())
 	if err != nil {
 		return err
@@ -170,26 +183,36 @@ func (n *eventStore) Get(ctx context.Context, key EventKey) (Event, error) {
 		return Event{}, fmt.Errorf("invalid event key: %w", err)
 	}
 
+	ctx, span := tracer.Start(ctx, "resource.eventStore.Get")
+	defer span.End()
+
 	reader, err := n.kv.Get(ctx, eventsSection, key.String())
 	if err != nil {
 		return Event{}, err
 	}
-	defer func() { _ = reader.Close() }()
+	data, err := kv.ReadAllAndClose(reader)
+	if err != nil {
+		return Event{}, err
+	}
 	var event Event
-	if err = json.NewDecoder(reader).Decode(&event); err != nil {
+	if err = json.Unmarshal(data, &event); err != nil {
 		return Event{}, err
 	}
 	return event, nil
 }
 
 // ListSince returns a sequence of events since the given resource version.
-func (n *eventStore) ListKeysSince(ctx context.Context, sinceRV int64) iter.Seq2[string, error] {
+func (n *eventStore) ListKeysSince(ctx context.Context, sinceRV int64, sortOrder SortOrder) iter.Seq2[string, error] {
+	ctx, span := tracer.Start(ctx, "resource.eventStore.ListKeysSince", trace.WithAttributes(
+		attribute.Int64("sinceRV", sinceRV),
+	))
 	opts := ListOptions{
-		Sort:     SortOrderAsc,
+		Sort:     sortOrder,
 		StartKey: fmt.Sprintf("%d", sinceRV),
 	}
 	return func(yield func(string, error) bool) {
-		for evtKey, err := range n.kv.Keys(ctx, eventsSection, opts) {
+		defer span.End()
+		for evtKey, err := range pagedKeys(ctx, n.kv, eventsSection, opts, keyPageSize) {
 			if err != nil {
 				yield("", err)
 				return
@@ -201,37 +224,129 @@ func (n *eventStore) ListKeysSince(ctx context.Context, sinceRV int64) iter.Seq2
 	}
 }
 
+// ListSince returns events at or above sinceRV, in ascending key order.
 func (n *eventStore) ListSince(ctx context.Context, sinceRV int64) iter.Seq2[Event, error] {
 	return func(yield func(Event, error) bool) {
-		for evtKey, err := range n.ListKeysSince(ctx, sinceRV) {
+		ctx, span := tracer.Start(ctx, "resource.eventStore.ListSince", trace.WithAttributes(
+			attribute.Int64("sinceRV", sinceRV),
+		))
+		defer span.End()
+
+		if err := ctx.Err(); err != nil {
+			yield(Event{}, err)
+			return
+		}
+
+		batch := make([]string, 0, readEventBatchSize)
+		flush := func() bool {
+			if err := ctx.Err(); err != nil {
+				yield(Event{}, err)
+				return false
+			}
+			// Finish both KV iterators before yielding: consumers must not pin a DB cursor.
+			events, err := n.readEventPage(ctx, batch)
+			if err != nil {
+				yield(Event{}, err)
+				return false
+			}
+			for _, event := range events {
+				if !yield(event, nil) {
+					return false
+				}
+			}
+			batch = batch[:0]
+			return true
+		}
+
+		opts := ListOptions{StartKey: fmt.Sprintf("%d", sinceRV), Sort: SortOrderAsc}
+		for key, err := range pagedKeys(ctx, n.kv, eventsSection, opts, keyPageSize) {
 			if err != nil {
 				yield(Event{}, err)
 				return
 			}
-
-			reader, err := n.kv.Get(ctx, eventsSection, evtKey)
-			if err != nil {
-				yield(Event{}, err)
+			batch = append(batch, key)
+			if len(batch) == readEventBatchSize && !flush() {
 				return
 			}
-
-			var event Event
-			if err := json.NewDecoder(reader).Decode(&event); err != nil {
-				_ = reader.Close()
-				yield(Event{}, err)
-				return
-			}
-
-			_ = reader.Close()
-			if !yield(event, nil) {
-				return
-			}
+		}
+		if err := ctx.Err(); err != nil {
+			yield(Event{}, err)
+			return
+		}
+		if len(batch) > 0 {
+			flush()
 		}
 	}
 }
 
+func (n *eventStore) readEventPage(ctx context.Context, keys []string) ([]Event, error) {
+	events := make([]Event, 0, len(keys))
+	for pair, err := range n.kv.BatchGet(ctx, eventsSection, keys) {
+		if err != nil {
+			if pair.Value != nil {
+				_ = pair.Value.Close()
+			}
+			return nil, err
+		}
+		if pair.Value == nil {
+			return nil, fmt.Errorf("event record %q has no reader", pair.Key)
+		}
+		data, err := kv.ReadAllAndClose(pair.Value)
+		if err != nil {
+			return nil, err
+		}
+		var event Event
+		if err := json.Unmarshal(data, &event); err != nil {
+			return nil, err
+		}
+		key := EventKey{
+			Namespace: event.Namespace, Group: event.Group, Resource: event.Resource, Name: event.Name,
+			ResourceVersion: event.ResourceVersion, Action: event.Action, Folder: event.Folder,
+		}
+		if err := key.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid event record %q: %w", pair.Key, err)
+		}
+		if key.String() != pair.Key {
+			return nil, fmt.Errorf("event record does not match key %q", pair.Key)
+		}
+		events = append(events, event)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return events, nil
+}
+
+// latest reads metadata at or below throughRV newest-first
+func (n *eventStore) latest(ctx context.Context, limit int, throughRV int64) ([]Event, error) {
+	keys := make([]string, 0, limit)
+	opts := ListOptions{Sort: SortOrderDesc, Limit: int64(limit)}
+	if throughRV < math.MaxInt64 {
+		opts.EndKey = fmt.Sprintf("%d", throughRV+1)
+	}
+	for key, err := range n.kv.Keys(ctx, eventsSection, opts) {
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	events := make([]Event, 0, len(keys))
+	for page := range slices.Chunk(keys, readEventBatchSize) {
+		batch, err := n.readEventPage(ctx, page)
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, batch...)
+	}
+	slices.Reverse(events)
+	return events, nil
+}
+
 // CleanupOldEvents deletes events older than the specified retention period.
 func (n *eventStore) CleanupOldEvents(ctx context.Context, cutoff time.Time) (int, error) {
+	ctx, span := tracer.Start(ctx, "resource.eventStore.CleanupOldEvents")
+	defer span.End()
+
 	// Keys are stored in the format of "resource_version~namespace~group~resource~name"
 	// With a start key of "1" and an end key of the cutoff time we can get all expired events.
 	endKey := fmt.Sprintf("%d", snowflakeFromTime(cutoff))
@@ -256,6 +371,11 @@ func (n *eventStore) CleanupOldEvents(ctx context.Context, cutoff time.Time) (in
 // batchDelete deletes multiple events in batches.
 // Keys are processed in batches (default 50).
 func (n *eventStore) batchDelete(ctx context.Context, keys []string) error {
+	ctx, span := tracer.Start(ctx, "resource.eventStore.batchDelete", trace.WithAttributes(
+		attribute.Int("batchSize", len(keys)),
+	))
+	defer span.End()
+
 	for len(keys) > 0 {
 		batch := keys
 		if len(batch) > deleteEventBatchSize {
@@ -273,14 +393,14 @@ func (n *eventStore) batchDelete(ctx context.Context, keys []string) error {
 
 // snowflake id with last two sections set to 0 (machine id and sequence)
 func snowflakeFromTime(t time.Time) int64 {
-	return (t.UnixMilli() - snowflake.Epoch) << (snowflake.NodeBits + snowflake.StepBits)
+	return (t.UnixMilli() - resourceVersionEpoch) << resourceVersionTimestampShift
 }
 
-// subtractDurationFromSnowflake subtracts a duration from a snowflake ID by
+// SubtractDurationFromSnowflake subtracts a duration from a snowflake ID by
 // converting it to time, subtracting the duration, and converting back to a snowflake ID
-func subtractDurationFromSnowflake(snowflakeID int64, duration time.Duration) int64 {
+func SubtractDurationFromSnowflake(snowflakeID int64, duration time.Duration) int64 {
 	// Extract timestamp from snowflake (returns milliseconds since epoch)
-	timestamp := snowflake.ID(snowflakeID).Time()
+	timestamp := snowflakeTimestampMillis(snowflakeID)
 	// Convert to time.Time
 	t := time.Unix(0, timestamp*int64(time.Millisecond))
 	// Subtract duration

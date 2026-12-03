@@ -1,40 +1,116 @@
 import { css } from '@emotion/css';
+import { lazy, Suspense, useCallback, useMemo, useState } from 'react';
 
-import { GrafanaTheme2 } from '@grafana/data';
-import { SceneDataLayerProvider, sceneGraph } from '@grafana/scenes';
+import { type GrafanaTheme2 } from '@grafana/data';
+import { type SceneDataLayerProvider, sceneGraph } from '@grafana/scenes';
 import { useStyles2 } from '@grafana/ui';
 
-import { isDashboardDataLayerSetState } from './DashboardDataLayerSet';
+import { annotationEditActions } from '../settings/annotations/actions';
+
+import { DashboardAnnotationsDataLayer } from './DashboardAnnotationsDataLayer';
+import { DashboardDataLayerSet, isDashboardDataLayerSet, isDashboardDataLayerSetState } from './DashboardDataLayerSet';
 import { DashboardScene } from './DashboardScene';
 import { DataLayerControl } from './DataLayerControl';
+import { AnnotationEditActions } from './edit-actions-popover/AnnotationEditActions';
+import { EditActionsPopover } from './edit-actions-popover/EditActionsPopover';
 
-// Renders data layer controls for a dashboard
-export function DashboardDataLayerControls({ dashboard }: { dashboard: DashboardScene }) {
-  // We are not using the default renderer of the data objects here, because the information of where the controls
-  // should be rendered (`.placement`) are set on the underlying annotation layer objects.
-  const state = sceneGraph.getData(dashboard).useState();
-  // It is possible to render the controls for the annotation data layers in separate places using the `placement` property.
-  // In case it's not specified, we are rendering the controls here (default).
-  const isDefaultPlacement = (layer: SceneDataLayerProvider) => layer.state.placement === undefined;
+// The annotation query editor pulls in the standard annotation editor and data source
+// picker, so it is loaded on demand when the user opens the query editor.
+const AnnotationQueryEditorModal = lazy(() =>
+  import(/* webpackChunkName: "dashboard-edit-actions" */ '../settings/annotations/AnnotationQueryEditorModal').then(
+    (m) => ({ default: m.AnnotationQueryEditorModal })
+  )
+);
+
+type DashboardDataLayerControlsProps = {
+  dashboard: DashboardScene;
+  inMenu?: boolean;
+};
+
+export function DashboardDataLayerControls({ dashboard, inMenu }: DashboardDataLayerControlsProps) {
+  // We render controls here (instead of the data layer set's default renderer) to
+  // respect per-layer `placement` and edit-mode visibility rules.
+  const dataLayerSet = sceneGraph.getData(dashboard);
+  const state = dataLayerSet.useState();
+
+  const visibleLayers = useMemo(() => {
+    if (!isDashboardDataLayerSetState(state) || !isDashboardDataLayerSet(dataLayerSet)) {
+      return [];
+    }
+    return state.annotationLayers.filter((layer) => !layer.state.isHidden && layer.state.placement === undefined);
+  }, [state, dataLayerSet]);
+
+  return useMemo(
+    () =>
+      visibleLayers.map((layer) => (
+        <DataLayerControlEditWrapper key={layer.state.key!} layer={layer} inMenu={inMenu} />
+      )),
+    [inMenu, visibleLayers]
+  );
+}
+
+export function DataLayerControlEditWrapper({ layer, inMenu }: { layer: SceneDataLayerProvider; inMenu?: boolean }) {
   const styles = useStyles2(getStyles);
+  const [isQueryEditorOpen, setIsQueryEditorOpen] = useState(false);
 
-  if (isDashboardDataLayerSetState(state)) {
-    return (
-      <>
-        {state.annotationLayers.filter(isDefaultPlacement).map((layer) => (
-          <div key={layer.state.key} className={styles.container}>
-            <DataLayerControl layer={layer} />
-          </div>
-        ))}
-      </>
-    );
-  }
+  const onClickEditLayer = useCallback(() => {
+    const dashboard = sceneGraph.getAncestor(layer, DashboardScene);
+    dashboard.state.sidebar.selectObject(layer);
+  }, [layer]);
 
-  return null;
+  const onClickEditLayerQuery = useCallback(() => {
+    setIsQueryEditorOpen(true);
+  }, []);
+
+  const onClickDuplicateLayer = useCallback(() => {
+    if (layer instanceof DashboardAnnotationsDataLayer) {
+      annotationEditActions.duplicateAnnotation(layer);
+    }
+  }, [layer]);
+
+  const onClickDeleteLayer = useCallback(() => {
+    const dataLayerSet = layer.parent;
+
+    if (dataLayerSet instanceof DashboardDataLayerSet && layer instanceof DashboardAnnotationsDataLayer) {
+      annotationEditActions.removeAnnotation({
+        source: dataLayerSet,
+        removedObject: layer,
+      });
+    }
+  }, [layer]);
+
+  const editActions = useMemo(
+    () => (
+      <AnnotationEditActions
+        layer={layer}
+        onClickEdit={onClickEditLayer}
+        onClickEditQuery={onClickEditLayerQuery}
+        onClickDuplicate={onClickDuplicateLayer}
+        onClickDelete={onClickDeleteLayer}
+      />
+    ),
+    [layer, onClickEditLayer, onClickEditLayerQuery, onClickDuplicateLayer, onClickDeleteLayer]
+  );
+
+  return (
+    <>
+      {isQueryEditorOpen && layer instanceof DashboardAnnotationsDataLayer && (
+        <Suspense fallback={null}>
+          <AnnotationQueryEditorModal layer={layer} onClose={() => setIsQueryEditorOpen(false)} />
+        </Suspense>
+      )}
+      <EditActionsPopover content={editActions}>
+        <div className={styles.container}>
+          <DataLayerControl layer={layer} inMenu={inMenu} />
+        </div>
+      </EditActionsPopover>
+    </>
+  );
 }
 
 const getStyles = (theme: GrafanaTheme2) => ({
   container: css({
+    label: 'dashboard-data-layer-controls',
     display: 'inline-flex',
     alignItems: 'center',
     verticalAlign: 'middle',

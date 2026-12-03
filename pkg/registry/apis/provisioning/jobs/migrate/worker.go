@@ -4,20 +4,22 @@ import (
 	"context"
 	"errors"
 
+	"github.com/grafana/grafana-app-sdk/logging"
 	provisioning "github.com/grafana/grafana/apps/provisioning/pkg/apis/provisioning/v0alpha1"
 	"github.com/grafana/grafana/apps/provisioning/pkg/repository"
+	"github.com/grafana/grafana/pkg/infra/features"
+	"github.com/grafana/grafana/pkg/infra/tracing"
 	"github.com/grafana/grafana/pkg/registry/apis/provisioning/jobs"
-	"github.com/grafana/grafana/pkg/storage/legacysql/dualwrite"
+	"github.com/grafana/grafana/pkg/services/featuremgmt"
+	"github.com/open-feature/go-sdk/openfeature"
 )
 
 //go:generate mockery --name Migrator --structname MockMigrator --inpackage --filename mock_migrator.go --with-expecter
 type Migrator interface {
-	Migrate(ctx context.Context, rw repository.ReaderWriter, opts provisioning.MigrateJobOptions, progress jobs.JobProgressRecorder) error
+	Migrate(ctx context.Context, rw repository.ReaderWriter, job provisioning.Job, progress jobs.JobProgressRecorder) error
 }
 
 type MigrationWorker struct {
-	storageStatus   dualwrite.Service
-	legacyMigrator  Migrator
 	unifiedMigrator Migrator
 }
 
@@ -27,16 +29,9 @@ func NewMigrationWorkerFromUnified(unifiedMigrator Migrator) *MigrationWorker {
 	}
 }
 
-// HACK: we should decouple the implementation of these two
-func NewMigrationWorker(
-	legacyMigrator Migrator,
-	unifiedMigrator Migrator,
-	storageStatus dualwrite.Service,
-) *MigrationWorker {
+func NewMigrationWorker(unifiedMigrator Migrator) *MigrationWorker {
 	return &MigrationWorker{
 		unifiedMigrator: unifiedMigrator,
-		legacyMigrator:  legacyMigrator,
-		storageStatus:   storageStatus,
 	}
 }
 
@@ -44,11 +39,30 @@ func (w *MigrationWorker) IsSupported(ctx context.Context, job provisioning.Job)
 	return job.Spec.Action == provisioning.JobActionMigrate
 }
 
-func (w *MigrationWorker) Process(ctx context.Context, repo repository.Repository, job provisioning.Job, progress jobs.JobProgressRecorder) error {
+func (w *MigrationWorker) Process(ctx context.Context, repo repository.Repository, job provisioning.Job, progress jobs.JobProgressRecorder) (processErr error) {
 	options := job.Spec.Migrate
 	if options == nil {
 		return errors.New("missing migrate settings")
 	}
+
+	cfg := repo.Config()
+	evalCtx := features.EvaluationContextFromTargetingKey(cfg.Namespace)
+	enabled := openfeature.NewDefaultClient().Boolean(ctx, featuremgmt.FlagProvisioningExport, false, evalCtx)
+	if !enabled {
+		// A disabled feature is an expected configuration state, not a failure:
+		// complete the job in a warning state so it is not logged or alerted as an error.
+		return jobs.AsWarning(errors.New("migrate functionality is disabled"))
+	}
+
+	logger := logging.FromContext(ctx).With("options", options)
+	ctx = logging.Context(ctx, logger)
+	ctx, span := tracing.Start(ctx, "provisioning.migrate.process")
+	defer func() {
+		if processErr != nil {
+			_ = tracing.Error(span, processErr)
+		}
+		span.End()
+	}()
 
 	progress.SetTotal(ctx, 10) // will show a progress bar
 	rw, ok := repo.(repository.ReaderWriter)
@@ -56,28 +70,5 @@ func (w *MigrationWorker) Process(ctx context.Context, repo repository.Repositor
 		return errors.New("migration job submitted targeting repository that is not a ReaderWriter")
 	}
 
-	if options.History {
-		if repo.Config().Spec.Type != provisioning.GitHubRepositoryType {
-			return errors.New("history is only supported for github repositories")
-		}
-	}
-
-	// Block migrate for legacy resources if repository type is folder
-	if repo.Config().Spec.Sync.Target == provisioning.SyncTargetTypeFolder {
-		// HACK: we should not have to check for storage existence here
-		if w.storageStatus != nil && dualwrite.IsReadingLegacyDashboardsAndFolders(ctx, w.storageStatus) {
-			return errors.New("migration of legacy resources is not supported for folder-type repositories")
-		}
-	}
-
-	// HACK: we should not have to check for storage existence here
-	if w.storageStatus != nil && dualwrite.IsReadingLegacyDashboardsAndFolders(ctx, w.storageStatus) {
-		return w.legacyMigrator.Migrate(ctx, rw, *options, progress)
-	}
-
-	if options.History {
-		return errors.New("history is not yet supported in unified storage")
-	}
-
-	return w.unifiedMigrator.Migrate(ctx, rw, *options, progress)
+	return w.unifiedMigrator.Migrate(ctx, rw, job, progress)
 }

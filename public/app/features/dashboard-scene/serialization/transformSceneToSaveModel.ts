@@ -1,28 +1,28 @@
 import { defaults, isEqual } from 'lodash';
 
-import { isEmptyObject, ScopedVars, TimeRange } from '@grafana/data';
+import { isEmptyObject, type ScopedVars, type TimeRange } from '@grafana/data';
 import {
   behaviors,
-  SceneGridItemLike,
+  type SceneGridItemLike,
   SceneGridRow,
   VizPanel,
   SceneDataTransformer,
   SceneVariableSet,
-  LocalValueVariable,
+  type LocalValueVariable,
 } from '@grafana/scenes';
 import {
-  AnnotationQuery,
-  Dashboard,
-  DashboardLink,
-  DataTransformerConfig,
+  type AnnotationQuery,
+  type Dashboard,
+  type DashboardLink,
+  type DataTransformerConfig,
   defaultDashboard,
   defaultTimePickerConfig,
-  FieldConfigSource,
-  GridPos,
-  Panel,
-  RowPanel,
-  TimePickerConfig,
-  VariableModel,
+  type FieldConfigSource,
+  type GridPos,
+  type Panel,
+  type RowPanel,
+  type TimePickerConfig,
+  type VariableModel,
   VariableRefresh,
 } from '@grafana/schema';
 import { sortedDeepCloneWithoutNulls } from 'app/core/utils/object';
@@ -31,27 +31,24 @@ import { DASHBOARD_SCHEMA_VERSION } from 'app/features/dashboard/state/Dashboard
 import { GrafanaQueryType } from 'app/plugins/datasource/grafana/types';
 
 import { DashboardDataLayerSet } from '../scene/DashboardDataLayerSet';
-import { DashboardScene } from '../scene/DashboardScene';
+import { type DashboardScene } from '../scene/DashboardScene';
 import { AutoGridItem } from '../scene/layout-auto-grid/AutoGridItem';
 import { AutoGridLayoutManager } from '../scene/layout-auto-grid/AutoGridLayoutManager';
 import { DashboardGridItem } from '../scene/layout-default/DashboardGridItem';
 import { DefaultGridLayoutManager } from '../scene/layout-default/DefaultGridLayoutManager';
 import { RowRepeaterBehavior } from '../scene/layout-default/RowRepeaterBehavior';
-import { RowItem } from '../scene/layout-rows/RowItem';
+import { type RowItem } from '../scene/layout-rows/RowItem';
 import { RowsLayoutManager } from '../scene/layout-rows/RowsLayoutManager';
-import { TabItem } from '../scene/layout-tabs/TabItem';
+import { type TabItem } from '../scene/layout-tabs/TabItem';
 import { TabsLayoutManager } from '../scene/layout-tabs/TabsLayoutManager';
 import { PanelTimeRange } from '../scene/panel-timerange/PanelTimeRange';
-import { DashboardLayoutManager } from '../scene/types/DashboardLayoutManager';
+import { type DashboardLayoutManager } from '../scene/types/DashboardLayoutManager';
+import { isLinkEditable } from '../settings/links/utils';
 import { dashboardSceneGraph } from '../utils/dashboardSceneGraph';
 import { djb2Hash } from '../utils/djb2Hash';
-import {
-  calculateGridItemDimensions,
-  getLibraryPanelBehavior,
-  getPanelIdForVizPanel,
-  getQueryRunnerFor,
-  isLibraryPanel,
-} from '../utils/utils';
+import { getQueryRunnerFor } from '../utils/getQueryRunnerFor';
+import { calculateGridItemDimensions, getLibraryPanelBehavior, isLibraryPanel } from '../utils/utils';
+import { getPanelIdForVizPanel } from '../utils/utils-panels';
 
 import { GRAFANA_DATASOURCE_REF } from './const';
 import { dataLayersToAnnotations } from './dataLayersToAnnotations';
@@ -140,9 +137,8 @@ export function transformSceneToSaveModel(scene: DashboardScene, isSnapshot = fa
   const dashboard: Dashboard = {
     ...defaultDashboard,
     title: state.title,
-    description: state.description || undefined,
+    description: state.description,
     uid: state.uid,
-    id: state.id,
     editable: state.editable,
     preload: state.preload,
     time: {
@@ -161,7 +157,7 @@ export function transformSceneToSaveModel(scene: DashboardScene, isSnapshot = fa
     fiscalYearStartMonth: timeRange.fiscalYearStartMonth,
     weekStart: timeRange.weekStart ?? '',
     tags: state.tags,
-    links: state.links,
+    links: state.links.filter(isLinkEditable),
     graphTooltip,
     liveNow,
     schemaVersion: DASHBOARD_SCHEMA_VERSION,
@@ -175,6 +171,7 @@ export function transformSceneToSaveModel(scene: DashboardScene, isSnapshot = fa
     dashboard.timezone = timeRange.timeZone;
   }
 
+  delete dashboard.id; // Make sure we never save an internal ID
   return sortedDeepCloneWithoutNulls(dashboard, true);
 }
 
@@ -755,7 +752,7 @@ function flattenRowItemToPanels(row: RowItem, panelsArray: Panel[], isSnapshot =
  * @param currentY - The current absolute Y position in the dashboard
  * @returns The next Y position after this tab's content
  */
-export function tabItemToSaveModel(
+function tabItemToSaveModel(
   tab: TabItem,
   panelsArray: Array<Panel | RowPanel>,
   isSnapshot = false,
@@ -780,6 +777,10 @@ export function tabItemToSaveModel(
     collapsed: false, // Tabs are always expanded when converted to rows
     panels: [],
   };
+
+  if (tab.state.repeatByVariable) {
+    rowPanel.repeat = tab.state.repeatByVariable;
+  }
 
   panelsArray.push(rowPanel);
 
@@ -912,6 +913,15 @@ function autoGridLayoutToPanels(layout: AutoGridLayoutManager, isSnapshot = fals
         },
         isSnapshot
       );
+
+      // Handle repeat properties for AutoGridItem
+      // AutoGrid always uses horizontal direction, and maxPerRow is derived from maxColumnCount
+      if (item.state.variableName) {
+        panel.repeat = item.state.variableName;
+        panel.repeatDirection = 'h';
+        panel.maxPerRow = maxColumnCount;
+      }
+
       panels.push(panel);
 
       // Move to next position

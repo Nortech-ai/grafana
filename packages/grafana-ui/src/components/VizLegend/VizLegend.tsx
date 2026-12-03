@@ -8,7 +8,7 @@ import { SeriesVisibilityChangeMode, usePanelContext } from '../PanelChrome';
 
 import { VizLegendList } from './VizLegendList';
 import { VizLegendTable } from './VizLegendTable';
-import { LegendProps, SeriesVisibilityChangeBehavior, VizLegendItem } from './types';
+import { type LegendProps, SeriesVisibilityChangeBehavior, type VizLegendItem } from './types';
 import { mapMouseEventToMode } from './utils';
 
 /**
@@ -20,7 +20,7 @@ export function VizLegend<T>({
   items,
   thresholdItems,
   mappingItems,
-  displayMode,
+  displayMode = LegendDisplayMode.List,
   sortBy: sortKey,
   seriesVisibilityChangeBehavior = SeriesVisibilityChangeBehavior.Isolate,
   sortDesc,
@@ -31,12 +31,15 @@ export function VizLegend<T>({
   itemRenderer,
   readonly,
   isSortable,
+  limit,
+  filterAction,
+  overflow,
 }: LegendProps<T>) {
   const { eventBus, onToggleSeriesVisibility, onToggleLegendSort } = usePanelContext();
 
   const onMouseOver = useCallback(
     (
-      item: VizLegendItem,
+      item: VizLegendItem<T>,
       event: React.MouseEvent<HTMLButtonElement, MouseEvent> | React.FocusEvent<HTMLButtonElement>
     ) => {
       eventBus?.publish({
@@ -54,7 +57,7 @@ export function VizLegend<T>({
 
   const onMouseOut = useCallback(
     (
-      item: VizLegendItem,
+      item: VizLegendItem<T>,
       event: React.MouseEvent<HTMLButtonElement, MouseEvent> | React.FocusEvent<HTMLButtonElement>
     ) => {
       eventBus?.publish({
@@ -71,7 +74,7 @@ export function VizLegend<T>({
   );
 
   const onLegendLabelClick = useCallback(
-    (item: VizLegendItem, event: React.MouseEvent<HTMLButtonElement, MouseEvent>) => {
+    (item: VizLegendItem<T>, event: React.MouseEvent<HTMLButtonElement, MouseEvent>) => {
       if (onLabelClick) {
         onLabelClick(item, event);
       }
@@ -88,7 +91,7 @@ export function VizLegend<T>({
   );
 
   const makeVizLegendList = useCallback(
-    (items: VizLegendItem[]) => {
+    (items: Array<VizLegendItem<T>>) => {
       return (
         <VizLegendList<T>
           className={className}
@@ -99,10 +102,12 @@ export function VizLegend<T>({
           itemRenderer={itemRenderer}
           readonly={readonly}
           items={items}
+          limit={limit}
+          filterAction={filterAction}
         />
       );
     },
-    [className, placement, onMouseOver, onMouseOut, onLegendLabelClick, itemRenderer, readonly]
+    [className, placement, onMouseOver, onMouseOut, onLegendLabelClick, itemRenderer, readonly, limit, filterAction]
   );
 
   switch (displayMode) {
@@ -121,6 +126,9 @@ export function VizLegend<T>({
           itemRenderer={itemRenderer}
           readonly={readonly}
           isSortable={isSortable}
+          limit={limit}
+          filterAction={filterAction}
+          overflow={overflow}
         />
       );
     case LegendDisplayMode.List:

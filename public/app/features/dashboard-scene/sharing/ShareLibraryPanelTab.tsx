@@ -1,16 +1,23 @@
+import { lazy, Suspense } from 'react';
+
 import { t } from '@grafana/i18n';
-import { SceneComponentProps, SceneObjectBase, SceneObjectRef, VizPanel } from '@grafana/scenes';
-import { LibraryPanel } from '@grafana/schema';
-import { ShareLibraryPanel } from 'app/features/dashboard/components/ShareModal/ShareLibraryPanel';
+import { type SceneComponentProps, SceneObjectBase, type SceneObjectRef, type VizPanel } from '@grafana/scenes';
+import { Spinner } from '@grafana/ui';
 import { shareDashboardType } from 'app/features/dashboard/components/ShareModal/utils';
-import { DashboardModel } from 'app/features/dashboard/state/DashboardModel';
-import { PanelModel } from 'app/features/dashboard/state/PanelModel';
 
-import { DashboardGridItem } from '../scene/layout-default/DashboardGridItem';
-import { gridItemToPanel, transformSceneToSaveModel } from '../serialization/transformSceneToSaveModel';
-import { getDashboardSceneFor } from '../utils/utils';
+import { type SceneShareTabState } from './types';
 
-import { SceneShareTabState } from './types';
+const ShareLibraryPanelTabRenderer = lazy(() =>
+  import('./ShareRenderers').then((m) => ({ default: m.ShareLibraryPanelTabRenderer }))
+);
+
+function LazyShareLibraryPanelTabRenderer(props: SceneComponentProps<ShareLibraryPanelTab>) {
+  return (
+    <Suspense fallback={<Spinner />}>
+      <ShareLibraryPanelTabRenderer {...props} />
+    </Suspense>
+  );
+}
 
 export interface ShareLibraryPanelTabState extends SceneShareTabState {
   panelRef?: SceneObjectRef<VizPanel>;
@@ -18,43 +25,9 @@ export interface ShareLibraryPanelTabState extends SceneShareTabState {
 
 export class ShareLibraryPanelTab extends SceneObjectBase<ShareLibraryPanelTabState> {
   public tabId = shareDashboardType.libraryPanel;
-  static Component = ShareLibraryPanelTabRenderer;
+  static Component = LazyShareLibraryPanelTabRenderer;
 
   public getTabLabel() {
     return t('share-panel.drawer.new-library-panel-title', 'New library panel');
   }
-}
-
-function ShareLibraryPanelTabRenderer({ model }: SceneComponentProps<ShareLibraryPanelTab>) {
-  const { panelRef, modalRef } = model.useState();
-
-  if (!panelRef) {
-    return null;
-  }
-
-  const panel = panelRef.resolve();
-  const parent = panel.parent;
-
-  if (parent instanceof DashboardGridItem) {
-    const dashboardScene = getDashboardSceneFor(model);
-    const panelJson = gridItemToPanel(parent);
-    const panelModel = new PanelModel(panelJson);
-
-    const dashboardJson = transformSceneToSaveModel(dashboardScene);
-    const dashboardModel = new DashboardModel(dashboardJson);
-
-    return (
-      <ShareLibraryPanel
-        initialFolderUid={dashboardScene.state.meta.folderUid}
-        dashboard={dashboardModel}
-        panel={panelModel}
-        onDismiss={() => {
-          modalRef ? modalRef.resolve().onDismiss() : dashboardScene.closeModal();
-        }}
-        onCreateLibraryPanel={(libPanel: LibraryPanel) => dashboardScene.createLibraryPanel(panel, libPanel)}
-      />
-    );
-  }
-
-  return null;
 }

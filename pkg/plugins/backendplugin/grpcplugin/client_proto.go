@@ -3,6 +3,10 @@ package grpcplugin
 import (
 	"context"
 	"errors"
+	"os/exec"
+
+	"github.com/hashicorp/go-hclog"
+	"github.com/hashicorp/go-plugin/runner"
 
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
@@ -11,6 +15,7 @@ import (
 
 	"github.com/grafana/grafana/pkg/plugins"
 	"github.com/grafana/grafana/pkg/plugins/backendplugin"
+	"github.com/grafana/grafana/pkg/plugins/backendplugin/responsesize"
 	"github.com/grafana/grafana/pkg/plugins/log"
 )
 
@@ -48,37 +53,30 @@ type ProtoClientOpts struct {
 	ExecutablePath  string
 	ExecutableArgs  []string
 	Env             []string
-	ContainerMode   ContainerModeOpts
+	RunnerFunc      func(l hclog.Logger, cmd *exec.Cmd, tmpDir string) (runner.Runner, error)
 	SkipHostEnvVars bool
 	Logger          log.Logger
 	Tracer          trace.Tracer
 }
 
-type ContainerModeOpts struct {
-	Enabled bool
-	Image   string
-	Tag     string
-}
-
 func NewProtoClient(opts ProtoClientOpts) (ProtoClient, error) {
-	p := newGrpcPlugin(
+	p, err := newGrpcPlugin(
 		PluginDescriptor{
 			pluginID:         opts.PluginJSON.ID,
 			managed:          true,
 			executablePath:   opts.ExecutablePath,
 			executableArgs:   opts.ExecutableArgs,
 			versionedPlugins: pluginSet,
-			containerMode: containerModeOpts{
-				enabled: opts.ContainerMode.Enabled,
-				image:   opts.ContainerMode.Image,
-				tag:     opts.ContainerMode.Tag,
-			},
-			skipHostEnvVars: opts.SkipHostEnvVars,
+			runnerFunc:       opts.RunnerFunc,
+			skipHostEnvVars:  opts.SkipHostEnvVars,
 		},
 		opts.Logger,
 		opts.Tracer,
 		func() []string { return opts.Env },
 	)
+	if err != nil {
+		return nil, err
+	}
 
 	return &protoClient{plugin: p, pluginJSON: opts.PluginJSON}, nil
 }
@@ -115,7 +113,19 @@ func (r *protoClient) QueryData(ctx context.Context, in *pluginv2.QueryDataReque
 	if !exists {
 		return nil, errClientNotAvailable
 	}
-	return c.DataClient.QueryData(ctx, in, opts...)
+	resp, err := c.DataClient.QueryData(ctx, in, opts...)
+	if err == nil {
+		responsesize.FromContext(ctx).AddQueryDataResponse(resp)
+	}
+	return resp, err
+}
+
+func (r *protoClient) QueryChunkedData(ctx context.Context, in *pluginv2.QueryChunkedDataRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[pluginv2.QueryChunkedDataResponse], error) {
+	c, exists := r.client(ctx)
+	if !exists {
+		return nil, errClientNotAvailable
+	}
+	return c.DataClient.QueryChunkedData(ctx, in, opts...)
 }
 
 func (r *protoClient) CallResource(ctx context.Context, in *pluginv2.CallResourceRequest, opts ...grpc.CallOption) (pluginv2.Resource_CallResourceClient, error) {

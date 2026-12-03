@@ -1,16 +1,38 @@
-import { Observable, of } from 'rxjs';
+import { type Observable, of } from 'rxjs';
 
 import {
-  DataQuery,
-  DataQueryRequest,
-  DataQueryResponse,
+  type DataQuery,
+  type DataQueryRequest,
+  type DataQueryResponse,
   DataSourceApi,
-  DataSourceInstanceSettings,
+  type DataSourceInstanceListItem,
+  type DataSourceInstanceSettings,
   DataSourcePlugin,
-  ScopedVars,
+  type ScopedVars,
 } from '@grafana/data';
-import { RuntimeDataSource, TemplateSrv } from '@grafana/runtime';
-import { ExpressionDatasourceRef } from '@grafana/runtime/internal';
+import {
+  type DataSourceSrv,
+  type GetDataSourceListFilters,
+  type MonitoringLogger,
+  RuntimeDataSource,
+  setDataSourceSrv,
+  setTemplateSrv,
+  type TemplateSrv,
+  type GetDataSourceInstanceListFilters,
+  getDataSourceInstance,
+  getDataSourceInstanceList,
+  getDataSourceInstanceListItem,
+  getDataSourceInstanceSettings,
+  getDefaultDataSourceInstanceListItem,
+  registerRuntimeDataSourceInstance,
+} from '@grafana/runtime';
+import {
+  ExpressionDatasourceRef,
+  setDataSourceInstanceSettings,
+  setExpressionDataSourceInstance,
+} from '@grafana/runtime/internal';
+import { mockLogger } from '@grafana/test-utils/unstable';
+import { dataSource as expressionDatasource } from 'app/features/expressions/ExpressionDatasource';
 import { DatasourceSrv, getNameOrUid } from 'app/features/plugins/datasource_srv';
 
 // Datasource variable $datasource with current value 'BBB'
@@ -60,11 +82,26 @@ class TestRuntimeDataSource extends RuntimeDataSource {
   }
 }
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const importDataSourceMock = jest.fn((_meta?: any) => Promise.resolve(new DataSourcePlugin(TestDataSource as any)));
+
 jest.mock('./importer/pluginImporter', () => ({
   pluginImporter: {
-    importDataSource: () => Promise.resolve(new DataSourcePlugin(TestDataSource as any)),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    importDataSource: (meta: any) => importDataSourceMock(meta),
   },
 }));
+
+jest.mock('@grafana/runtime/internal', () => ({
+  ...jest.requireActual('@grafana/runtime/internal'),
+  getDatasourcePluginMeta: jest.fn(),
+  refetchDatasourcePluginMetas: jest.fn(() => Promise.resolve()),
+  logPluginMetaError: jest.fn(),
+  logPluginMetaWarning: jest.fn(),
+}));
+
+const { getDatasourcePluginMeta, refetchDatasourcePluginMetas, logPluginMetaError, logPluginMetaWarning } =
+  jest.requireMock('@grafana/runtime/internal');
 
 const getBackendSrvGetMock = jest.fn();
 
@@ -176,11 +213,21 @@ describe('datasource_srv', () => {
     });
 
     beforeEach(() => {
+      importDataSourceMock.mockClear();
+      getDatasourcePluginMeta.mockReset();
+      // Mirrors production semantics: one plugin meta per plugin type, shared across instances.
+      getDatasourcePluginMeta.mockImplementation(async (type: string) => {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const entry = Object.values(dataSourceInit).find((d: any) => d.type === type) as any;
+        return entry?.meta ?? { id: type };
+      });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
       dataSourceSrv.init(dataSourceInit as any, 'BBB');
     });
 
     describe('when getting data source class instance', () => {
       it('should load plugin and create instance and set meta', async () => {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const ds = (await dataSourceSrv.get('mmm')) as any;
         expect(ds.meta).toBe(dataSourceInit.mmm.meta);
         expect(ds.instanceSettings).toBe(dataSourceInit.mmm);
@@ -208,7 +255,7 @@ describe('datasource_srv', () => {
 
       it('Can get by variable', async () => {
         const ds = await dataSourceSrv.get('${datasource}');
-        expect(ds.meta).toBe(dataSourceInit.BBB.meta);
+        expect(ds.uid).toBe(dataSourceInit.BBB.uid);
 
         const ds2 = await dataSourceSrv.get('${datasource}', { datasource: { text: 'Prom', value: 'uid-code-aaa' } });
         expect(ds2.uid).toBe(dataSourceInit.aaa.uid);
@@ -326,20 +373,45 @@ describe('datasource_srv', () => {
       });
 
       it('should load by variable', async () => {
-        const api = await dataSourceSrv.loadDatasource('${datasource}');
-        expect(api.meta).toBe(dataSourceInit.BBB.meta);
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const api = (await dataSourceSrv.loadDatasource('${datasource}')) as any;
+        expect(api.instanceSettings.rawRef.uid).toBe(dataSourceInit.BBB.uid);
       });
 
       it('should load by name', async () => {
-        let api = await dataSourceSrv.loadDatasource('ZZZ');
-        expect(api.meta).toBe(dataSourceInit.ZZZ.meta);
+        const api = await dataSourceSrv.loadDatasource('ZZZ');
+        expect(api.uid).toBe(dataSourceInit.ZZZ.uid);
       });
-    });
 
-    describe('when getting external metric sources', () => {
-      it('should return list of explore sources', () => {
-        const externalSources = dataSourceSrv.getExternal();
-        expect(externalSources.length).toBe(11);
+      it('should use meta from getDatasourcePluginMeta when available', async () => {
+        const freshSrv = new DatasourceSrv(templateSrv);
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        freshSrv.init(dataSourceInit as any, 'BBB');
+        const apiMeta = { id: 'test-db', metrics: true, fromApi: true };
+        getDatasourcePluginMeta.mockResolvedValueOnce(apiMeta);
+
+        await freshSrv.loadDatasource('ZZZ');
+
+        expect(getDatasourcePluginMeta).toHaveBeenCalledWith('test-db');
+        expect(importDataSourceMock).toHaveBeenCalledWith(apiMeta);
+      });
+
+      it('should fall back to instanceSettings.meta when getDatasourcePluginMeta returns null', async () => {
+        const freshSrv = new DatasourceSrv(templateSrv);
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        freshSrv.init(dataSourceInit as any, 'BBB');
+        getDatasourcePluginMeta.mockResolvedValueOnce(null);
+        importDataSourceMock.mockClear();
+        logPluginMetaWarning.mockClear();
+
+        await freshSrv.loadDatasource('ZZZ');
+
+        expect(getDatasourcePluginMeta).toHaveBeenCalledWith('test-db');
+        expect(importDataSourceMock).toHaveBeenCalledWith(dataSourceInit.ZZZ.meta);
+        expect(logPluginMetaWarning).toHaveBeenCalledWith(
+          expect.stringContaining('falling back to instanceSettings.meta'),
+          { key: 'ZZZ', pluginId: 'test-db' }
+        );
       });
     });
 
@@ -574,6 +646,57 @@ describe('datasource_srv', () => {
         const ds = await dataSourceSrv.get(runtimeDataSource.getRef());
         expect(ds).toBe(runtimeDataSource);
       });
+
+      it('should forward the fetched settings to refetchDatasourcePluginMetas to avoid a second /api/frontend/settings request', async () => {
+        const settings = {
+          datasources: { ...dataSourceInit },
+          defaultDatasource: 'aaa',
+        };
+        getBackendSrvGetMock.mockReset();
+        getBackendSrvGetMock.mockReturnValueOnce(settings);
+        refetchDatasourcePluginMetas.mockClear();
+
+        await dataSourceSrv.reload();
+
+        expect(getBackendSrvGetMock).toHaveBeenCalledTimes(1);
+        expect(refetchDatasourcePluginMetas).toHaveBeenCalledWith(settings);
+      });
+
+      it('should sync the new async instance-settings cache from the same fetched payload', async () => {
+        // Mirror startup: the expression datasource is injected into the new cache.
+        setExpressionDataSourceInstance(expressionDatasource);
+
+        getBackendSrvGetMock.mockReset();
+        getBackendSrvGetMock.mockReturnValueOnce({
+          datasources: { ...dataSourceInit },
+          defaultDatasource: 'aaa',
+        });
+
+        await dataSourceSrv.reload();
+
+        // The new API reflects the freshly fetched datasources...
+        const list = await getDataSourceInstanceList({ all: true });
+        expect(list.some((x) => x.name === 'mmm')).toBe(true);
+        // ...the expression built-in still resolves...
+        expect((await getDataSourceInstanceSettings('__expr__'))?.uid).toBe('__expr__');
+        // ...and the sync added no second /api/frontend/settings request.
+        expect(getBackendSrvGetMock).toHaveBeenCalledTimes(1);
+      });
+
+      it('should log via logPluginMetaError when refetchDatasourcePluginMetas rejects', async () => {
+        getBackendSrvGetMock.mockReturnValueOnce({
+          datasources: { ...dataSourceInit },
+          defaultDatasource: 'aaa',
+        });
+        const error = new Error('boom');
+        refetchDatasourcePluginMetas.mockReturnValueOnce(Promise.reject(error));
+        logPluginMetaError.mockClear();
+
+        await dataSourceSrv.reload();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        expect(logPluginMetaError).toHaveBeenCalledWith('Failed to refresh datasource plugin metadata', error);
+      });
     });
 
     describe('when registering runtime datasources', () => {
@@ -597,6 +720,156 @@ describe('datasource_srv', () => {
           })
         ).toThrow();
       });
+    });
+  });
+
+  describe('runtime data sources shared with the async APIs', () => {
+    const regularSettings = {
+      Regular: { type: 'test-db', name: 'Regular', uid: 'uid-regular', meta: { id: 'test-db', metrics: true } },
+    };
+    const bootData = () => structuredClone(regularSettings) as unknown as Record<string, DataSourceInstanceSettings>;
+
+    type Register = (srv: DatasourceSrv, dataSource: RuntimeDataSource) => void;
+    const viaLegacy: Register = (srv, dataSource) => srv.registerRuntimeDataSource({ dataSource });
+    const viaAsync: Register = (_srv, dataSource) => registerRuntimeDataSourceInstance({ dataSource });
+
+    let srv: DatasourceSrv;
+    let logger: MonitoringLogger;
+
+    beforeEach(() => {
+      importDataSourceMock.mockClear();
+      setDataSourceInstanceSettings(bootData(), 'Regular');
+      srv = new DatasourceSrv(templateSrv);
+      srv.init(bootData(), 'Regular');
+      // Without a legacy service the fallbacks are inert, so the no-warning assertions would prove nothing.
+      setDataSourceSrv(srv);
+      logger = mockLogger('grafana/runtime.plugins.datasource');
+    });
+
+    afterEach(() => {
+      setDataSourceSrv(undefined as unknown as DataSourceSrv);
+    });
+
+    function expectNoFallbacksOrErrors() {
+      expect(logger.logWarning).not.toHaveBeenCalled();
+      expect(logger.logError).not.toHaveBeenCalled();
+    }
+
+    it('resolves a legacy registration to the same instance through getDataSourceInstance', async () => {
+      const runtime = new TestRuntimeDataSource('grafana-runtime-datasource', 'uid-runtime');
+      srv.registerRuntimeDataSource({ dataSource: runtime });
+
+      expect(await getDataSourceInstance(runtime.uid)).toBe(runtime);
+      expectNoFallbacksOrErrors();
+    });
+
+    it('resolves a legacy registration through the async settings and list-item lookups', async () => {
+      const runtime = new TestRuntimeDataSource('grafana-runtime-datasource', 'uid-runtime');
+      srv.registerRuntimeDataSource({ dataSource: runtime });
+
+      expect(await getDataSourceInstanceSettings(runtime.uid)).toBe(runtime.instanceSettings);
+      expect(await getDataSourceInstanceListItem(runtime.uid)).toMatchObject({
+        uid: 'uid-runtime',
+        type: 'grafana-runtime-datasource',
+      });
+      expectNoFallbacksOrErrors();
+    });
+
+    it('resolves an async registration to the same instance through the legacy service', async () => {
+      const runtime = new TestRuntimeDataSource('grafana-runtime-datasource', 'uid-runtime');
+      registerRuntimeDataSourceInstance({ dataSource: runtime });
+
+      expect(await srv.get(runtime.uid)).toBe(runtime);
+      expect(await srv.get(runtime.getRef())).toBe(runtime);
+      expect(srv.getInstanceSettings(runtime.uid)).toBe(runtime.instanceSettings);
+      expect(srv.getDataSourceSettingsByUid(runtime.uid)).toBe(runtime.instanceSettings);
+      expect(importDataSourceMock).not.toHaveBeenCalled();
+    });
+
+    it('resolves a template variable that interpolates to an async-registered uid', async () => {
+      const runtime = new TestRuntimeDataSource('grafana-runtime-datasource', 'uid-runtime');
+      registerRuntimeDataSourceInstance({ dataSource: runtime });
+      const scopedVars = { datasource: { text: 'Runtime', value: 'uid-runtime' } };
+
+      expect(srv.getInstanceSettings('${datasource}', scopedVars)?.rawRef).toEqual(runtime.getRef());
+      expect(await srv.get('${datasource}', scopedVars)).toBe(runtime);
+    });
+
+    it('leaves runtime data sources out of both list APIs', async () => {
+      srv.registerRuntimeDataSource({
+        dataSource: new TestRuntimeDataSource('grafana-runtime-datasource', 'via-legacy'),
+      });
+      registerRuntimeDataSourceInstance({
+        dataSource: new TestRuntimeDataSource('grafana-runtime-datasource', 'via-async'),
+      });
+
+      const legacyUids = srv.getList({ all: true }).map((ds) => ds.uid);
+      const asyncUids = (await getDataSourceInstanceList({ all: true })).map((ds) => ds.uid);
+
+      expect(legacyUids).toContain('uid-regular');
+      expect(asyncUids).toContain('uid-regular');
+      for (const uids of [legacyUids, asyncUids]) {
+        expect(uids).not.toContain('via-legacy');
+        expect(uids).not.toContain('via-async');
+      }
+    });
+
+    it.each([
+      ['legacy', viaLegacy],
+      ['async', viaAsync],
+    ])('lists a datasource variable pointing at a %s registration', (_api, register) => {
+      const variableSrv = {
+        getVariables: () => [{ type: 'datasource', name: 'runtimeVar', current: { value: 'uid-runtime' } }],
+        replace: (v: string) => v,
+      } as unknown as TemplateSrv;
+      srv = new DatasourceSrv(variableSrv);
+      srv.init(bootData(), 'Regular');
+      register(srv, new TestRuntimeDataSource('grafana-runtime-datasource', 'uid-runtime'));
+
+      expect(srv.getList({ all: true, variables: true }).map((ds) => ds.uid)).toContain('${runtimeVar}');
+    });
+
+    it.each([
+      ['legacy', viaLegacy],
+      ['async', viaAsync],
+    ])('keeps a %s registration visible to both APIs across reload and init', async (_api, register) => {
+      const runtime = new TestRuntimeDataSource('grafana-runtime-datasource', 'uid-runtime');
+      register(srv, runtime);
+      getBackendSrvGetMock.mockResolvedValueOnce({ datasources: bootData(), defaultDatasource: 'Regular' });
+
+      await srv.reload();
+      srv.init(bootData(), 'Regular');
+
+      expect(await srv.get(runtime.uid)).toBe(runtime);
+      expect(srv.getInstanceSettings(runtime.uid)).toBe(runtime.instanceSettings);
+      expect(await getDataSourceInstance(runtime.uid)).toBe(runtime);
+      expect(await getDataSourceInstanceSettings(runtime.uid)).toBe(runtime.instanceSettings);
+      expectNoFallbacksOrErrors();
+    });
+
+    it.each([
+      ['legacy', 'legacy', viaLegacy, viaLegacy],
+      ['legacy', 'async', viaLegacy, viaAsync],
+      ['async', 'legacy', viaAsync, viaLegacy],
+      ['async', 'async', viaAsync, viaAsync],
+    ])('throws on a duplicate uid registered via %s then %s', (_first, _second, registerFirst, registerSecond) => {
+      const first = new TestRuntimeDataSource('grafana-runtime-datasource', 'uid-runtime');
+      registerFirst(srv, first);
+
+      expect(() => registerSecond(srv, new TestRuntimeDataSource('grafana-runtime-datasource', 'uid-runtime'))).toThrow(
+        /already been registered/
+      );
+      expect(srv.getInstanceSettings('uid-runtime')).toBe(first.instanceSettings);
+    });
+
+    it.each([
+      ['legacy', viaLegacy],
+      ['async', viaAsync],
+    ])('throws when a %s registration reuses the uid of a regular data source', (_api, register) => {
+      expect(() => register(srv, new TestRuntimeDataSource('grafana-runtime-datasource', 'uid-regular'))).toThrow(
+        /already been registered/
+      );
+      expect(srv.getInstanceSettings('uid-regular')?.name).toBe('Regular');
     });
   });
 
@@ -628,5 +901,199 @@ describe('datasource_srv', () => {
       const nameOrUid = getNameOrUid(value);
       expect(nameOrUid).toBeUndefined();
     });
+  });
+});
+
+// Pins the new async list API to the exact behaviour of the legacy DatasourceSrv.getList:
+// same capability/pluginId/type filtering, datasource-variable injection, alphabetical
+// sorting and built-in (-- Grafana --/-- Mixed --/-- Dashboard --) ordering. Both impls are
+// seeded with identical data and their outputs compared across a filter matrix. This is the
+// only place both can be imported together (the runtime package can't import core).
+describe('getList parity: DatasourceSrv.getList vs getDataSourceInstanceList', () => {
+  const DEFAULT_NAME = 'BBB';
+
+  // Datasource variables consumed by the `variables: true` filter.
+  const parityTemplateSrv = {
+    getVariables: () => [
+      { type: 'datasource', name: 'datasource', current: { value: 'BBB' } },
+      { type: 'datasource', name: 'datasourceByUid', current: { value: 'uid-code-DDDD' } },
+      { type: 'datasource', name: 'datasourceDefault', current: { value: 'default' } },
+    ],
+    replace: (v: string) => v,
+  } as unknown as TemplateSrv;
+
+  const paritySources = {
+    mmm: {
+      type: 'test-db',
+      name: 'mmm',
+      uid: 'uid-code-mmm',
+      meta: { metrics: true, annotations: true, id: 'test-db' },
+    },
+    '-- Grafana --': {
+      type: 'datasource',
+      name: '-- Grafana --',
+      meta: { builtIn: true, metrics: true, id: 'grafana' },
+    },
+    '-- Dashboard --': {
+      type: 'datasource',
+      name: '-- Dashboard --',
+      meta: { builtIn: true, metrics: true, id: 'dashboard' },
+    },
+    '-- Mixed --': { type: 'datasource', name: '-- Mixed --', meta: { builtIn: true, metrics: true, id: 'mixed' } },
+    ZZZ: { type: 'test-db', name: 'ZZZ', uid: 'uid-code-ZZZ', meta: { metrics: true, id: 'test-db' } },
+    aaa: { type: 'test-db', name: 'aaa', uid: 'uid-code-aaa', meta: { metrics: true, id: 'test-db' } },
+    BBB: { type: 'test-db', name: 'BBB', uid: 'uid-code-BBB', meta: { metrics: true, id: 'test-db' }, isDefault: true },
+    DDDD: { type: 'test-db', name: 'DDDD', uid: 'uid-code-DDDD', meta: { metrics: true, id: 'test-db' } },
+    Jaeger: { type: 'jaeger-db', name: 'Jaeger', uid: 'uid-code-Jaeger', meta: { tracing: true, id: 'jaeger' } },
+    CannotBeQueried: { type: 'no-query', name: 'no-query', uid: 'no-query', meta: { id: 'no-query' } },
+    Loki: { type: 'loki', name: 'Loki', uid: 'uid-code-loki', meta: { logs: true, category: 'logging', id: 'loki' } },
+    TestData: {
+      type: 'grafana-testdata-datasource',
+      name: 'TestData',
+      uid: 'testdata',
+      meta: { metrics: true, id: 'grafana-testdata-datasource', aliasIDs: ['testdata'] },
+    },
+    Prometheus: {
+      type: 'prometheus',
+      name: 'Prometheus',
+      uid: 'uid-code-prometheus',
+      meta: { metrics: true, id: 'prometheus' },
+    },
+  };
+
+  // Independent clone per cache so in-place uid assignment can't leak between them.
+  const clone = () => JSON.parse(JSON.stringify(paritySources));
+
+  // Stable, comparable projection. Keeps array order so sort / built-in ordering drift is caught.
+  const project = (list: DataSourceInstanceSettings[]) => list.map((d) => ({ name: d.name, uid: d.uid, type: d.type }));
+
+  // The async list returns slim items; project to the same shape as the legacy projection.
+  const projectListItems = (list: DataSourceInstanceListItem[]) =>
+    list.map((d) => ({ name: d.name, uid: d.uid, type: d.type }));
+
+  // Adapt GetDataSourceInstanceListFilters for the legacy getList() call: the slim filter
+  // callback receives a DataSourceInstanceListItem, so wrap it to construct one from the full
+  // DataSourceInstanceSettings. This avoids an `any` cast and stays safe if future cases add
+  // filter callbacks that read uid/type/meta or other DataSourceInstanceListItem fields.
+  const toLegacyFilters = (filters: GetDataSourceInstanceListFilters): GetDataSourceListFilters => {
+    const { filter, ...rest } = filters;
+    if (!filter) {
+      return rest;
+    }
+    return {
+      ...rest,
+      filter: (ds: DataSourceInstanceSettings) =>
+        filter({
+          uid: ds.uid,
+          type: ds.type,
+          apiVersion: ds.apiVersion,
+          name: ds.name,
+          meta: ds.meta,
+        }),
+    };
+  };
+
+  let legacySrv: DatasourceSrv;
+
+  beforeEach(() => {
+    setTemplateSrv(parityTemplateSrv);
+    legacySrv = new DatasourceSrv(parityTemplateSrv);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    legacySrv.init(clone() as any, DEFAULT_NAME);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    setDataSourceInstanceSettings(clone() as any, DEFAULT_NAME);
+  });
+
+  const cases: Array<{ label: string; filters: GetDataSourceInstanceListFilters }> = [
+    { label: 'no filters', filters: {} },
+    { label: 'all: true (includes non-queryable)', filters: { all: true } },
+    { label: 'metrics: true', filters: { metrics: true } },
+    { label: 'tracing: true', filters: { tracing: true } },
+    { label: 'logs: true', filters: { logs: true } },
+    { label: 'annotations: true', filters: { annotations: true } },
+    { label: 'alerting: true (suppresses built-ins)', filters: { alerting: true } },
+    { label: 'mixed: true', filters: { mixed: true } },
+    { label: 'dashboard: true', filters: { dashboard: true } },
+    { label: 'metrics + mixed + dashboard', filters: { metrics: true, mixed: true, dashboard: true } },
+    { label: 'type as string', filters: { type: 'test-db' } },
+    { label: 'type as array', filters: { type: ['prometheus', 'test-db'] } },
+    { label: 'type matched via aliasIDs', filters: { type: 'testdata' } },
+    { label: 'pluginId', filters: { pluginId: 'jaeger' } },
+    { label: 'pluginId matched via aliasIDs', filters: { pluginId: 'testdata' } },
+    { label: 'pluginId suppresses built-ins', filters: { pluginId: 'test-db', mixed: true, dashboard: true } },
+    { label: 'variables: true', filters: { variables: true } },
+    { label: 'variables + metrics', filters: { variables: true, metrics: true } },
+    { label: 'custom filter excludes -- Grafana --', filters: { filter: (x) => x.name !== '-- Grafana --' } },
+  ];
+
+  it.each(cases)('matches getList for $label', async ({ filters }) => {
+    const legacyList = legacySrv.getList(toLegacyFilters(filters));
+    const asyncList = await getDataSourceInstanceList(filters);
+
+    expect(projectListItems(asyncList)).toEqual(project(legacyList));
+    expect((await getDefaultDataSourceInstanceListItem(asyncList))?.uid).toBe(
+      legacyList.find((ds) => ds.isDefault)?.uid
+    );
+  });
+});
+
+describe('reference resolution parity: template variable that interpolates to a numeric id', () => {
+  const DEFAULT_NAME = 'BBB';
+
+  // `replace` returns the *numeric id* of Charlie, the case neither service's `$` branch handles.
+  const idTemplateSrv = {
+    getVariables: () => [{ type: 'datasource', name: 'dsById', current: { value: '42' } }],
+    replace: (v: string) => v.replace('${dsById}', '42'),
+  } as unknown as TemplateSrv;
+
+  // Charlie carries a numeric id and is reachable *only* through the id map: the interpolated
+  // value '42' matches neither its uid nor its name.
+  const sources = {
+    BBB: { id: 1, type: 'test-db', name: 'BBB', uid: 'uid-code-BBB', meta: { metrics: true, id: 'test-db' } },
+    Charlie: {
+      id: 42,
+      type: 'test-db',
+      name: 'Charlie',
+      uid: 'uid-code-charlie',
+      meta: { metrics: true, id: 'test-db' },
+    },
+  };
+
+  const clone = () => JSON.parse(JSON.stringify(sources));
+
+  let legacySrv: DatasourceSrv;
+
+  beforeEach(() => {
+    setTemplateSrv(idTemplateSrv);
+    legacySrv = new DatasourceSrv(idTemplateSrv);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    legacySrv.init(clone() as any, DEFAULT_NAME);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    setDataSourceInstanceSettings(clone() as any, DEFAULT_NAME);
+  });
+
+  it('DatasourceSrv.get resolves the variable', async () => {
+    const result = await legacySrv.get('${dsById}');
+
+    expect(result.uid).toBe('uid-code-charlie');
+  });
+
+  it('DatasourceSrv.getInstanceSettings does NOT resolve the variable', () => {
+    // The asymmetry that hides the divergence: get() interpolates itself and then re-enters
+    // getInstanceSettings through the plain branch, which reads settingsMapById. The `$` branch
+    // never does. Because this returns undefined, the settings-level fallback stays silent and
+    // only the instance-level warning reaches production.
+    expect(legacySrv.getInstanceSettings('${dsById}')).toBeUndefined();
+  });
+
+  it('getDataSourceInstanceSettings resolves the variable, matching DatasourceSrv.get', async () => {
+    const legacy = await legacySrv.get('${dsById}');
+    const settings = await getDataSourceInstanceSettings('${dsById}');
+
+    expect(settings).toBeDefined();
+    expect(settings?.rawRef).toEqual({ type: 'test-db', uid: legacy.uid });
+    // The raw variable string is preserved as the identity, same as the legacy `$` branch.
+    expect(settings?.name).toBe('${dsById}');
+    expect(settings?.uid).toBe('${dsById}');
   });
 });

@@ -1,7 +1,7 @@
 // Code was originally generated from cue
 // It must now be updated manually
 
-import * as common from '@grafana/schema';
+import type * as common from '@grafana/schema';
 
 export enum TestDataQueryType {
   Annotations = 'annotations',
@@ -30,20 +30,25 @@ export enum TestDataQueryType {
   Simulation = 'simulation',
   Steps = 'steps',
   SlowQuery = 'slow_query',
+  FlakyQuery = 'flaky_query',
   StreamingClient = 'streaming_client',
   TableStatic = 'table_static',
   Trace = 'trace',
   USA = 'usa',
   VariablesQuery = 'variables-query',
   ErrorWithSource = 'error_with_source',
+  ErrorsAndNotices = 'errors_and_notices',
+  Exemplars = 'exemplars',
 }
+
+export type StreamingQueryType = 'signal' | 'logs' | 'fetch' | 'traces' | 'watch';
 
 export interface StreamingQuery {
   bands?: number;
   noise: number;
   speed: number;
   spread: number;
-  type: 'signal' | 'logs' | 'fetch' | 'traces' | 'watch';
+  type: StreamingQueryType;
   url?: string;
 }
 
@@ -79,16 +84,23 @@ export interface USAQuery {
   states?: string[];
 }
 
-export const defaultUSAQuery: Partial<USAQuery> = {
-  fields: [],
-  states: [],
-};
-
 export interface CSVWave {
   labels?: string;
   name?: string;
   timeStep?: number;
   valuesCSV?: string;
+}
+
+export interface ExemplarLabel {
+  name?: string;
+  /**
+   * Number of characters in each generated value (defaults to 16)
+   */
+  length?: number;
+  /**
+   * Optional data link URL; supports ${__value.raw}
+   */
+  link?: string;
 }
 
 /**
@@ -102,6 +114,10 @@ export interface Scenario {
   stringInput: string;
 }
 
+export type TestDataErrorType = 'server_panic' | 'frontend_exception' | 'frontend_observable';
+
+export type TestDataErrorSource = 'plugin' | 'downstream';
+
 export interface TestDataDataQuery extends common.DataQuery {
   alias?: string;
   channel?: string;
@@ -112,11 +128,13 @@ export interface TestDataDataQuery extends common.DataQuery {
    * Drop percentage (the chance we will lose a point 0-100)
    */
   dropPercent?: number;
-  errorType?: 'server_panic' | 'frontend_exception' | 'frontend_observable';
+  errorType?: TestDataErrorType;
   flamegraphDiff?: boolean;
   labels?: string;
   levelColumn?: boolean;
   lines?: number;
+  min?: number;
+  max?: number;
   nodes?: NodesQuery;
   points?: Array<Array<string | number>>;
   pulseWave?: PulseWaveQuery;
@@ -128,11 +146,12 @@ export interface TestDataDataQuery extends common.DataQuery {
   stream?: StreamingQuery;
   stringInput?: string;
   usa?: USAQuery;
-  errorSource?: 'plugin' | 'downstream';
+  errorSource?: TestDataErrorSource;
+  errorProbability?: number;
+  errorMessage?: string;
+  errorStatusCode?: number;
+  queryDelay?: string;
+  queryDelayVariability?: number;
+  exemplarCount?: number;
+  exemplarLabels?: ExemplarLabel[];
 }
-
-export const defaultTestDataDataQuery: Partial<TestDataDataQuery> = {
-  csvWave: [],
-  points: [],
-  scenarioId: TestDataQueryType.RandomWalk,
-};

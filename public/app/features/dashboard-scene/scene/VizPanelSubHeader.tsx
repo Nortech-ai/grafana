@@ -1,8 +1,9 @@
-import { Unsubscribable } from 'rxjs';
+import { type Unsubscribable } from 'rxjs';
 
+import { FlagKeys, getFeatureFlagClient, useFlagPerPanelNonApplicableDrilldowns } from '@grafana/runtime/internal';
 import {
-  SceneComponentProps,
-  SceneObjectState,
+  type SceneComponentProps,
+  type SceneObjectState,
   SceneObjectBase,
   sceneGraph,
   AdHocFiltersVariable,
@@ -10,9 +11,10 @@ import {
   SceneQueryRunner,
   VizPanel,
 } from '@grafana/scenes';
-import { DataSourceRef } from '@grafana/schema';
+import { type DataSourceRef } from '@grafana/schema';
 
 import { verifyDrilldownApplicability } from '../utils/drilldownUtils';
+import { getDatasourceFromQueryRunner } from '../utils/getDatasourceFromQueryRunner';
 
 import { PanelNonApplicableDrilldownsSubHeader } from './PanelNonApplicableDrilldownsSubHeader';
 
@@ -22,8 +24,13 @@ interface ApplicabilitySupportHelperState {
 }
 
 export interface VizPanelSubHeaderState extends SceneObjectState {
-  hideNonApplicableDrilldowns?: boolean;
   supportsApplicability?: boolean;
+  /**
+   * Mirrors the panel's loaded {@link PanelPlugin.hideNonApplicableFilters}. The plugin
+   * is loaded asynchronously, so this is tracked as scene state (rather than read directly
+   * from `getPlugin()` at render time) to make the subheader re-render once it resolves.
+   */
+  pluginHidesNonApplicableFilters?: boolean;
 }
 
 export class VizPanelSubHeader extends SceneObjectBase<VizPanelSubHeaderState> {
@@ -35,13 +42,10 @@ export class VizPanelSubHeader extends SceneObjectBase<VizPanelSubHeaderState> {
   private _adHocSub?: Unsubscribable;
   private _groupBySub?: Unsubscribable;
 
-  private _queryRunnerDatasource?: DataSourceRef;
+  private _queryRunnerDatasource?: DataSourceRef | null;
 
   constructor(state: Partial<VizPanelSubHeaderState>) {
-    super({
-      hideNonApplicableDrilldowns: state.hideNonApplicableDrilldowns ?? false,
-      ...state,
-    });
+    super(state);
 
     this.addActivationHandler(this._onActivate);
   }
@@ -51,15 +55,30 @@ export class VizPanelSubHeader extends SceneObjectBase<VizPanelSubHeaderState> {
       throw new Error('VizPanelSubHeader can be used only with VizPanel');
     }
 
-    if (!this.state.hideNonApplicableDrilldowns) {
+    if (getFeatureFlagClient().getBooleanValue(FlagKeys.PerPanelNonApplicableDrilldowns, false)) {
       this.subscribeToDrilldownVariableChanges();
     }
 
+    const panel = this.parent;
+
+    // The plugin may already be resolved (e.g. cached from a previous panel of the same
+    // type) by the time we get here, in which case no further panel state change will
+    // happen to trigger the subscription below - so check it once up front too.
+    this.updatePluginHidesNonApplicableFilters(panel);
+    const panelSub = panel.subscribeToState(() => {
+      this.updatePluginHidesNonApplicableFilters(panel);
+    });
+
     return () => {
+      panelSub.unsubscribe();
       this._groupBySub?.unsubscribe();
       this._adHocSub?.unsubscribe();
     };
   };
+
+  private updatePluginHidesNonApplicableFilters(panel: VizPanel) {
+    this.setState({ pluginHidesNonApplicableFilters: panel.getPlugin()?.hideNonApplicableFilters === true });
+  }
 
   private subscribeToDrilldownVariableChanges() {
     const vars = sceneGraph.getVariables(this);
@@ -67,22 +86,20 @@ export class VizPanelSubHeader extends SceneObjectBase<VizPanelSubHeaderState> {
 
     this._adHocVar = vars.state.variables.find((variable) => variable instanceof AdHocFiltersVariable);
     this._groupByVar = vars.state.variables.find((variable) => variable instanceof GroupByVariable);
-    this._queryRunnerDatasource = queryRunner?.state.datasource;
+    this._queryRunnerDatasource = queryRunner ? getDatasourceFromQueryRunner(queryRunner) : undefined;
 
     this.setDrilldownApplicabilitySupportHelper();
 
-    // keep track of queryRunner datasource updates andupdate rendering
     this._subs.add(
       queryRunner?.subscribeToState((n, p) => {
-        if (n.datasource !== p.datasource) {
-          this._queryRunnerDatasource = n.datasource;
+        if (n.datasource !== p.datasource || n.queries !== p.queries) {
+          this._queryRunnerDatasource = getDatasourceFromQueryRunner(queryRunner);
 
           this.setDrilldownApplicabilitySupportHelper();
         }
       })
     );
 
-    // check when var set updates and search for drilldown vars
     this._subs.add(
       vars.subscribeToState((n) => {
         this._adHocVar = n.variables.find((variable) => variable instanceof AdHocFiltersVariable);
@@ -92,7 +109,6 @@ export class VizPanelSubHeader extends SceneObjectBase<VizPanelSubHeaderState> {
       })
     );
 
-    // adhoc sub so if that changes, we potentially update rendering
     this._adHocSub = this._adHocVar?.subscribeToState((n, p) => {
       if (n.datasource !== p.datasource || n.applicabilityEnabled !== p.applicabilityEnabled) {
         this.setDrilldownApplicabilitySupportHelper({
@@ -102,7 +118,6 @@ export class VizPanelSubHeader extends SceneObjectBase<VizPanelSubHeaderState> {
       }
     });
 
-    // same for groupBy
     this._groupBySub = this._groupByVar?.subscribeToState((n, p) => {
       if (n.datasource !== p.datasource || n.applicabilityEnabled !== p.applicabilityEnabled) {
         this.setDrilldownApplicabilitySupportHelper(undefined, {
@@ -173,19 +188,26 @@ export class VizPanelSubHeader extends SceneObjectBase<VizPanelSubHeaderState> {
   }
 }
 
-export function VizPanelSubHeaderRenderer({ model }: SceneComponentProps<VizPanelSubHeader>) {
-  const { supportsApplicability, hideNonApplicableDrilldowns } = model.useState();
+function VizPanelSubHeaderRenderer({ model }: SceneComponentProps<VizPanelSubHeader>) {
+  const { supportsApplicability, pluginHidesNonApplicableFilters } = model.useState();
   const variables = sceneGraph.getVariables(model);
   const adhocFiltersVar = variables.state.variables.find((variable) => variable instanceof AdHocFiltersVariable);
   const groupByVar = variables.state.variables.find((variable) => variable instanceof GroupByVariable);
   const queryRunner = model.getQueryRunner();
+  const perPanelNonApplicableDrilldownsEnabled = useFlagPerPanelNonApplicableDrilldowns();
 
-  if (!queryRunner || hideNonApplicableDrilldowns || !supportsApplicability) {
+  if (
+    !queryRunner ||
+    !perPanelNonApplicableDrilldownsEnabled ||
+    pluginHidesNonApplicableFilters ||
+    !supportsApplicability
+  ) {
     return null;
   }
 
   return (
     <PanelNonApplicableDrilldownsSubHeader
+      key={`${adhocFiltersVar ? '1' : '0'}|${groupByVar ? '1' : '0'}`}
       filtersVar={adhocFiltersVar}
       groupByVar={groupByVar}
       queryRunner={queryRunner}

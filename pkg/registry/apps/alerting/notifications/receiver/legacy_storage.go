@@ -11,13 +11,12 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apiserver/pkg/registry/rest"
 
-	model "github.com/grafana/grafana/apps/alerting/notifications/pkg/apis/alertingnotifications/v0alpha1"
+	model "github.com/grafana/grafana/apps/alerting/notifications/pkg/apis/alertingnotifications/v1beta1"
 	"github.com/grafana/grafana/pkg/apimachinery/identity"
 	grafanarest "github.com/grafana/grafana/pkg/apiserver/rest"
 	"github.com/grafana/grafana/pkg/services/apiserver/endpoints/request"
 	alertingac "github.com/grafana/grafana/pkg/services/ngalert/accesscontrol"
 	ngmodels "github.com/grafana/grafana/pkg/services/ngalert/models"
-	"github.com/grafana/grafana/pkg/services/ngalert/notifier/legacy_storage"
 )
 
 var (
@@ -25,7 +24,7 @@ var (
 )
 
 type ReceiverService interface {
-	GetReceiver(ctx context.Context, q ngmodels.GetReceiverQuery, user identity.Requester) (*ngmodels.Receiver, error)
+	GetReceiver(ctx context.Context, uid string, decrypt bool, user identity.Requester) (*ngmodels.Receiver, error)
 	GetReceivers(ctx context.Context, q ngmodels.GetReceiversQuery, user identity.Requester) ([]*ngmodels.Receiver, error)
 	CreateReceiver(ctx context.Context, r *ngmodels.Receiver, orgID int64, user identity.Requester) (*ngmodels.Receiver, error)
 	UpdateReceiver(ctx context.Context, r *ngmodels.Receiver, storedSecureFields map[string][]string, orgID int64, user identity.Requester) (*ngmodels.Receiver, error)
@@ -116,22 +115,12 @@ func (s *legacyStorage) Get(ctx context.Context, uid string, _ *metav1.GetOption
 		return nil, err
 	}
 
-	name, err := legacy_storage.UidToName(uid)
-	if err != nil {
-		return nil, apierrors.NewNotFound(ResourceInfo.GroupResource(), uid)
-	}
-	q := ngmodels.GetReceiverQuery{
-		OrgID:   info.OrgID,
-		Name:    name,
-		Decrypt: false,
-	}
-
 	user, err := identity.GetRequester(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	r, err := s.service.GetReceiver(ctx, q, user)
+	r, err := s.service.GetReceiver(ctx, uid, false, user)
 	if err != nil {
 		return nil, err
 	}
@@ -184,6 +173,9 @@ func (s *legacyStorage) Create(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
+	if err := rejectNonCreatableVersions(model.Integrations); err != nil {
+		return nil, err
+	}
 
 	user, err := identity.GetRequester(ctx)
 	if err != nil {
@@ -219,6 +211,10 @@ func (s *legacyStorage) Update(ctx context.Context,
 	if err != nil {
 		return old, false, err
 	}
+	oldReceiver, ok := old.(*model.Receiver)
+	if !ok {
+		return nil, false, fmt.Errorf("expected receiver but got %s", old.GetObjectKind().GroupVersionKind())
+	}
 	obj, err := objInfo.UpdatedObject(ctx, old)
 	if err != nil {
 		return old, false, err
@@ -236,6 +232,9 @@ func (s *legacyStorage) Update(ctx context.Context,
 	if err != nil {
 		return old, false, err
 	}
+	if err := rejectNonCreatableVersionChanges(model.Integrations, oldReceiver.Spec.Integrations); err != nil {
+		return old, false, err
+	}
 
 	updated, err := s.service.UpdateReceiver(ctx, model, storedSecureFields, info.OrgID, user)
 	if err != nil {
@@ -244,6 +243,50 @@ func (s *legacyStorage) Update(ctx context.Context,
 
 	r, err := convertToK8sResource(info.OrgID, updated, nil, nil, s.namespacer)
 	return r, false, err
+}
+
+// rejectNonCreatableVersions rejects any integration whose resolved schema version has
+// CanCreate=false.
+func rejectNonCreatableVersions(integrations []*ngmodels.Integration) error {
+	for _, in := range integrations {
+		if !in.Config.CanCreate {
+			return apierrors.NewBadRequest(fmt.Sprintf(
+				"integration of type %q cannot be created with schema version %q", in.Config.Type(), in.Config.Version))
+		}
+	}
+	return nil
+}
+
+// rejectNonCreatableVersionChanges rejects an integration that is being introduced or
+// switched to a CanCreate=false schema version. An existing integration (matched by UID,
+// type and version together -- schema versions are only meaningful within their own type)
+// that already carries a CanCreate=false version is left alone as long as neither changes
+// -- receivers promoted via merge.MergeExtraConfig legitimately land on a legacy version
+// outside this write path, and rejecting them here would brick unrelated edits to those
+// receivers.
+func rejectNonCreatableVersionChanges(incoming []*ngmodels.Integration, existing []model.ReceiverIntegration) error {
+	type typeVersion struct {
+		Type    string
+		Version string
+	}
+	existingByUID := make(map[string]typeVersion, len(existing))
+	for _, e := range existing {
+		if e.Uid != nil && *e.Uid != "" {
+			existingByUID[*e.Uid] = typeVersion{Type: e.Type, Version: e.Version}
+		}
+	}
+	for _, in := range incoming {
+		if in.Config.CanCreate {
+			continue
+		}
+		if prev, ok := existingByUID[in.UID]; in.UID != "" && ok &&
+			prev.Type == string(in.Config.Type()) && prev.Version == string(in.Config.Version) {
+			continue
+		}
+		return apierrors.NewBadRequest(fmt.Sprintf(
+			"integration of type %q cannot be created or changed to schema version %q", in.Config.Type(), in.Config.Version))
+	}
+	return nil
 }
 
 // GracefulDeleter
@@ -272,8 +315,16 @@ func (s *legacyStorage) Delete(ctx context.Context, uid string, deleteValidation
 		version = *options.Preconditions.ResourceVersion
 	}
 
-	err = s.service.DeleteReceiver(ctx, uid, ngmodels.ProvenanceNone, version, info.OrgID, user) // TODO add support for dry-run option
-	return old, false, err                                                                       // false - will be deleted async
+	oldReceiver, ok := old.(*model.Receiver)
+	if !ok {
+		return nil, false, fmt.Errorf("expected receiver but got %s", old.GetObjectKind().GroupVersionKind())
+	}
+	prov, err := ngmodels.ProvenanceFromString(oldReceiver.GetProvenanceStatus())
+	if err != nil {
+		return nil, false, apierrors.NewBadRequest(err.Error())
+	}
+	err = s.service.DeleteReceiver(ctx, uid, prov, version, info.OrgID, user) // TODO add support for dry-run option
+	return old, false, err                                                    // false - will be deleted async
 }
 
 func (s *legacyStorage) DeleteCollection(ctx context.Context, deleteValidation rest.ValidateObjectFunc, options *metav1.DeleteOptions, listOptions *internalversion.ListOptions) (runtime.Object, error) {

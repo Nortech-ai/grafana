@@ -1,13 +1,14 @@
 import { css } from '@emotion/css';
 import { Fragment, type JSX } from 'react';
 
-import { GrafanaTheme2 } from '@grafana/data';
+import { type GrafanaTheme2 } from '@grafana/data';
 import { Alert, Stack, useStyles2 } from '@grafana/ui';
 
 import { InstallControlsWarning } from '../components/InstallControls/InstallControlsWarning';
-import { getLatestCompatibleVersion, hasInstallControlWarning } from '../helpers';
+import { MarketplacePluginBanner } from '../components/MarketplacePluginBanner';
+import { getLatestCompatibleVersion, hasInstallControlWarning, isMarketplacePlugin } from '../helpers';
 import { useInstallStatus, useIsRemotePluginsAvailable } from '../state/hooks';
-import { CatalogPlugin, PluginStatus } from '../types';
+import { type CatalogPlugin, PluginStatus } from '../types';
 
 interface Props {
   plugin?: CatalogPlugin;
@@ -45,6 +46,7 @@ export const PluginSubtitle = ({ plugin }: Props) => {
       <Stack direction="row" justifyContent="space-between">
         <div>
           {plugin?.description && <div>{plugin?.description}</div>}
+          {isMarketplacePlugin(plugin) && <MarketplacePluginBanner />}
           {hasInstallControlWarning(plugin, isRemotePluginsAvailable, latestCompatibleVersion) && (
             <InstallControlsWarning
               plugin={plugin}
@@ -61,6 +63,6 @@ export const PluginSubtitle = ({ plugin }: Props) => {
   );
 };
 
-export const getStyles = (theme: GrafanaTheme2) => {
+const getStyles = (theme: GrafanaTheme2) => {
   return { subtitle: css({ display: 'flex', flexDirection: 'column', gap: theme.spacing(1) }) };
 };

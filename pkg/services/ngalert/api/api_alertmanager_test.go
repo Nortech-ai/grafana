@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"testing"
@@ -10,29 +9,31 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	alertingmodels "github.com/grafana/alerting/models"
 	"github.com/prometheus/alertmanager/pkg/labels"
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/grafana/pkg/services/ngalert/accesscontrol"
+	v1 "github.com/grafana/grafana/pkg/services/ngalert/notifier/legacy_storage/v1"
 
 	"github.com/grafana/grafana/pkg/api/response"
 	"github.com/grafana/grafana/pkg/infra/log"
+	"github.com/grafana/grafana/pkg/infra/tracing"
+	ac "github.com/grafana/grafana/pkg/services/accesscontrol"
 	"github.com/grafana/grafana/pkg/services/accesscontrol/acimpl"
 	contextmodel "github.com/grafana/grafana/pkg/services/contexthandler/model"
 	"github.com/grafana/grafana/pkg/services/featuremgmt"
 	apimodels "github.com/grafana/grafana/pkg/services/ngalert/api/tooling/definitions"
-	"github.com/grafana/grafana/pkg/services/ngalert/metrics"
 	ngmodels "github.com/grafana/grafana/pkg/services/ngalert/models"
 	"github.com/grafana/grafana/pkg/services/ngalert/notifier"
+	"github.com/grafana/grafana/pkg/services/ngalert/notifier/legacy_storage"
+	"github.com/grafana/grafana/pkg/services/ngalert/notifier/routes"
 	"github.com/grafana/grafana/pkg/services/ngalert/provisioning"
+	"github.com/grafana/grafana/pkg/services/ngalert/provisioning/validation"
 	ngfakes "github.com/grafana/grafana/pkg/services/ngalert/tests/fakes"
 	"github.com/grafana/grafana/pkg/services/org"
-	"github.com/grafana/grafana/pkg/services/secrets/fakes"
-	secretsManager "github.com/grafana/grafana/pkg/services/secrets/manager"
+	fake_secrets "github.com/grafana/grafana/pkg/services/secrets/fakes"
 	"github.com/grafana/grafana/pkg/services/user"
-	"github.com/grafana/grafana/pkg/setting"
 	"github.com/grafana/grafana/pkg/web"
 )
 
@@ -145,8 +146,6 @@ func TestAlertmanagerConfig(t *testing.T) {
 			sut := createSut(t)
 			rc := createRequestCtxInOrg(1)
 
-			RoutePostAlertingConfig(t, sut.mam, rc, validConfig)
-
 			response := sut.RouteGetAlertingConfig(rc)
 			body := asGettableUserConfig(t, response)
 
@@ -175,115 +174,6 @@ func TestAlertmanagerConfig(t *testing.T) {
 	})
 }
 
-func TestGetAlertmanagerConfiguration_NewSecretField(t *testing.T) {
-	// This test has the following goals:
-	// Given:
-	// - A saved notifier config with an existing secret field stored unencrypted in Settings.
-	// Ensure:
-	// - The secret field is not returned in plaintext.
-	// - The secret field is returned as a bool in SecureFields.
-	// - The secret field is correctly saved and encrypted in SecureSettings when saving the notifier config without changes.
-	// - The secret field is removed from Settings when saving the notifier config.
-
-	sut := createSut(t)
-	orgId := int64(1)
-
-	// This config has the secret field "integrationKey" stored incorrectly and unencrypted in Settings.
-	configs := map[int64]*ngmodels.AlertConfiguration{
-		1: {
-			OrgID: orgId,
-			AlertmanagerConfiguration: `{
-	"alertmanager_config": {
-		"route": {
-			"receiver": "configWithNewlySecretSetting"
-		},
-		"receivers": [{
-			"name": "configWithNewlySecretSetting",
-			"grafana_managed_receiver_configs": [{
-				"uid": "configWithNewlySecretSetting-uid",
-				"name": "configWithNewlySecretSetting",
-				"type": "pagerduty",
-				"settings": {"integrationKey": "unencrypted secure secret"},
-				"secureSettings": {}
-			}]
-		}]
-	}
-}
-`,
-			CreatedAt: time.Now().Unix(),
-			Default:   false,
-		},
-	}
-
-	// Store the config as-is in the database. Bypasses normal save route so it doesn't get pre-emptively fixed.
-	mam := createMultiOrgAlertmanager(t, configs)
-	sut.mam = mam
-
-	rc := createRequestCtxInOrg(orgId)
-	res := sut.RouteGetAlertingConfig(rc)
-	gettable := asGettableUserConfig(t, res)
-
-	integration := gettable.GetGrafanaReceiverMap()["configWithNewlySecretSetting-uid"]
-	require.NotNil(t, integration)
-
-	var settings map[string]string
-	err := json.Unmarshal(integration.Settings, &settings)
-	require.NoError(t, err)
-
-	// The secret field "integrationKey" should not be returned in plaintext.
-	assert.NotEqual(t, "unencrypted secure secret", settings["integrationKey"])
-	// Just in case let's look for the unencrypted value anywhere in the settings.
-	assert.NotContains(t, string(integration.Settings), "unencrypted")
-
-	// The secret fields should be returned as a bool in SecureFields.
-	assert.True(t, integration.SecureFields["integrationKey"])
-
-	// Now we save the config without changes. This should encrypt the field "integrationKey" into SecureSettings and
-	// remove it from Settings.
-
-	// Simulates FE-API interaction, "integrationKey" is not sent in Settings as the caller.
-	// Instead, it leaves it out of "SecureSettings" to indicate the API should keep the existing value.
-	var postWithoutChanges = `{
-	"alertmanager_config": {
-		"route": {
-			"receiver": "configWithNewlySecretSetting"
-		},
-		"receivers": [{
-			"name": "configWithNewlySecretSetting",
-			"grafana_managed_receiver_configs": [{
-				"uid": "configWithNewlySecretSetting-uid",
-				"name": "configWithNewlySecretSetting",
-				"type": "pagerduty",
-				"settings": {},
-				"secureSettings": {}
-			}]
-		}]
-	}
-}
-`
-
-	RoutePostAlertingConfig(t, sut.mam, rc, postWithoutChanges)
-	// Check that the secret field "integrationKey" is now encrypted in SecureSettings.
-	savedConfig := &apimodels.PostableUserConfig{}
-	err = json.Unmarshal([]byte(configs[orgId].AlertmanagerConfiguration), savedConfig)
-	require.NoError(t, err)
-
-	savedIntegration := savedConfig.GetGrafanaReceiverMap()["configWithNewlySecretSetting-uid"]
-	require.NotNil(t, savedIntegration)
-
-	// No longer in Settings.
-	assert.Equal(t, "{}", string(savedIntegration.Settings))
-
-	// Encrypted in SecureSettings.
-	secureSecret := savedIntegration.SecureSettings["integrationKey"]
-	assert.NotEmpty(t, secureSecret)
-	encryptedSecret, err := base64.StdEncoding.DecodeString(secureSecret)
-	require.NoError(t, err)
-
-	// No access to .Decrypt, but we can check that it's not the same as the unencrypted value.
-	assert.NotEqual(t, "unencrypted secure secret", string(encryptedSecret))
-}
-
 func TestAlertmanagerAutogenConfig(t *testing.T) {
 	createSutForAutogen := func(t *testing.T) (AlertmanagerSrv, map[int64]*ngmodels.AlertConfiguration) {
 		sut := createSut(t)
@@ -292,7 +182,12 @@ func TestAlertmanagerAutogenConfig(t *testing.T) {
 			2: {AlertmanagerConfiguration: validConfigWithoutAutogen, OrgID: 2},
 		}
 		ft := featuremgmt.WithFeatures(featuremgmt.FlagAlertingUseNewSimplifiedRoutingHashAlgorithm)
-		sut.mam = createMultiOrgAlertmanager(t, configs, withAMFeatureToggles(ft))
+		sut.mam = notifier.NewTestMultiOrgAlertmanager(t,
+			notifier.WithOrgs([]int64{1, 2, 3}),
+			notifier.WithConfigs(configs),
+			notifier.WithDisabledOrgs(map[int64]struct{}{5: {}}),
+			notifier.WithFeatureToggles(ft),
+		)
 		return sut, configs
 	}
 
@@ -304,7 +199,7 @@ func TestAlertmanagerAutogenConfig(t *testing.T) {
 		require.NoError(t, err)
 
 		cOpt := []cmp.Option{
-			cmpopts.IgnoreUnexported(apimodels.PostableUserConfig{}, apimodels.Route{}, labels.Matcher{}),
+			cmpopts.IgnoreUnexported(apimodels.Route{}, labels.Matcher{}, time.Location{}),
 			cmpopts.IgnoreFields(apimodels.PostableGrafanaReceiver{}, "UID", "Settings"),
 		}
 		if !cmp.Equal(test, exp, cOpt...) {
@@ -338,7 +233,7 @@ func TestAlertmanagerAutogenConfig(t *testing.T) {
 	})
 
 	t.Run("route GET status", func(t *testing.T) {
-		t.Run("when admin return autogen routes", func(t *testing.T) {
+		t.Run("return autogen routes", func(t *testing.T) { // Endpoint is admin-only.
 			sut, _ := createSutForAutogen(t)
 
 			rc := createRequestCtxInOrg(2)
@@ -348,39 +243,17 @@ func TestAlertmanagerAutogenConfig(t *testing.T) {
 			require.Equal(t, 200, response.Status())
 
 			var status struct {
-				Config apimodels.PostableApiAlertingConfig `json:"config"`
+				Config apimodels.GettableApiAlertingConfig `json:"config"`
 			}
 			err := json.Unmarshal(response.Body(), &status)
 			require.NoError(t, err)
-			configBody, err := json.Marshal(apimodels.PostableUserConfig{
+			configBody, err := json.Marshal(apimodels.GettableUserConfig{
 				TemplateFiles:      map[string]string{"a": "template"},
 				AlertmanagerConfig: status.Config,
 			})
 			require.NoError(t, err)
 
 			compare(t, validConfigWithAutogen, string(configBody))
-		})
-
-		t.Run("when not admin return no autogen routes", func(t *testing.T) {
-			sut, _ := createSutForAutogen(t)
-
-			rc := createRequestCtxInOrg(2)
-
-			response := sut.RouteGetAMStatus(rc)
-			require.Equal(t, 200, response.Status())
-
-			var status struct {
-				Config apimodels.PostableApiAlertingConfig `json:"config"`
-			}
-			err := json.Unmarshal(response.Body(), &status)
-			require.NoError(t, err)
-			configBody, err := json.Marshal(apimodels.PostableUserConfig{
-				TemplateFiles:      map[string]string{"a": "template"},
-				AlertmanagerConfig: status.Config,
-			})
-			require.NoError(t, err)
-
-			compare(t, validConfigWithoutAutogen, string(configBody))
 		})
 	})
 }
@@ -555,6 +428,124 @@ func TestRoutePostTestTemplates(t *testing.T) {
 	})
 }
 
+func TestRouteGetReceivers_FiltersByReceiverReadPermission(t *testing.T) {
+	const orgID int64 = 1
+
+	const twoReceiverAMConfig = `{
+	"alertmanager_config": {
+		"route": {
+			"receiver": "grafana-default-email"
+		},
+		"receivers": [{"name": "grafana-default-email"},{"name": "second-receiver"}]
+	}
+}`
+
+	sut := createSut(t)
+	sut.mam = notifier.NewTestMultiOrgAlertmanager(t,
+		notifier.WithOrgs([]int64{orgID}),
+		notifier.WithConfigs(map[int64]*ngmodels.AlertConfiguration{
+			orgID: {AlertmanagerConfiguration: twoReceiverAMConfig, OrgID: orgID},
+		}),
+	)
+	sut.receiverService = createTestReceiverService(t, twoReceiverAMConfig, sut.mam)
+
+	t.Run("user with access to all receivers sees both", func(tt *testing.T) {
+		rc := createRequestCtxInOrg(orgID)
+		rc.Permissions = map[int64]map[string][]string{
+			orgID: {ac.ActionAlertingReceiversRead: {ngmodels.ScopeReceiversAll}},
+		}
+
+		resp := sut.RouteGetReceivers(rc)
+		require.Equal(tt, 200, resp.Status())
+
+		var statuses []alertingmodels.ReceiverStatus
+		require.NoError(tt, json.Unmarshal(resp.Body(), &statuses))
+		require.Len(tt, statuses, 2)
+		require.ElementsMatch(tt, statuses, []alertingmodels.ReceiverStatus{
+			{
+				Name:         "grafana-default-email",
+				Active:       true,
+				Integrations: make([]alertingmodels.IntegrationStatus, 0),
+			},
+			{
+				Name:         "second-receiver",
+				Active:       true,
+				Integrations: make([]alertingmodels.IntegrationStatus, 0),
+			},
+		})
+	})
+
+	t.Run("user with access to only one receiver has the other filtered out", func(tt *testing.T) {
+		rc := createRequestCtxInOrg(orgID)
+		rc.Permissions = map[int64]map[string][]string{
+			orgID: {
+				ac.ActionAlertingReceiversRead: {
+					ngmodels.ScopeReceiversProvider.GetResourceScopeUID(string(v1.ReceiverUID("grafana-default-email"))),
+				},
+			},
+		}
+
+		resp := sut.RouteGetReceivers(rc)
+		require.Equal(tt, 200, resp.Status())
+
+		var statuses []alertingmodels.ReceiverStatus
+		require.NoError(tt, json.Unmarshal(resp.Body(), &statuses))
+		require.Len(tt, statuses, 1)
+		require.ElementsMatch(tt, statuses, []alertingmodels.ReceiverStatus{
+			{
+				Name:         "grafana-default-email",
+				Active:       true,
+				Integrations: make([]alertingmodels.IntegrationStatus, 0),
+			},
+		})
+	})
+}
+
+// noopAlertRuleNotificationStore is a minimal stand-in for ReceiverService's
+// notification-settings store dependency; StatusMetadata never touches it.
+type noopAlertRuleNotificationStore struct{}
+
+func (noopAlertRuleNotificationStore) RenameReceiverInNotificationSettings(_ context.Context, _ int64, _, _ string, _ func(ngmodels.Provenance) bool, _ bool) ([]ngmodels.AlertRuleKey, []ngmodels.AlertRuleKey, error) {
+	return nil, nil, nil
+}
+
+func (noopAlertRuleNotificationStore) ListContactPointRoutings(_ context.Context, _ ngmodels.ListContactPointRoutingsQuery) (map[ngmodels.AlertRuleKey]ngmodels.ContactPointRouting, error) {
+	return nil, nil
+}
+
+// createTestReceiverService builds a real *notifier.ReceiverService backed by an in-memory
+// Alertmanager config and fake storage/provisioning dependencies, wired to the real
+// accesscontrol evaluator, so RouteGetReceivers's own permission filtering can be
+// exercised end-to-end without a full Grafana server. amStatusFetcher should be the same
+// *notifier.MultiOrgAlertmanager instance backing the test's AlertmanagerSrv.mam, built from
+// the same amConfig, so StatusMetadata's AM-reported names line up with the canonical
+// receivers this service resolves against.
+func createTestReceiverService(t *testing.T, amConfig string, amStatusFetcher *notifier.MultiOrgAlertmanager) *notifier.ReceiverService {
+	t.Helper()
+
+	secretsService := fake_secrets.NewFakeSecretsService()
+	store := ngfakes.NewFakeAlertmanagerConfigStore(amConfig)
+	cfgStore := legacy_storage.NewAlertmanagerConfigStore(store, notifier.NewExtraConfigsCrypto(secretsService), featuremgmt.WithFeatures())
+
+	return notifier.NewReceiverService(
+		accesscontrol.NewReceiverAccess[*ngmodels.Receiver](acimpl.ProvideAccessControl(featuremgmt.WithFeatures()), false),
+		cfgStore,
+		ngfakes.NewFakeProvisioningStore(),
+		noopAlertRuleNotificationStore{},
+		routes.NewFakeService(legacy_storage.ConfigRevision{}),
+		secretsService,
+		&provisioning.NopTransactionManager{},
+		log.NewNopLogger(),
+		ngfakes.NewFakeReceiverPermissionsService(),
+		tracing.InitializeTracerForTest(),
+		validation.ValidateProvenanceRelaxed,
+		false,
+		nil,
+		&notifier.NoopOrgEmailValidator{},
+		amStatusFetcher,
+	)
+}
+
 func createSut(t *testing.T) AlertmanagerSrv {
 	t.Helper()
 
@@ -563,7 +554,11 @@ func createSut(t *testing.T) AlertmanagerSrv {
 		2: {AlertmanagerConfiguration: validConfig, OrgID: 2},
 		3: {AlertmanagerConfiguration: brokenConfig, OrgID: 3},
 	}
-	mam := createMultiOrgAlertmanager(t, configs)
+	mam := notifier.NewTestMultiOrgAlertmanager(t,
+		notifier.WithOrgs([]int64{1, 2, 3}),
+		notifier.WithConfigs(configs),
+		notifier.WithDisabledOrgs(map[int64]struct{}{5: {}}),
+	)
 	log := log.NewNopLogger()
 	ac := acimpl.ProvideAccessControl(featuremgmt.WithFeatures())
 	ruleStore := ngfakes.NewRuleStore(t)
@@ -574,70 +569,8 @@ func createSut(t *testing.T) AlertmanagerSrv {
 		ac:             ac,
 		log:            log,
 		featureManager: featuremgmt.WithFeatures(),
-		silenceSvc:     notifier.NewSilenceService(accesscontrol.NewSilenceService(ac, ruleStore), ruleStore, log, mam, ruleStore, ruleAuthzService),
+		silenceSvc:     notifier.NewSilenceService(accesscontrol.NewSilenceService(ac, ruleStore), ruleStore, log, mam, ruleStore, ruleAuthzService, nil),
 	}
-}
-
-type createMultiOrgAMOptions struct {
-	featureToggles featuremgmt.FeatureToggles
-}
-
-type createMultiOrgAMOptionsFunc func(*createMultiOrgAMOptions)
-
-func withAMFeatureToggles(toggles featuremgmt.FeatureToggles) createMultiOrgAMOptionsFunc {
-	return func(opts *createMultiOrgAMOptions) {
-		opts.featureToggles = toggles
-	}
-}
-
-func createMultiOrgAlertmanager(t *testing.T, configs map[int64]*ngmodels.AlertConfiguration, opts ...createMultiOrgAMOptionsFunc) *notifier.MultiOrgAlertmanager {
-	t.Helper()
-
-	options := createMultiOrgAMOptions{
-		featureToggles: featuremgmt.WithFeatures(),
-	}
-
-	for _, opt := range opts {
-		opt(&options)
-	}
-
-	configStore := notifier.NewFakeConfigStore(t, configs)
-	orgStore := notifier.NewFakeOrgStore(t, []int64{1, 2, 3})
-	provStore := ngfakes.NewFakeProvisioningStore()
-	tmpDir := t.TempDir()
-	kvStore := ngfakes.NewFakeKVStore(t)
-	secretsService := secretsManager.SetupTestService(t, fakes.NewFakeSecretsStore())
-	reg := prometheus.NewPedanticRegistry()
-	m := metrics.NewNGAlert(reg)
-	decryptFn := secretsService.GetDecryptedValue
-	cfg := &setting.Cfg{
-		DataPath: tmpDir,
-		UnifiedAlerting: setting.UnifiedAlertingSettings{
-			AlertmanagerConfigPollInterval: 3 * time.Minute,
-			DefaultConfiguration:           setting.GetAlertmanagerDefaultConfiguration(),
-			DisabledOrgs:                   map[int64]struct{}{5: {}},
-		}, // do not poll in tests.
-	}
-
-	mam, err := notifier.NewMultiOrgAlertmanager(
-		cfg,
-		configStore,
-		orgStore,
-		kvStore,
-		provStore,
-		decryptFn,
-		m.GetMultiOrgAlertmanagerMetrics(),
-		nil,
-		ngfakes.NewFakeReceiverPermissionsService(),
-		log.New("testlogger"),
-		secretsService,
-		options.featureToggles,
-		nil,
-	)
-	require.NoError(t, err)
-	err = mam.LoadAndSyncAlertmanagersForOrgs(context.Background())
-	require.NoError(t, err)
-	return mam
 }
 
 var validConfig = `{
@@ -651,14 +584,28 @@ var validConfig = `{
 		"receivers": [{
 			"name": "grafana-default-email",
 			"grafana_managed_receiver_configs": [{
-				"uid": "",
+				"uid": "receiver-uid",
 				"name": "email receiver",
+				"version": "v1",
 				"type": "email",
 				"settings": {
-					"addresses": "<example@email.com>"
+					"addresses": "<example@example.com>"
 				}
 			}]
-		}]
+		}],
+		"time_intervals": [
+			{
+				"name": "test_interval",
+				"time_intervals": [{
+					"times": [{"start_time": "12:12","end_time": "23:23"}],
+					"weekdays": ["monday","wednesday","friday","sunday"],
+					"days_of_month": ["10:20","25:-1"],
+					"months": ["1:6","10:12"],
+					"years": ["2022:2054"],
+					"location": "America/Montreal"
+				}]
+			}
+		]
 	}
 }
 `
@@ -680,8 +627,9 @@ var validConfigWithoutAutogen = `{
 			"grafana_managed_receiver_configs": [{
 				"name": "some email",
 				"type": "email",
+				"version": "v1",
 				"settings": {
-					"addresses": "<some@email.com>"
+					"addresses": "<some@example.com>"
 				}
 			}]
 		},{
@@ -689,11 +637,25 @@ var validConfigWithoutAutogen = `{
 			"grafana_managed_receiver_configs": [{
 				"name": "other email",
 				"type": "email",
+				"version": "v1",
 				"settings": {
-					"addresses": "<other@email.com>"
+					"addresses": "<other@example.com>"
 				}
 			}]
-		}]
+		}],
+		"time_intervals": [
+			{
+				"name": "test_interval",
+				"time_intervals": [{
+					"times": [{"start_time": "12:12","end_time": "23:23"}],
+					"weekdays": ["monday","wednesday","friday","sunday"],
+					"days_of_month": ["10:20","25:-1"],
+					"months": ["1:6","10:12"],
+					"years": ["2022:2054"],
+					"location": "America/Montreal"
+				}]
+			}
+		]
 	}
 }
 `
@@ -729,8 +691,9 @@ var validConfigWithAutogen = `{
 			"grafana_managed_receiver_configs": [{
 				"name": "some email",
 				"type": "email",
+				"version": "v1",
 				"settings": {
-					"addresses": "<some@email.com>"
+					"addresses": "<some@example.com>"
 				}
 			}]
 		},{
@@ -738,11 +701,25 @@ var validConfigWithAutogen = `{
 			"grafana_managed_receiver_configs": [{
 				"name": "other email",
 				"type": "email",
+				"version": "v1",
 				"settings": {
-					"addresses": "<other@email.com>"
+					"addresses": "<other@example.com>"
 				}
 			}]
-		}]
+		}],
+		"time_intervals": [
+			{
+				"name": "test_interval",
+				"time_intervals": [{
+					"times": [{"start_time": "12:12","end_time": "23:23"}],
+					"weekdays": ["monday","wednesday","friday","sunday"],
+					"days_of_month": ["10:20","25:-1"],
+					"months": ["1:6","10:12"],
+					"years": ["2022:2054"],
+					"location": "America/Montreal"
+				}]
+			}
+		]
 	}
 }
 `
@@ -757,6 +734,7 @@ var brokenConfig = `
 			"grafana_managed_receiver_configs": [{
 				"uid": "abc",
 				"name": "default-email",
+				"version": "v1",
 				"type": "email",
 				"settings": {}
 			}]
@@ -792,7 +770,7 @@ func setContactPointProvenance(t *testing.T, orgID int64, UID string, ps provisi
 // setTemplateProvenance marks a template as provisioned.
 func setTemplateProvenance(t *testing.T, orgID int64, name string, ps provisioning.ProvisioningStore) {
 	t.Helper()
-	err := ps.SetProvenance(context.Background(), &apimodels.NotificationTemplate{Name: name}, orgID, ngmodels.ProvenanceAPI)
+	err := ps.SetProvenance(context.Background(), &v1.TemplateGroup{Title: name}, orgID, ngmodels.ProvenanceAPI)
 	require.NoError(t, err)
 }
 
@@ -810,14 +788,4 @@ func asGettableHistoricUserConfigs(t *testing.T, r response.Response) []apimodel
 	err := json.Unmarshal(r.Body(), &body)
 	require.NoError(t, err)
 	return body
-}
-
-// RoutePostAlertingConfig drop-in replacement for removed POST endpoint to make test transition easier.
-func RoutePostAlertingConfig(t *testing.T, mam *notifier.MultiOrgAlertmanager, rc *contextmodel.ReqContext, amConfig string) {
-	t.Helper()
-	cfg := apimodels.PostableUserConfig{}
-	err := json.Unmarshal([]byte(amConfig), &cfg)
-	require.NoError(t, err)
-	err = mam.SaveAndApplyAlertmanagerConfiguration(rc.Req.Context(), 1, cfg)
-	require.NoError(t, err)
 }

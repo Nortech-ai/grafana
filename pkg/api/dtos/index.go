@@ -6,23 +6,6 @@ import (
 	"github.com/grafana/grafana/pkg/services/navtree"
 )
 
-type NortechBranding struct {
-	Name                string       `json:"name"`
-	LogoUrl             template.URL `json:"logoUrl"`
-	LogoUrlDark         template.URL `json:"logoUrlDark"`
-	IconUrl             template.URL `json:"iconUrl"`
-	IconUrlDark         template.URL `json:"iconUrlDark"`
-	PrimaryColor        string       `json:"primaryColor"`
-	PrimaryColorDark    string       `json:"primaryColorDark"`
-	WarnColor           string       `json:"warnColor"`
-	WarnColorDark       string       `json:"warnColorDark"`
-	BackgroundColor     string       `json:"backgroundColor"`
-	BackgroundColorDark string       `json:"backgroundColorDark"`
-	FontUrl             template.URL `json:"fontUrl"`
-	FontColor           string       `json:"fontColor"`
-	FontColorDark       string       `json:"fontColorDark"`
-}
-
 type IndexViewData struct {
 	User                                *CurrentUser         `json:"user"`
 	Settings                            *FrontendSettingsDTO `json:"settings"`
@@ -48,21 +31,39 @@ type IndexViewData struct {
 	CSPEnabled                          bool                 `json:"-"`
 	IsDevelopmentEnv                    bool                 `json:"-"`
 	// Nonce is a cryptographic identifier for use with Content Security Policy.
-	Nonce           string            `json:"-"`
-	NewsFeedEnabled bool              `json:"-"`
-	Assets          *EntryPointAssets `json:"assets"` // Includes CDN info
+	Nonce                  string            `json:"-"`
+	NewsFeedEnabled        bool              `json:"-"`
+	Assets                 *EntryPointAssets `json:"assets"` // Includes CDN info
+	RenderBindingSupported bool              `json:"-"`
+	UseLuxon               bool              `json:"-"`
+	// AutoLoginRedirectURL is the URL the frontend should redirect to for auto-login.
+	// Empty means no auto-login redirect should occur.
+	AutoLoginRedirectURL    string `json:"autoLoginRedirectURL,omitempty"`
+	AssetSriChecksEnabled   bool   `json:"-"`
+	LegacyFeatureToggleMode string `json:"-"`
 
-	NortechBranding *NortechBranding
+	// ESModuleAssetsEnabled mirrors Assets.ESModule — the template uses it to pick the
+	// matching <script type>.
+	ESModuleAssetsEnabled bool `json:"-"`
+
+	NortechBranding *NortechBranding `json:"nortechBranding"`
 }
 
 type EntryPointAssets struct {
-	ContentDeliveryURL string            `json:"cdn,omitempty"`
-	JSFiles            []EntryPointAsset `json:"jsFiles"`
-	CSSFiles           []EntryPointAsset `json:"cssFiles"`
-	Dark               string            `json:"dark"`
-	Light              string            `json:"light"`
-	Swagger            []EntryPointAsset `json:"swagger"`
-	SwaggerCSSFiles    []EntryPointAsset `json:"swaggerCssFiles"`
+	ContentDeliveryURL string `json:"cdn,omitempty"`
+
+	// ESModule is true when the bundler that produced these assets emitted ES modules
+	// rather than classic scripts, as declared in assets-manifest.json.
+	ESModule bool `json:"-"`
+
+	// PublicPath is the URL prefix the bundler compiled its asset references against.
+	// The page rebuilds that prefix for a CDN, and it varies by bundler.
+	PublicPath string `json:"-"`
+
+	JSFiles  []EntryPointAsset `json:"jsFiles"`
+	CSSFiles []EntryPointAsset `json:"cssFiles"`
+	Dark     string            `json:"dark"`
+	Light    string            `json:"light"`
 }
 
 type EntryPointAsset struct {
@@ -82,11 +83,5 @@ func (a *EntryPointAssets) SetContentDeliveryURL(prefix string) {
 	}
 	for i, p := range a.CSSFiles {
 		a.CSSFiles[i].FilePath = prefix + p.FilePath
-	}
-	for i, p := range a.Swagger {
-		a.Swagger[i].FilePath = prefix + p.FilePath
-	}
-	for i, p := range a.SwaggerCSSFiles {
-		a.SwaggerCSSFiles[i].FilePath = prefix + p.FilePath
 	}
 }

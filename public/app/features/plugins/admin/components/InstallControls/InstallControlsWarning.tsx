@@ -1,6 +1,6 @@
 import { css } from '@emotion/css';
 
-import { GrafanaTheme2, PluginType } from '@grafana/data';
+import { type GrafanaTheme2, PluginType } from '@grafana/data';
 import { Trans, t } from '@grafana/i18n';
 import { config, featureEnabled } from '@grafana/runtime';
 import { LinkButton, useStyles2, Alert, TextLink, Stack } from '@grafana/ui';
@@ -10,7 +10,7 @@ import { AccessControlAction } from 'app/types/accessControl';
 
 import { getExternalManageLink } from '../../helpers';
 import { useIsRemotePluginsAvailable } from '../../state/hooks';
-import { CatalogPlugin, PluginStatus, Version } from '../../types';
+import { type CatalogPlugin, PluginStatus, type Version } from '../../types';
 
 interface Props {
   plugin: CatalogPlugin;
@@ -80,6 +80,19 @@ export const InstallControlsWarning = ({ plugin, pluginStatus, latestCompatibleV
     return <Alert severity="warning" title={statusToMessage(pluginStatus)} className={styles.alert} />;
   }
 
+  if (!isRemotePluginsAvailable) {
+    return (
+      <Alert
+        severity="warning"
+        title={t(
+          'plugins.install-controls-warning.title-remote-plugins-unavailable',
+          'The install controls have been disabled because the Grafana server cannot access grafana.com.'
+        )}
+        className={styles.alert}
+      />
+    );
+  }
+
   if (!plugin.isPublished) {
     return (
       <Alert severity="warning" title="" className={styles.alert}>
@@ -89,7 +102,7 @@ export const InstallControlsWarning = ({ plugin, pluginStatus, latestCompatibleV
             <TextLink href="https://www.grafana.com/plugins" external>
               grafana.com/plugins
             </TextLink>{' '}
-            and can't be managed via the catalog.
+            and can&apos;t be managed via the catalog.
           </Trans>
         </div>
       </Alert>
@@ -109,23 +122,10 @@ export const InstallControlsWarning = ({ plugin, pluginStatus, latestCompatibleV
     );
   }
 
-  if (!isRemotePluginsAvailable) {
-    return (
-      <Alert
-        severity="warning"
-        title={t(
-          'plugins.install-controls-warning.title-remote-plugins-unavailable',
-          'The install controls have been disabled because the Grafana server cannot access grafana.com.'
-        )}
-        className={styles.alert}
-      />
-    );
-  }
-
   return null;
 };
 
-export const getStyles = (theme: GrafanaTheme2) => {
+const getStyles = (theme: GrafanaTheme2) => {
   return {
     alert: css({
       marginTop: `${theme.spacing(2)}`,

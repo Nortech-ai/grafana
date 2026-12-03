@@ -1,12 +1,12 @@
-import * as React from 'react';
+import type * as React from 'react';
 
-import { DataQuery, DataSourceJsonData } from '@grafana/schema';
+import { type DataQuery, type DataSourceJsonData } from '@grafana/schema';
 
-import { ScopedVars } from './ScopedVars';
-import { DataSourcePluginMeta, DataSourceSettings } from './datasource';
-import { IconName } from './icon';
-import { PanelData } from './panel';
-import { AbsoluteTimeRange, RawTimeRange, TimeZone } from './time';
+import { type ScopedVars } from './ScopedVars';
+import { type DataSourcePluginMeta, type DataSourceSettings } from './datasource';
+import { type IconName } from './icon';
+import { type PanelData } from './panel';
+import { type AbsoluteTimeRange, type RawTimeRange, type TimeZone } from './time';
 
 // Plugin Extensions types
 // ---------------------------------------
@@ -29,7 +29,9 @@ export type PluginExtensionLink = PluginExtensionBase & {
   path?: string;
   onClick?: (event?: React.MouseEvent) => void;
   icon?: IconName;
+  /** @deprecated in favor of group property */
   category?: string;
+  group?: { name: string; icon?: IconName };
   openInNewTab?: boolean;
 };
 
@@ -107,7 +109,9 @@ export type PluginAddedLinksConfigureFunc<Context extends object> = (context: Re
       path: string;
       onClick: (event: React.MouseEvent | undefined, helpers: PluginExtensionEventHelpers<Context>) => void;
       icon: IconName;
-      category: string;
+      /** @deprecated in favor of group property */
+      category?: string;
+      group: { name: string; icon?: IconName };
       openInNewTab: boolean;
     }>
   | undefined;
@@ -138,8 +142,11 @@ export type PluginExtensionAddedLinkConfig<Context extends object = object> = Pl
   // (Optional) A icon that can be displayed in the ui for the extension option.
   icon?: IconName;
 
-  // (Optional) A category to be used when grouping the options in the ui
+  /** @deprecated in favor of group property */
   category?: string;
+
+  // (Optional) A group to be used when grouping the options in the ui.
+  group?: { name: string; icon?: IconName };
 
   // (Optional) If true, opens the link in a new tab (renders with target="_blank")
   // (Important: this is not guaranteed, depends on the extension point if it implements it.)
@@ -212,21 +219,32 @@ export enum PluginExtensionPoints {
   CommandPalette = 'grafana/commandpalette/action',
   DashboardPanelMenu = 'grafana/dashboard/panel/menu',
   DashboardEmpty = 'grafana/dashboard/empty',
+  DashboardSidebar = 'grafana/dashboard/sidebar/v1',
   DataSourceConfig = 'grafana/datasources/config',
   DataSourceConfigActions = 'grafana/datasources/config/actions',
   DataSourceConfigErrorStatus = 'grafana/datasources/config/error-status',
   DataSourceConfigStatus = 'grafana/datasources/config/status',
   ExploreToolbarAction = 'grafana/explore/toolbar/action',
   UserProfileTab = 'grafana/user/profile/tab',
+  UserProfileMenu = 'grafana/user/profile/menu/v1',
   TraceViewDetails = 'grafana/traceview/details',
   TraceViewHeaderActions = 'grafana/traceview/header/actions',
   QueryEditorRowAdaptiveTelemetryV1 = 'grafana/query-editor-row/adaptivetelemetry/v1',
+  QueryEditorRowActions = 'grafana/query-editor-row/actions/v1',
   TraceViewResourceAttributes = 'grafana/traceview/resource-attributes',
   LogsViewResourceAttributes = 'grafana/logsview/resource-attributes',
   AppChrome = 'grafana/app/chrome/v1',
   ExtensionSidebar = 'grafana/extension-sidebar/v0-alpha',
   MegaMenuAction = 'grafana/megamenu/action',
   SingleTopBarAction = 'grafana/singletopbar/action',
+  AdvisorCompletedChecks = 'grafana/advisor/completed-checks/v1',
+  AdvisorCreateChecks = 'grafana/advisor/create-checks/v1',
+  AdvisorRetryCheck = 'grafana/advisor/retry-check/v1',
+  NavRightButton = 'grafana/singletopbar/nav-right-button/v1',
+  HomepageTabs = 'grafana/homepage/tabs/v1',
+  HomepageAssistant = 'grafana/homepage/assistant/v1',
+  HomepageExtra = 'grafana/homepage/extra/v1',
+  UserListTab = 'grafana/admin/user-list/tab/v1',
 }
 
 // Don't use directly in a plugin!
@@ -245,6 +263,13 @@ export enum PluginExtensionPointPatterns {
 export enum PluginExtensionExposedComponents {
   CentralAlertHistorySceneV1 = 'grafana/central-alert-history-scene/v1',
   AddToDashboardFormV1 = 'grafana/add-to-dashboard-form/v1',
+  AddToNotebookFormV1 = 'grafana/add-to-notebook-form/v1',
+  AddToNotebookFormV2 = 'grafana/add-to-notebook-form/v2',
+  PrometheusQueryResultsV1 = 'grafana/prometheus-query-results/v1',
+  CreateAlertFromPanelV1 = 'grafana/alerting/create-alert-from-panel/v1',
+  OpenQueryLibraryV1 = 'grafana/query-library-context/v1',
+  NotebookViewV1 = 'grafana/notebook-view/v1',
+  DashboardViewV1 = 'grafana/dashboard-view/v1',
 }
 
 export type PluginExtensionPanelContext = {
@@ -257,6 +282,15 @@ export type PluginExtensionPanelContext = {
   targets: DataQuery[];
   scopedVars?: ScopedVars;
   data?: PanelData;
+  /**
+   * Path-based identifier for the rendered panel instance, unique even across
+   * repeated panels (one per repeat instance, includes local variable values).
+   *
+   * Set only in scenes-based dashboards. Pass to
+   * `getPanelScreenshotService().capture()` to capture the panel image.
+   * Undefined in legacy dashboard contexts.
+   */
+  panelPathId?: string;
 };
 
 export type CentralAlertHistorySceneV1Props = {
@@ -270,6 +304,27 @@ export type PluginExtensionQueryEditorRowAdaptiveTelemetryV1Context = {
   /** An ordered list of lower-case [a-z]+ string identifiers to provide context clues of where this component is being embedded and how we might want to consider displaying it */
   contextHints?: string[];
   query?: DataQuery & { expr?: string };
+};
+
+/**
+ * The extension is rendered as an icon button next to the built-in query row actions, so it
+ * should stay visually compact. A component that has nothing to contribute for the given query
+ * (e.g. an unsupported datasource type) is expected to render `null`.
+ */
+export type PluginExtensionQueryEditorRowActionsV1Context = {
+  query: DataQuery;
+  /** All queries in the same query editor, including `query`. */
+  queries?: DataQuery[];
+  /** The datasource the query runs against. Undefined while the row is still resolving it. */
+  dataSource?: {
+    uid: string;
+    type: string;
+    name: string;
+  };
+  /** Which part of Grafana the query editor is rendered in, e.g. `dashboard`, `explore`. */
+  app?: string;
+  /** The time range the query is evaluated with, if the editor has one. */
+  timeRange?: RawTimeRange;
 };
 
 export type PluginExtensionDataSourceConfigContext<
@@ -305,6 +360,9 @@ export type PluginExtensionResourceAttributesContext = {
     type: string;
     uid: string;
   };
+  traceID?: string;
+  spanID?: string;
+  spanStartTime?: number;
 };
 
 export type DataSourceConfigErrorStatusContext = {

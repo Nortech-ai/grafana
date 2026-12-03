@@ -16,6 +16,9 @@ const (
 	TypeNamespace      = common.TypeGroupResouce
 )
 
+// TokenPermissionUpdate is required for callers to perform write operations against Zanzana (Mutate/Write).
+const TokenPermissionUpdate = "zanzana:update" //nolint:gosec // G101: permission identifier, not a credential.
+
 const (
 	RelationTeamMember = common.RelationTeamMember
 	RelationTeamAdmin  = common.RelationTeamAdmin
@@ -31,6 +34,9 @@ const (
 	RelationCreate = common.RelationCreate
 	RelationDelete = common.RelationDelete
 
+	RelationGetPermissions = common.RelationGetPermissions
+	RelationSetPermissions = common.RelationSetPermissions
+
 	RelationSubresourceSetView  = common.RelationSubresourceSetView
 	RelationSubresourceSetEdit  = common.RelationSubresourceSetEdit
 	RelationSubresourceSetAdmin = common.RelationSubresourceSetAdmin
@@ -42,8 +48,18 @@ const (
 )
 
 var (
-	RelationsFolder      = common.RelationsTyped
-	RelationsResouce     = common.RelationsResource
+	// RelationsFolder is used by reconciliation to list tuples for folder objects.
+	// NOTE: this is NOT common.RelationsFolder. It is a superset: common.RelationsFolder (the
+	// relations the authz path validates) PLUS the permission-set relations (view/edit/admin),
+	// which are stored on folder objects and so must be enumerated when syncing/deleting tuples.
+	RelationsFolder = append(append([]string{}, common.RelationsFolder...),
+		common.RelationSetView, common.RelationSetEdit, common.RelationSetAdmin,
+	)
+	// RelationsResouce is used by reconciliation to list tuples for resource objects.
+	// Include permission-set relations for the same reason as RelationsFolder.
+	RelationsResouce = append(append([]string{}, common.RelationsResource...),
+		common.RelationSetView, common.RelationSetEdit, common.RelationSetAdmin,
+	)
 	RelationsSubresource = common.RelationsSubresource
 )
 
@@ -53,6 +69,10 @@ const (
 )
 
 var (
+	// KindNotebooks is a var (not const) because common.KindNotebooks is derived from
+	// NotebookResourceInfo at init rather than a string constant.
+	KindNotebooks = common.KindNotebooks
+
 	ToAuthzExtTupleKey                  = common.ToAuthzExtTupleKey
 	ToAuthzExtTupleKeys                 = common.ToAuthzExtTupleKeys
 	ToAuthzExtTupleKeyWithoutCondition  = common.ToAuthzExtTupleKeyWithoutCondition
@@ -65,7 +85,9 @@ var (
 
 	NewTupleEntry             = common.NewTupleEntry
 	NewObjectEntry            = common.NewObjectEntry
+	NewGroupResourceTuple     = common.NewGroupResourceTuple
 	TranslateToResourceTuple  = common.TranslateToResourceTuple
+	TranslateToResourceTuples = common.TranslateToResourceTuples
 	IsFolderResourceTuple     = common.IsFolderResourceTuple
 	MergeFolderResourceTuples = common.MergeFolderResourceTuples
 

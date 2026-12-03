@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"runtime"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/benbjohnson/clock"
@@ -20,15 +22,20 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	tracesdk "go.opentelemetry.io/otel/sdk/trace"
 	"go.uber.org/atomic"
 
 	alertingModels "github.com/grafana/alerting/models"
 
+	"github.com/grafana/grafana/pkg/expr"
 	"github.com/grafana/grafana/pkg/infra/log"
 	"github.com/grafana/grafana/pkg/infra/log/logtest"
+	"github.com/grafana/grafana/pkg/infra/tracing"
 	"github.com/grafana/grafana/pkg/services/featuremgmt"
 	"github.com/grafana/grafana/pkg/services/ngalert/api/tooling/definitions"
 	"github.com/grafana/grafana/pkg/services/ngalert/eval"
+	"github.com/grafana/grafana/pkg/services/ngalert/eval/eval_mocks"
 	"github.com/grafana/grafana/pkg/services/ngalert/models"
 	"github.com/grafana/grafana/pkg/services/ngalert/state"
 	"github.com/grafana/grafana/pkg/util"
@@ -61,12 +68,10 @@ func TestAlertRule(t *testing.T) {
 			version2 := &Evaluation{rule: gen.With(gen.WithIsPaused(false)).GenerateRef()}
 
 			wg := sync.WaitGroup{}
-			wg.Add(1)
-			go func() {
+			wg.Go(func() {
 				wg.Done()
 				r.Update(version1)
-				wg.Done()
-			}()
+			})
 			wg.Wait()
 			wg.Add(2) // one when time1 is sent, another when go-routine for time2 has started
 			go func() {
@@ -227,10 +232,9 @@ func TestAlertRule(t *testing.T) {
 		rule := gen.GenerateRef()
 		rule.UID = r.key.UID
 		rule.OrgID = r.key.OrgID
-		for i := 0; i < 10; i++ {
-			wg.Add(1)
-			go func() {
-				for i := 0; i < 20; i++ {
+		for range 10 {
+			wg.Go(func() {
+				for i := range 20 {
 					max := 3
 					if i <= 10 {
 						max = 2
@@ -248,8 +252,7 @@ func TestAlertRule(t *testing.T) {
 						r.Stop(nil)
 					}
 				}
-				wg.Done()
-			}()
+			})
 		}
 
 		wg.Wait()
@@ -334,7 +337,7 @@ func TestAlertRuleAfterEval(t *testing.T) {
 		ruleStore.PutRule(context.Background(), rule)
 		ruleFactory := ruleFactoryFromScheduler(sch)
 
-		process := ruleFactory.new(context.Background(), rule)
+		process := ruleFactory.new(context.Background(), ruleWithFolder{rule: rule, folderTitle: ""})
 
 		return &testContext{
 			rule:         rule,
@@ -497,13 +500,63 @@ func TestAlertRuleAfterEval(t *testing.T) {
 	})
 }
 
+func TestRuleRoutine_GatedUntilWarmed(t *testing.T) {
+	gen := models.RuleGen
+
+	t.Run("results are not applied while the state cache is not warmed", func(t *testing.T) {
+		evalAppliedChan := make(chan time.Time)
+		ruleStore := newFakeRulesStore()
+		instanceStore := &state.FakeInstanceStore{}
+		reg := prometheus.NewPedanticRegistry()
+		sch := setupScheduler(t, ruleStore, instanceStore, reg, nil, nil, nil,
+			withSchedulerClock(clock.NewMock()), withStateGatingUntilWarm(time.Minute))
+		sch.evalAppliedFunc = func(_ models.AlertRuleKey, tm time.Time) { evalAppliedChan <- tm }
+
+		require.Equal(t, state.NotReady, sch.stateManager.Ready(), "manager must start not-warmed")
+
+		rule := gen.With(withQueryForState(t, eval.Alerting)).GenerateRef()
+		ruleStore.PutRule(context.Background(), rule)
+		folderTitle := ruleStore.getNamespaceTitle(rule.NamespaceUID)
+		factory := ruleFactoryFromScheduler(sch)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		ruleInfo := factory.new(ctx, ruleWithFolder{rule: rule, folderTitle: folderTitle})
+		go func() { _ = ruleInfo.Run() }()
+
+		ruleInfo.Eval(&Evaluation{scheduledAt: time.UnixMicro(rand.Int63()), rule: rule, folderTitle: folderTitle})
+		waitForTimeChannel(t, evalAppliedChan)
+
+		orgID := fmt.Sprint(rule.OrgID)
+
+		// The evaluation runs (giving the cache time to warm)...
+		require.Equal(t, 1.0, testutil.ToFloat64(sch.metrics.EvalTotal.WithLabelValues(orgID)),
+			"the rule should still be evaluated")
+
+		// ...but its results are not applied to the cold cache: no state is produced...
+		states := sch.stateManager.GetStatesForRuleUID(context.Background(), rule.OrgID, rule.UID)
+		require.Empty(t, states, "no state should be produced while gated")
+
+		// ...and the skipped processing is counted with the not-warmed reason.
+		require.Equal(t, 1.0, testutil.ToFloat64(
+			sch.metrics.EvaluationMissed.WithLabelValues(orgID, rule.Title, "state_not_warmed")))
+	})
+}
+
 func blankRuleForTests(ctx context.Context, key models.AlertRuleKeyWithGroup) *alertRule {
 	managerCfg := state.ManagerCfg{
+		Clock:     clock.NewMock(),
 		Historian: &state.FakeHistorian{},
 		Log:       log.NewNopLogger(),
 	}
 	st := state.NewManager(managerCfg, state.NewNoopPersister())
-	return newAlertRule(ctx, key, nil, false, RetryConfig{}, nil, st, nil, nil, nil, log.NewNopLogger(), nil, featuremgmt.WithFeatures(), nil, nil)
+	// Create a minimal rule from the key
+	rule := &models.AlertRule{
+		OrgID:     key.OrgID,
+		UID:       key.UID,
+		RuleGroup: key.RuleGroup,
+	}
+	rf := ruleWithFolder{rule: rule, folderTitle: ""}
+	return newAlertRule(ctx, rf, nil, false, RetryConfig{}, nil, st, nil, nil, nil, log.NewNopLogger(), nil, featuremgmt.WithFeatures(), nil, nil)
 }
 
 func TestRuleRoutine(t *testing.T) {
@@ -540,7 +593,7 @@ func TestRuleRoutine(t *testing.T) {
 			factory := ruleFactoryFromScheduler(sch)
 			ctx, cancel := context.WithCancel(context.Background())
 			t.Cleanup(cancel)
-			ruleInfo := factory.new(ctx, rule)
+			ruleInfo := factory.new(ctx, ruleWithFolder{rule: rule, folderTitle: folderTitle})
 			go func() {
 				_ = ruleInfo.Run()
 			}()
@@ -557,7 +610,7 @@ func TestRuleRoutine(t *testing.T) {
 			require.Equal(t, expectedTime, actualTime)
 
 			t.Run("it should add extra labels", func(t *testing.T) {
-				states := sch.stateManager.GetStatesForRuleUID(rule.OrgID, rule.UID)
+				states := sch.stateManager.GetStatesForRuleUID(context.Background(), rule.OrgID, rule.UID)
 				for _, s := range states {
 					assert.Equal(t, rule.UID, s.Labels[alertingModels.RuleUIDLabel])
 					assert.Equal(t, rule.NamespaceUID, s.Labels[alertingModels.NamespaceUIDLabel])
@@ -568,7 +621,7 @@ func TestRuleRoutine(t *testing.T) {
 
 			t.Run("it should process evaluation results via state manager", func(t *testing.T) {
 				// TODO rewrite when we are able to mock/fake state manager
-				states := sch.stateManager.GetStatesForRuleUID(rule.OrgID, rule.UID)
+				states := sch.stateManager.GetStatesForRuleUID(context.Background(), rule.OrgID, rule.UID)
 				require.Len(t, states, 1)
 				s := states[0]
 				require.Equal(t, rule.UID, s.AlertRuleUID)
@@ -582,7 +635,7 @@ func TestRuleRoutine(t *testing.T) {
 			})
 			t.Run("it should save alert instances to storage", func(t *testing.T) {
 				// TODO rewrite when we are able to mock/fake state manager
-				states := sch.stateManager.GetStatesForRuleUID(rule.OrgID, rule.UID)
+				states := sch.stateManager.GetStatesForRuleUID(context.Background(), rule.OrgID, rule.UID)
 				require.Len(t, states, 1)
 				s := states[0]
 
@@ -607,7 +660,7 @@ func TestRuleRoutine(t *testing.T) {
 			})
 
 			t.Run("status should accurately reflect latest evaluation", func(t *testing.T) {
-				states := sch.stateManager.GetStatesForRuleUID(rule.OrgID, rule.UID)
+				states := sch.stateManager.GetStatesForRuleUID(context.Background(), rule.OrgID, rule.UID)
 				require.NotEmpty(t, states)
 
 				status := ruleInfo.Status()
@@ -722,13 +775,14 @@ func TestRuleRoutine(t *testing.T) {
 			sender := NewSyncAlertsSenderMock()
 			sch, _, _, _ := createSchedule(make(chan time.Time), sender, clock.NewMock())
 
-			_ = sch.stateManager.ProcessEvalResults(context.Background(), sch.clock.Now(), rule, genEvalResults(sch.clock.Now()), nil, nil)
-			expectedStates := sch.stateManager.GetStatesForRuleUID(rule.OrgID, rule.UID)
+			_, _ = sch.stateManager.ProcessEvalResults(context.Background(), sch.clock.Now(), rule, genEvalResults(sch.clock.Now()), nil, nil)
+			expectedStates := sch.stateManager.GetStatesForRuleUID(context.Background(), rule.OrgID, rule.UID)
 			require.NotEmpty(t, expectedStates)
 
 			factory := ruleFactoryFromScheduler(sch)
 			ctx, cancel := context.WithCancel(context.Background())
-			ruleInfo := factory.new(ctx, rule)
+			folderTitle := ""
+			ruleInfo := factory.new(ctx, ruleWithFolder{rule: rule, folderTitle: folderTitle})
 			go func() {
 				err := ruleInfo.Run()
 				stoppedChan <- err
@@ -737,7 +791,7 @@ func TestRuleRoutine(t *testing.T) {
 			cancel()
 			err := waitForErrChannel(t, stoppedChan)
 			require.NoError(t, err)
-			require.Empty(t, sch.stateManager.GetStatesForRuleUID(rule.OrgID, rule.UID))
+			require.Empty(t, sch.stateManager.GetStatesForRuleUID(context.Background(), rule.OrgID, rule.UID))
 			sender.AssertNotCalled(t, "Send")
 		})
 
@@ -746,11 +800,11 @@ func TestRuleRoutine(t *testing.T) {
 			sender := NewSyncAlertsSenderMock()
 			sch, _, _, _ := createSchedule(make(chan time.Time), sender, clock.NewMock())
 
-			_ = sch.stateManager.ProcessEvalResults(context.Background(), sch.clock.Now(), rule, genEvalResults(sch.clock.Now()), nil, nil)
-			require.NotEmpty(t, sch.stateManager.GetStatesForRuleUID(rule.OrgID, rule.UID))
+			_, _ = sch.stateManager.ProcessEvalResults(context.Background(), sch.clock.Now(), rule, genEvalResults(sch.clock.Now()), nil, nil)
+			require.NotEmpty(t, sch.stateManager.GetStatesForRuleUID(context.Background(), rule.OrgID, rule.UID))
 
 			factory := ruleFactoryFromScheduler(sch)
-			ruleInfo := factory.new(context.Background(), rule)
+			ruleInfo := factory.new(context.Background(), ruleWithFolder{rule: rule, folderTitle: ""})
 			go func() {
 				err := ruleInfo.Run()
 				stoppedChan <- err
@@ -760,7 +814,7 @@ func TestRuleRoutine(t *testing.T) {
 			err := waitForErrChannel(t, stoppedChan)
 			require.NoError(t, err)
 
-			require.Empty(t, sch.stateManager.GetStatesForRuleUID(rule.OrgID, rule.UID))
+			require.Empty(t, sch.stateManager.GetStatesForRuleUID(context.Background(), rule.OrgID, rule.UID))
 			sender.AssertNotCalled(t, "Send")
 		})
 
@@ -770,11 +824,11 @@ func TestRuleRoutine(t *testing.T) {
 			sender.EXPECT().Send(mock.Anything, mock.Anything, mock.Anything).Times(1)
 			sch, _, _, _ := createSchedule(make(chan time.Time), sender, clock.NewMock())
 
-			_ = sch.stateManager.ProcessEvalResults(context.Background(), sch.clock.Now(), rule, genEvalResults(sch.clock.Now()), nil, nil)
-			require.NotEmpty(t, sch.stateManager.GetStatesForRuleUID(rule.OrgID, rule.UID))
+			_, _ = sch.stateManager.ProcessEvalResults(context.Background(), sch.clock.Now(), rule, genEvalResults(sch.clock.Now()), nil, nil)
+			require.NotEmpty(t, sch.stateManager.GetStatesForRuleUID(context.Background(), rule.OrgID, rule.UID))
 
 			factory := ruleFactoryFromScheduler(sch)
-			ruleInfo := factory.new(context.Background(), rule)
+			ruleInfo := factory.new(context.Background(), ruleWithFolder{rule: rule, folderTitle: ""})
 			go func() {
 				err := ruleInfo.Run()
 				stoppedChan <- err
@@ -784,7 +838,7 @@ func TestRuleRoutine(t *testing.T) {
 			err := waitForErrChannel(t, stoppedChan)
 			require.NoError(t, err)
 
-			require.Empty(t, sch.stateManager.GetStatesForRuleUID(rule.OrgID, rule.UID))
+			require.Empty(t, sch.stateManager.GetStatesForRuleUID(context.Background(), rule.OrgID, rule.UID))
 			sender.AssertExpectations(t)
 		})
 	})
@@ -800,11 +854,11 @@ func TestRuleRoutine(t *testing.T) {
 
 		sch, ruleStore, _, _ := createSchedule(evalAppliedChan, sender, clock.NewMock())
 		ruleStore.PutRule(context.Background(), rule)
-		sch.schedulableAlertRules.set([]*models.AlertRule{rule}, map[models.FolderKey]string{rule.GetFolderKey(): folderTitle})
+		sch.schedulableAlertRules.set([]*models.AlertRule{rule}, map[models.FolderKey]string{rule.GetFolderKey(): folderTitle}, nil)
 		factory := ruleFactoryFromScheduler(sch)
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		ruleInfo := factory.new(ctx, rule)
+		ruleInfo := factory.new(ctx, ruleWithFolder{rule: rule, folderTitle: folderTitle})
 
 		go func() {
 			_ = ruleInfo.Run()
@@ -822,7 +876,7 @@ func TestRuleRoutine(t *testing.T) {
 		// define some state
 		states := make([]*state.State, 0, len(allStates))
 		for _, s := range allStates {
-			for i := 0; i < 2; i++ {
+			for range 2 {
 				states = append(states, &state.State{
 					AlertRuleUID: rule.UID,
 					CacheID:      data.Labels(rule.Labels).Fingerprint(),
@@ -836,7 +890,7 @@ func TestRuleRoutine(t *testing.T) {
 		}
 		sch.stateManager.Put(states)
 
-		states = sch.stateManager.GetStatesForRuleUID(rule.OrgID, rule.UID)
+		states = sch.stateManager.GetStatesForRuleUID(context.Background(), rule.OrgID, rule.UID)
 		expectedToBeSent := 0
 		for _, s := range states {
 			if s.State == eval.Normal || s.State == eval.Pending {
@@ -850,7 +904,7 @@ func TestRuleRoutine(t *testing.T) {
 			ruleInfo.Update(&Evaluation{rule: rule, folderTitle: folderTitle})
 			ruleInfo.Update(&Evaluation{rule: rule, folderTitle: folderTitle}) // second time just to make sure that previous messages were handled
 
-			actualStates := sch.stateManager.GetStatesForRuleUID(rule.OrgID, rule.UID)
+			actualStates := sch.stateManager.GetStatesForRuleUID(context.Background(), rule.OrgID, rule.UID)
 			require.Len(t, actualStates, len(states))
 
 			sender.AssertNotCalled(t, "Send", mock.Anything, mock.Anything)
@@ -863,12 +917,146 @@ func TestRuleRoutine(t *testing.T) {
 				return len(sender.Calls()) > 0
 			}, 5*time.Second, 100*time.Millisecond)
 
-			require.Empty(t, sch.stateManager.GetStatesForRuleUID(rule.OrgID, rule.UID))
+			require.Empty(t, sch.stateManager.GetStatesForRuleUID(context.Background(), rule.OrgID, rule.UID))
 			sender.AssertNumberOfCalls(t, "Send", 1)
 			args, ok := sender.Calls()[0].Arguments[2].(definitions.PostableAlerts)
 			require.Truef(t, ok, fmt.Sprintf("expected argument of function was supposed to be 'definitions.PostableAlerts' but got %T", sender.Calls()[0].Arguments[2]))
 			require.Len(t, args.PostableAlerts, expectedToBeSent)
 		})
+	})
+
+	t.Run("when update is sent before first evaluation", func(t *testing.T) {
+		rule := gen.With(withQueryForState(t, eval.Normal)).GenerateRef()
+		folderTitle := "folderName"
+
+		evalAppliedChan := make(chan time.Time)
+
+		sender := NewSyncAlertsSenderMock()
+		sender.EXPECT().Send(mock.Anything, rule.GetKey(), mock.Anything).Return()
+
+		sch, ruleStore, _, _ := createSchedule(evalAppliedChan, sender, clock.NewMock())
+		ruleStore.PutRule(context.Background(), rule)
+		sch.schedulableAlertRules.set([]*models.AlertRule{rule}, map[models.FolderKey]string{rule.GetFolderKey(): folderTitle}, nil)
+
+		// Add state to verify it's not cleared
+		states := []*state.State{
+			{
+				AlertRuleUID: rule.UID,
+				CacheID:      data.Labels(rule.Labels).Fingerprint(),
+				OrgID:        rule.OrgID,
+				State:        eval.Alerting,
+				StartsAt:     sch.clock.Now(),
+				EndsAt:       sch.clock.Now().Add(5 * time.Second),
+				Labels:       rule.Labels,
+			},
+		}
+		sch.stateManager.Put(states)
+
+		t.Run("should not reset state if fingerprint is the same", func(t *testing.T) {
+			factory := ruleFactoryFromScheduler(sch)
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			ruleInfo := factory.new(ctx, ruleWithFolder{rule: rule, folderTitle: folderTitle})
+
+			go func() {
+				_ = ruleInfo.Run()
+			}()
+
+			// Send update before first evaluation - same rule, same fingerprint
+			// This should not reset state since fingerprint is the same
+			ruleInfo.Update(&Evaluation{rule: rule, folderTitle: folderTitle})
+
+			// Give time for update to be processed
+			time.Sleep(100 * time.Millisecond)
+
+			actualStates := sch.stateManager.GetStatesForRuleUID(context.Background(), rule.OrgID, rule.UID)
+			require.NotEmpty(t, actualStates)
+		})
+
+		t.Run("should reset state if fingerprint is different", func(t *testing.T) {
+			// Re-add state for this test
+			sch.stateManager.Put(states)
+
+			sender := NewSyncAlertsSenderMock()
+			sender.EXPECT().Send(mock.Anything, rule.GetKey(), mock.Anything).Return()
+
+			sch2, ruleStore2, _, _ := createSchedule(make(chan time.Time), sender, clock.NewMock())
+			ruleStore2.PutRule(context.Background(), rule)
+			sch2.schedulableAlertRules.set([]*models.AlertRule{rule}, map[models.FolderKey]string{rule.GetFolderKey(): folderTitle}, nil)
+			sch2.stateManager.Put(states)
+
+			factory := ruleFactoryFromScheduler(sch2)
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			ruleInfo := factory.new(ctx, ruleWithFolder{rule: rule, folderTitle: folderTitle})
+
+			go func() {
+				_ = ruleInfo.Run()
+			}()
+
+			// Send update before first eval, with a changed alert rule title.
+			// This should reset state and send resolved alerts
+			updatedRule := models.CopyRule(rule, gen.WithTitle(util.GenerateShortUID()))
+			ruleInfo.Update(&Evaluation{rule: updatedRule, folderTitle: folderTitle})
+
+			// Wait for sender to be called (which happens when state is cleared and resolved alerts are sent)
+			require.Eventually(t, func() bool {
+				return len(sender.Calls()) > 0
+			}, 5*time.Second, 100*time.Millisecond)
+
+			// State should be cleared because fingerprint changed
+			actualStates := sch2.stateManager.GetStatesForRuleUID(context.Background(), rule.OrgID, rule.UID)
+			require.Empty(t, actualStates)
+		})
+	})
+
+	t.Run("paused rule should reset state on first evaluation", func(t *testing.T) {
+		rule := gen.With(withQueryForState(t, eval.Normal)).GenerateRef()
+		rule.IsPaused = true
+		folderTitle := "folderName"
+
+		sender := NewSyncAlertsSenderMock()
+		sender.EXPECT().Send(mock.Anything, rule.GetKey(), mock.Anything).Return()
+
+		sch, ruleStore, _, _ := createSchedule(make(chan time.Time), sender, clock.NewMock())
+		ruleStore.PutRule(context.Background(), rule)
+		sch.schedulableAlertRules.set([]*models.AlertRule{rule}, map[models.FolderKey]string{rule.GetFolderKey(): folderTitle}, nil)
+
+		states := []*state.State{
+			{
+				AlertRuleUID: rule.UID,
+				CacheID:      data.Labels(rule.Labels).Fingerprint(),
+				OrgID:        rule.OrgID,
+				State:        eval.Alerting,
+				StartsAt:     sch.clock.Now(),
+				EndsAt:       sch.clock.Now().Add(5 * time.Second),
+				Labels:       rule.Labels,
+			},
+		}
+		sch.stateManager.Put(states)
+		require.NotEmpty(t, sch.stateManager.GetStatesForRuleUID(context.Background(), rule.OrgID, rule.UID))
+
+		factory := ruleFactoryFromScheduler(sch)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		ruleInfo := factory.new(ctx, ruleWithFolder{rule: rule, folderTitle: folderTitle})
+
+		go func() {
+			_ = ruleInfo.Run()
+		}()
+
+		ruleInfo.Eval(&Evaluation{
+			scheduledAt: sch.clock.Now(),
+			rule:        rule,
+			folderTitle: folderTitle,
+		})
+
+		require.Eventually(t, func() bool {
+			return len(sender.Calls()) > 0
+		}, 5*time.Second, 100*time.Millisecond)
+
+		actualStates := sch.stateManager.GetStatesForRuleUID(context.Background(), rule.OrgID, rule.UID)
+		require.Empty(t, actualStates)
 	})
 
 	t.Run("when evaluation fails", func(t *testing.T) {
@@ -910,7 +1098,7 @@ func TestRuleRoutine(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		ruleInfo := factory.new(ctx, rule)
+		ruleInfo := factory.new(ctx, ruleWithFolder{rule: rule, folderTitle: ""})
 
 		go func() {
 			_ = ruleInfo.Run()
@@ -921,13 +1109,19 @@ func TestRuleRoutine(t *testing.T) {
 			rule:        rule,
 		})
 
-		// Because we are using a mock clock, first we need to wait until the rule evaluation
-		// reaches the point where it sleeps for the duration of the retry interval.
-		time.Sleep(200 * time.Millisecond)
-		// Then advance the mock clock to trigger the retry.
-		clk.Add(2 * time.Second)
-
-		waitForTimeChannel(t, evalAppliedChan)
+		// Advance the mock clock to trigger retries. We poll WaitForAllTimers
+		// which advances the clock just enough to fire each registered timer.
+		// This avoids the race of a fixed time.Sleep before clk.Add, where the
+		// goroutine may not have registered its timer yet.
+		require.Eventually(t, func() bool {
+			clk.WaitForAllTimers()
+			select {
+			case <-evalAppliedChan:
+				return true
+			default:
+				return false
+			}
+		}, 10*time.Second, 10*time.Millisecond)
 
 		t.Run("it should increase failure counter by 1 and attempt failure counter by 3", func(t *testing.T) {
 			// duration metric has 0 values because of mocked clock that do not advance
@@ -1044,7 +1238,7 @@ func TestRuleRoutine(t *testing.T) {
 			factory := ruleFactoryFromScheduler(sch)
 			ctx, cancel := context.WithCancel(context.Background())
 			t.Cleanup(cancel)
-			ruleInfo := factory.new(ctx, rule)
+			ruleInfo := factory.new(ctx, ruleWithFolder{rule: rule, folderTitle: ""})
 
 			go func() {
 				_ = ruleInfo.Run()
@@ -1078,7 +1272,7 @@ func TestRuleRoutine(t *testing.T) {
 		factory := ruleFactoryFromScheduler(sch)
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		ruleInfo := factory.new(ctx, rule)
+		ruleInfo := factory.new(ctx, ruleWithFolder{rule: rule, folderTitle: ""})
 
 		go func() {
 			_ = ruleInfo.Run()
@@ -1093,7 +1287,7 @@ func TestRuleRoutine(t *testing.T) {
 
 		sender.AssertNotCalled(t, "Send", mock.Anything, mock.Anything)
 
-		require.NotEmpty(t, sch.stateManager.GetStatesForRuleUID(rule.OrgID, rule.UID))
+		require.NotEmpty(t, sch.stateManager.GetStatesForRuleUID(context.Background(), rule.OrgID, rule.UID))
 	})
 
 	t.Run("when there are resolved alerts they should keep sending until retention period is over", func(t *testing.T) {
@@ -1119,7 +1313,7 @@ func TestRuleRoutine(t *testing.T) {
 		factory := ruleFactoryFromScheduler(sch)
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		ruleInfo := factory.new(ctx, rule)
+		ruleInfo := factory.new(ctx, ruleWithFolder{rule: rule, folderTitle: ""})
 
 		go func() {
 			_ = ruleInfo.Run()
@@ -1158,125 +1352,87 @@ func TestRuleRoutine(t *testing.T) {
 }
 
 func TestAlertRuleRetry(t *testing.T) {
-	gen := models.RuleGen
-	createSchedule := func(
-		evalAppliedChan chan time.Time,
-		senderMock *SyncAlertsSenderMock,
-	) (*schedule, *fakeRulesStore, *state.FakeInstanceStore, prometheus.Gatherer) {
+	synctest.Test(t, func(t *testing.T) {
+		const maxAttempts = 3
+		const backoffDuration = 10 * time.Millisecond
+
 		ruleStore := newFakeRulesStore()
 		instanceStore := &state.FakeInstanceStore{}
+		reg := prometheus.NewPedanticRegistry()
 
-		registry := prometheus.NewPedanticRegistry()
-		sch := setupScheduler(t, ruleStore, instanceStore, registry, senderMock, nil, nil)
-		sch.evalAppliedFunc = func(key models.AlertRuleKey, t time.Time) {
-			evalAppliedChan <- t
-		}
-		return sch, ruleStore, instanceStore, registry
-	}
+		rule := models.RuleGen.With(withQueryForState(t, eval.Error)).GenerateRef()
+		rule.ExecErrState = models.ErrorErrState
 
-	evalAppliedChan := make(chan time.Time)
+		sender := NewSyncAlertsSenderMock()
+		sender.EXPECT().Send(mock.Anything, rule.GetKey(), mock.Anything).Return()
 
-	rule := gen.With(withQueryForState(t, eval.Error)).GenerateRef()
-	rule.ExecErrState = models.ErrorErrState
+		// Use a real clock, since we're inside synctest!
+		sch := setupScheduler(t, ruleStore, instanceStore, reg, sender, nil, nil, withSchedulerClock(clock.New()))
 
-	sender := NewSyncAlertsSenderMock()
-	sender.EXPECT().Send(mock.Anything, rule.GetKey(), mock.Anything).Return()
+		// The shared setup starts separate scheduler and evaluator trace exporters that must exit with the bubble.
+		schedulerTracer := sch.tracer.(*tracing.TracingService)
+		evaluatorTracer := otel.GetTracerProvider().(*tracesdk.TracerProvider)
+		t.Cleanup(func() {
+			// The test context is canceled before cleanup; exporter shutdown needs a live context.
+			assert.NoError(t, schedulerTracer.GetTracerProvider().Shutdown(context.Background()))
+			assert.NoError(t, evaluatorTracer.Shutdown(context.Background()))
+		})
 
-	sch, ruleStore, _, reg := createSchedule(evalAppliedChan, sender)
-	fakeClock := sch.clock.(*clock.Mock)
-
-	ruleStore.PutRule(context.Background(), rule)
-
-	maxAttempts := int64(3)
-	backoffDuration := time.Millisecond * 10
-
-	factory := newRuleFactory(
-		sch.appURL,
-		sch.disableGrafanaFolder,
-		RetryConfig{
+		sch.retryConfig = RetryConfig{
 			MaxAttempts:       maxAttempts,
 			InitialRetryDelay: backoffDuration,
 			MaxRetryDelay:     backoffDuration,
-		},
-		sch.alertsSender,
-		sch.stateManager,
-		sch.evaluatorFactory,
-		fakeClock,
-		sch.rrCfg,
-		sch.metrics,
-		sch.log,
-		sch.tracer,
-		sch.featureToggles,
-		sch.recordingWriter,
-		sch.evalAppliedFunc,
-		sch.stopAppliedFunc,
-	)
+		}
+		ruleInfo := ruleFactoryFromScheduler(sch).new(t.Context(), ruleWithFolder{rule: rule})
+		t.Cleanup(func() { ruleInfo.Stop(nil) })
+		go func() {
+			assert.NoError(t, ruleInfo.Run())
+		}()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	ruleInfo := factory.new(ctx, rule)
+		// Run the rule evaluation tick
+		ruleInfo.Eval(&Evaluation{
+			scheduledAt: sch.clock.Now(),
+			rule:        rule,
+		})
 
-	go func() {
-		_ = ruleInfo.Run()
-	}()
+		// Let the first failed attempt finish and install its retry timer before checking metrics.
+		synctest.Wait()
 
-	// Run the rule evaluation tick
-	ruleInfo.Eval(&Evaluation{
-		scheduledAt: sch.clock.Now(),
-		rule:        rule,
-	})
+		compareMetrics := func(t *testing.T, attempts int) {
+			t.Helper()
 
-	compareMetrics := func(c *assert.CollectT, evaluations, expectedFailures int) {
-		expectedMetric := fmt.Sprintf(
-			`# HELP grafana_alerting_rule_evaluation_attempts_total The total number of rule evaluation attempts.
-			# TYPE grafana_alerting_rule_evaluation_attempts_total counter
-			grafana_alerting_rule_evaluation_attempts_total{org="%[1]d"} %[3]d
-			# HELP grafana_alerting_rule_evaluation_attempt_failures_total The total number of rule evaluation attempt failures.
-			# TYPE grafana_alerting_rule_evaluation_attempt_failures_total counter
-			grafana_alerting_rule_evaluation_attempt_failures_total{org="%[1]d"} %[3]d
-			# HELP grafana_alerting_rule_evaluations_total The total number of rule evaluations.
-			# TYPE grafana_alerting_rule_evaluations_total counter
-			grafana_alerting_rule_evaluations_total{org="%[1]d"} %[2]d
-			`, rule.OrgID, evaluations, expectedFailures)
+			expectedMetrics := fmt.Sprintf(
+				`# HELP grafana_alerting_rule_evaluation_attempts_total The total number of rule evaluation attempts.
+				# TYPE grafana_alerting_rule_evaluation_attempts_total counter
+				grafana_alerting_rule_evaluation_attempts_total{org="%[1]d"} %[2]d
+				# HELP grafana_alerting_rule_evaluation_attempt_failures_total The total number of rule evaluation attempt failures.
+				# TYPE grafana_alerting_rule_evaluation_attempt_failures_total counter
+				grafana_alerting_rule_evaluation_attempt_failures_total{org="%[1]d"} %[2]d
+				# HELP grafana_alerting_rule_evaluations_total The total number of rule evaluations.
+				# TYPE grafana_alerting_rule_evaluations_total counter
+				grafana_alerting_rule_evaluations_total{org="%[1]d"} 1
+				`, rule.OrgID, attempts)
 
-		err := testutil.GatherAndCompare(
-			reg,
-			bytes.NewBufferString(expectedMetric),
-			"grafana_alerting_rule_evaluations_total",
-			"grafana_alerting_rule_evaluation_attempts_total",
-			"grafana_alerting_rule_evaluation_attempt_failures_total",
-		)
-		assert.NoError(c, err)
-	}
+			require.NoError(t, testutil.GatherAndCompare(
+				reg,
+				bytes.NewBufferString(expectedMetrics),
+				"grafana_alerting_rule_evaluations_total",
+				"grafana_alerting_rule_evaluation_attempts_total",
+				"grafana_alerting_rule_evaluation_attempt_failures_total",
+			))
+		}
 
-	t.Run("first attempt", func(t *testing.T) {
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			compareMetrics(c, 1, 1)
-		}, 5*time.Millisecond, 1*time.Millisecond)
-	})
+		compareMetrics(t, 1)
 
-	t.Run("second attempt", func(t *testing.T) {
-		// advance the clock by the backoff duration
-		fakeClock.Add(backoffDuration)
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			compareMetrics(c, 1, 2)
-		}, 5*time.Millisecond, 1*time.Millisecond)
-	})
+		for attempt := 2; attempt <= maxAttempts; attempt++ {
+			// Expire the backoff and let the retry finish before checking its metrics.
+			synctest.Sleep(backoffDuration)
+			compareMetrics(t, attempt)
+		}
 
-	t.Run("third attempt", func(t *testing.T) {
-		// advance the clock by the backoff duration
-		fakeClock.Add(backoffDuration)
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			compareMetrics(c, 1, 3)
-		}, 5*time.Millisecond, 1*time.Millisecond)
-	})
-
-	t.Run("no fourth attempt", func(t *testing.T) {
-		// Wait long enough to ensure no fourth attempt occurs
-		fakeClock.Add(backoffDuration * 10)
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			compareMetrics(c, 1, 3)
-		}, 5*time.Millisecond, 1*time.Millisecond)
+		// Advance beyond further backoffs and let any unexpected fourth attempt finish before checking.
+		synctest.Sleep(backoffDuration * 10)
+		compareMetrics(t, maxAttempts)
 	})
 }
 
@@ -1314,9 +1470,7 @@ func stateForRule(rule *models.AlertRule, ts time.Time, evalState eval.State) *s
 		LastSentAt:         &ts,
 		LastEvaluationTime: ts,
 	}
-	for k, v := range rule.Labels {
-		s.Labels[k] = v
-	}
+	maps.Copy(s.Labels, rule.Labels)
 	for k, v := range state.GetRuleExtraLabels(&logtest.Fake{}, rule, "", true, featuremgmt.WithFeatures()) {
 		if _, ok := s.Labels[k]; !ok {
 			s.Labels[k] = v
@@ -1328,4 +1482,86 @@ func stateForRule(rule *models.AlertRule, ts time.Time, evalState eval.State) *s
 	s.CacheID = id
 
 	return s
+}
+
+func TestAlertRuleNoRetryOnNonRetryableError(t *testing.T) {
+	gen := models.RuleGen.With(models.RuleGen.WithOrgID(123), withQueryForState(t, eval.Error))
+	rule := gen.GenerateRef()
+	rule.ExecErrState = models.ErrorErrState
+
+	// The evaluator returns a deterministic, non-retryable error as the top-level
+	// pipeline error, mirroring a Mimir query-limit rejection on an alert rule.
+	nonRetryable := fmt.Errorf("server side expressions pipeline returned an error: %w",
+		expr.MakeQueryError("A", "uid", errors.New("the query exceeded the maximum number of chunks (err-mimir-max-chunks-per-query)")))
+
+	condMock := &eval_mocks.ConditionEvaluatorMock{}
+	condMock.EXPECT().Evaluate(mock.Anything, mock.Anything).Return(nil, nonRetryable)
+
+	evalAppliedChan := make(chan time.Time)
+	sender := NewSyncAlertsSenderMock()
+	sender.EXPECT().Send(mock.Anything, rule.GetKey(), mock.Anything).Return()
+
+	ruleStore := newFakeRulesStore()
+	reg := prometheus.NewPedanticRegistry()
+	clk := clock.NewMock()
+	sch := setupScheduler(t, ruleStore, &state.FakeInstanceStore{}, reg, sender, eval_mocks.NewEvaluatorFactory(condMock), nil, withSchedulerClock(clk))
+	// MaxAttempts: 3 means that, without fail-fast classification, this rule would
+	// be attempted 3 times. We assert it is attempted exactly once.
+	sch.retryConfig = RetryConfig{
+		MaxAttempts:         3,
+		InitialRetryDelay:   1 * time.Second,
+		MaxRetryDelay:       1 * time.Second,
+		RandomizationFactor: 0,
+	}
+	sch.evalAppliedFunc = func(key models.AlertRuleKey, t time.Time) {
+		evalAppliedChan <- t
+	}
+	ruleStore.PutRule(context.Background(), rule)
+
+	factory := newRuleFactory(
+		sch.appURL,
+		sch.disableGrafanaFolder,
+		sch.retryConfig,
+		sch.alertsSender,
+		sch.stateManager,
+		sch.evaluatorFactory,
+		sch.clock,
+		sch.rrCfg,
+		sch.metrics,
+		sch.log,
+		sch.tracer,
+		sch.featureToggles,
+		sch.recordingWriter,
+		sch.evalAppliedFunc,
+		sch.stopAppliedFunc,
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	ruleInfo := factory.new(ctx, ruleWithFolder{rule: rule, folderTitle: ""})
+
+	go func() {
+		_ = ruleInfo.Run()
+	}()
+
+	ruleInfo.Eval(&Evaluation{
+		scheduledAt: sch.clock.Now(),
+		rule:        rule,
+	})
+
+	waitForTimeChannel(t, evalAppliedChan)
+
+	orgID := fmt.Sprint(rule.OrgID)
+	require.Equal(t, float64(1), testutil.ToFloat64(sch.metrics.EvalAttemptTotal.WithLabelValues(orgID)),
+		"a non-retryable error must be attempted exactly once, not retried")
+	require.Equal(t, float64(1), testutil.ToFloat64(sch.metrics.EvalAttemptFailures.WithLabelValues(orgID)))
+	require.Equal(t, float64(1), testutil.ToFloat64(sch.metrics.EvalFailures.WithLabelValues(orgID)),
+		"the rule-level failure must be counted once even though retries stopped early")
+
+	condMock.AssertNumberOfCalls(t, "Evaluate", 1)
+
+	status := ruleInfo.Status()
+	require.Equal(t, "error", status.Health)
+	require.NotNil(t, status.LastError)
+	require.Contains(t, status.LastError.Error(), "err-mimir-max-chunks-per-query")
 }

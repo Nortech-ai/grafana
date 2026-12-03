@@ -1,10 +1,10 @@
-import { useCallback } from 'react';
+import { useCallback, useMemo } from 'react';
 
-import { RoutingTree, notificationsAPI } from '../../api/notifications/v0alpha1/notifications.api.gen';
-import { Label } from '../../matchers/types';
-import { USER_DEFINED_TREE_NAME } from '../consts';
-import { Route, RouteWithID } from '../types';
-import { RouteMatchResult, TreeMatch, convertRoutingTreeToRoute, matchInstancesToRoute } from '../utils';
+import { type RoutingTree, notificationsAPI } from '../../api/notifications';
+import { type Label } from '../../matchers/types';
+import { type RouteMatchResult, type TreeMatch, matchInstancesToRoute } from '../route.utils';
+import { USER_DEFINED_TREE_NAME, convertRoutingTreeToRoute } from '../routingTree.utils';
+import { type Route, type RouteWithID } from '../types';
 
 export type RouteMatch = {
   route: Route;
@@ -24,6 +24,11 @@ export type InstanceMatchResult = {
   matchedRoutes: RouteMatch[];
 };
 
+interface UseMatchInstancesToRouteTreesReturnType
+  extends ReturnType<typeof notificationsAPI.endpoints.listRoutingTree.useQuery> {
+  matchInstancesToRouteTrees: (instances: Label[][]) => InstanceMatchResult[];
+}
+
 /**
  * React hook that finds notification policy routes in all routing trees that match the provided set of alert instances.
  *
@@ -35,7 +40,7 @@ export type InstanceMatchResult = {
  * @returns An object containing a `matchInstancesToRoutingTrees` function that takes alert instances
  *          and returns an array of InstanceMatchResult objects, each containing the matched routes and matching details
  */
-export function useMatchInstancesToRouteTrees() {
+export function useMatchInstancesToRouteTrees(): UseMatchInstancesToRouteTreesReturnType {
   const { data, ...rest } = notificationsAPI.endpoints.listRoutingTree.useQuery(
     {},
     {
@@ -53,6 +58,39 @@ export function useMatchInstancesToRouteTrees() {
     matchInstancesToRouteTrees: memoizedFunction,
     ...rest,
   };
+}
+
+/**
+ * React hook that finds notification policy routes in a single routing tree that match the provided set of alert instances.
+ *
+ * Unlike `useMatchInstancesToRouteTrees` which matches against all trees,
+ * this hook matches against a specific tree (e.g. one selected via the RoutingTreeSelector).
+ *
+ * @param routingTree - The routing tree to match against, or null if none selected
+ * @param instances - Array of label sets to match against the tree
+ *
+ * @example
+ * ```tsx
+ * const [selectedTree, setSelectedTree] = useState<RoutingTree | null>(null);
+ * const labels: Label[] = [['severity', 'critical'], ['team', 'platform']];
+ *
+ * const result = useMatchInstancesToSpecificRouteTree(selectedTree, [labels]);
+ * // result.matchedPolicies → Map<Route, MatchResult[]>
+ * // result.expandedTree → full tree with inherited properties
+ * ```
+ */
+export function useMatchInstancesToSpecificRouteTree(
+  routingTree: RoutingTree | null,
+  instances: Label[][]
+): TreeMatch | null {
+  return useMemo(() => {
+    if (!routingTree) {
+      return null;
+    }
+
+    const rootRoute = convertRoutingTreeToRoute(routingTree);
+    return matchInstancesToRoute(rootRoute, instances);
+  }, [routingTree, instances]);
 }
 
 /**

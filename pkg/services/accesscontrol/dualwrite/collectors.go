@@ -2,8 +2,12 @@ package dualwrite
 
 import (
 	"context"
+	"fmt"
 
 	openfgav1 "github.com/openfga/api/proto/openfga/v1"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/grafana/grafana/pkg/apimachinery/identity"
 	"github.com/grafana/grafana/pkg/infra/db"
@@ -174,28 +178,28 @@ func managedPermissionsCollector(store db.DB, kind string) legacyTupleCollector 
 				continue
 			}
 
-			tuple, ok := zanzana.TranslateToResourceTuple(subject, p.Action, p.Kind, p.Identifier)
+			translated, ok := zanzana.TranslateToResourceTuples(subject, p.Action, p.Kind, p.Identifier)
 			if !ok {
 				continue
 			}
 
-			if tuples[tuple.Object] == nil {
-				tuples[tuple.Object] = make(map[string]*openfgav1.TupleKey)
-			}
-
-			// For resource actions on folders we need to merge the tuples into one with combined subresources.
-			if zanzana.IsFolderResourceTuple(tuple) {
-				key := zanzana.TupleStringWithoutCondition(tuple)
-				if t, ok := tuples[tuple.Object][key]; ok {
-					zanzana.MergeFolderResourceTuples(t, tuple)
-				} else {
-					tuples[tuple.Object][key] = tuple
+			for _, tuple := range translated {
+				if tuples[tuple.Object] == nil {
+					tuples[tuple.Object] = make(map[string]*openfgav1.TupleKey)
 				}
 
-				continue
+				// For resource actions on folders merge the tuples' subresource filters.
+				if zanzana.IsFolderResourceTuple(tuple) {
+					key := zanzana.TupleStringWithoutCondition(tuple)
+					if t, ok := tuples[tuple.Object][key]; ok {
+						zanzana.MergeFolderResourceTuples(t, tuple)
+					} else {
+						tuples[tuple.Object][key] = tuple
+					}
+					continue
+				}
+				tuples[tuple.Object][tuple.String()] = tuple
 			}
-
-			tuples[tuple.Object][tuple.String()] = tuple
 		}
 
 		return tuples, nil
@@ -433,8 +437,13 @@ func anonymousRoleBindingsCollector(cfg *setting.Cfg, store db.DB) legacyTupleCo
 	}
 }
 
-func zanzanaCollector(relations []string) zanzanaTupleCollector {
+func zanzanaCollector(relations []string, pageSize int32) zanzanaTupleCollector {
 	return func(ctx context.Context, client zanzana.Client, object string, namespace string) (map[string]*openfgav1.TupleKey, error) {
+		ctx, span := tracer.Start(ctx, "accesscontrol.dualwrite.resourceReconciler.zanzanaTupleCollector",
+			trace.WithAttributes(attribute.String("namespace", namespace)),
+		)
+		defer span.End()
+
 		// list will use continuation token to collect all tuples for object and relation
 		list := func(relation string) ([]*openfgav1.Tuple, error) {
 			first, err := client.Read(ctx, &authzextv1.ReadRequest{
@@ -443,10 +452,11 @@ func zanzanaCollector(relations []string) zanzanaTupleCollector {
 					Object:   object,
 					Relation: relation,
 				},
+				PageSize: wrapperspb.Int32(pageSize),
 			})
 
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("read first tuples: %w", err)
 			}
 
 			c := first.ContinuationToken
@@ -459,9 +469,10 @@ func zanzanaCollector(relations []string) zanzanaTupleCollector {
 						Object:   object,
 						Relation: relation,
 					},
+					PageSize: wrapperspb.Int32(pageSize),
 				})
 				if err != nil {
-					return nil, err
+					return nil, fmt.Errorf("read continuation tuples: %w", err)
 				}
 
 				c = res.ContinuationToken

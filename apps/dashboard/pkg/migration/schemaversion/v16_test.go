@@ -1708,6 +1708,197 @@ func TestV16(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "ID collision prevention: new row panel gets unique ID based on max from all sources",
+			input: map[string]interface{}{
+				"schemaVersion": 15,
+				"panels": []interface{}{
+					map[string]interface{}{
+						"id":    1,
+						"type":  "text",
+						"title": "Top Level Panel",
+						"gridPos": map[string]interface{}{
+							"h": 3, "w": 24, "x": 0, "y": 0,
+						},
+					},
+				},
+				"rows": []interface{}{
+					map[string]interface{}{
+						"showTitle": true,
+						"title":     "Test Row",
+						"height":    250,
+						"panels": []interface{}{
+							map[string]interface{}{
+								"id":   6,
+								"type": "stat",
+								"span": 4,
+							},
+							map[string]interface{}{
+								"id":   7,
+								"type": "stat",
+								"span": 4,
+							},
+						},
+					},
+				},
+			},
+			expected: map[string]interface{}{
+				"schemaVersion": 16,
+				"panels": []interface{}{
+					map[string]interface{}{
+						"id":    1,
+						"type":  "text",
+						"title": "Top Level Panel",
+						"gridPos": map[string]interface{}{
+							"h": 3, "w": 24, "x": 0, "y": 0,
+						},
+					},
+					map[string]interface{}{
+						"id":   6,
+						"type": "stat",
+						"gridPos": map[string]interface{}{
+							"x": 0, "y": 1, "w": 8, "h": 7,
+						},
+					},
+					map[string]interface{}{
+						"id":   7,
+						"type": "stat",
+						"gridPos": map[string]interface{}{
+							"x": 8, "y": 1, "w": 8, "h": 7,
+						},
+					},
+					map[string]interface{}{
+						"id":     8, // max(1, 6, 7) + 1 = 8
+						"type":   "row",
+						"title":  "Test Row",
+						"repeat": "",
+						"panels": []interface{}{},
+						"gridPos": map[string]interface{}{
+							"x": 0, "y": 0, "w": 24, "h": 7,
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "ID collision prevention: assigns unique IDs to panels without IDs",
+			input: map[string]interface{}{
+				"schemaVersion": 15,
+				"panels": []interface{}{
+					map[string]interface{}{
+						"id":    10,
+						"type":  "text",
+						"title": "Top Level Panel",
+						"gridPos": map[string]interface{}{
+							"h": 3, "w": 24, "x": 0, "y": 0,
+						},
+					},
+				},
+				"rows": []interface{}{
+					map[string]interface{}{
+						"collapse": true,
+						"height":   250,
+						"panels": []interface{}{
+							map[string]interface{}{
+								"type": "stat",
+								"span": 6,
+							},
+							map[string]interface{}{
+								"type": "stat",
+								"span": 6,
+							},
+						},
+					},
+				},
+			},
+			expected: map[string]interface{}{
+				"schemaVersion": 16,
+				"panels": []interface{}{
+					map[string]interface{}{
+						"id":    10,
+						"type":  "text",
+						"title": "Top Level Panel",
+						"gridPos": map[string]interface{}{
+							"h": 3, "w": 24, "x": 0, "y": 0,
+						},
+					},
+					map[string]interface{}{
+						"id":        13,
+						"type":      "row",
+						"title":     "",
+						"collapsed": true,
+						"repeat":    "",
+						"panels": []interface{}{
+							map[string]interface{}{
+								"id":   11,
+								"type": "stat",
+								"gridPos": map[string]interface{}{
+									"x": 0, "y": 1, "w": 12, "h": 7,
+								},
+							},
+							map[string]interface{}{
+								"id":   12,
+								"type": "stat",
+								"gridPos": map[string]interface{}{
+									"x": 12, "y": 1, "w": 12, "h": 7,
+								},
+							},
+						},
+						"gridPos": map[string]interface{}{
+							"x": 0, "y": 0, "w": 24, "h": 7,
+						},
+					},
+				},
+			},
+		},
+		{
+			// span > 12 yields panelWidth > gridColumnCount, so the panel can never
+			// fit the row area. Previously this recursed forever in getPanelPosition
+			// and overflowed the stack; now placement gives up after one wrap.
+			name: "should not overflow the stack when a panel span exceeds the grid width",
+			input: map[string]interface{}{
+				"schemaVersion": 15,
+				"rows": []interface{}{
+					map[string]interface{}{
+						"collapse":  false,
+						"showTitle": true,
+						"title":     "Hosted Exporters API",
+						"panels": []interface{}{
+							map[string]interface{}{
+								"id":    2,
+								"type":  "table",
+								"span":  24,
+								"title": "Clusters",
+							},
+						},
+					},
+				},
+			},
+			expected: map[string]interface{}{
+				"schemaVersion": 16,
+				"panels": []interface{}{
+					map[string]interface{}{
+						"id":    2,
+						"type":  "table",
+						"title": "Clusters",
+						"gridPos": map[string]interface{}{
+							"x": 0, "y": 8, "w": 48, "h": 7,
+						},
+					},
+					map[string]interface{}{
+						"id":        3,
+						"type":      "row",
+						"title":     "Hosted Exporters API",
+						"collapsed": false,
+						"repeat":    "",
+						"panels":    []interface{}{},
+						"gridPos": map[string]interface{}{
+							"x": 0, "y": 0, "w": 24, "h": 7,
+						},
+					},
+				},
+			},
+		},
 	}
 
 	runMigrationTests(t, tests, schemaversion.V16)

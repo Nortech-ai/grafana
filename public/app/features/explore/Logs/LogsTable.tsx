@@ -5,40 +5,41 @@ import { lastValueFrom } from 'rxjs';
 import {
   urlUtil,
   applyFieldOverrides,
-  CustomTransformOperator,
-  DataFrame,
+  type CustomTransformOperator,
+  type DataFrame,
   DataFrameType,
-  DataTransformerConfig,
-  Field,
+  type DataTransformerConfig,
+  type Field,
   FieldType,
   guessFieldTypeForField,
   LogsSortOrder,
   sortDataFrame,
-  SplitOpen,
-  TimeRange,
+  type SplitOpen,
+  type TimeRange,
   transformDataFrame,
-  ValueLinkConfig,
-  ExploreLogsPanelState,
-  AbsoluteTimeRange,
-  LogRowModel,
-  GrafanaTheme2,
+  type ValueLinkConfig,
+  type ExploreLogsPanelState,
+  type AbsoluteTimeRange,
+  type LogRowModel,
+  type GrafanaTheme2,
 } from '@grafana/data';
-import { config, locationService } from '@grafana/runtime';
+import { locationService } from '@grafana/runtime';
 import {
-  AdHocFilterItem,
-  CustomCellRendererProps,
-  TableSortByFieldState,
+  type AdHocFilterItem,
+  type CustomCellRendererProps,
+  type TableSortByFieldState,
   Table,
   TableCellDisplayMode,
   useStyles2,
+  useTheme2,
 } from '@grafana/ui';
 import { FILTER_FOR_OPERATOR, FILTER_OUT_OPERATOR } from '@grafana/ui/internal';
-import { LogsFrame } from 'app/features/logs/logsFrame';
+import { DATAPLANE_ID_NAME, type LogsFrame } from 'app/features/logs/logsFrame';
 
 import { getFieldLinksForExplore } from '../utils/links';
 
 import { LogsTableActionButtons } from './LogsTableActionButtons';
-import { FieldNameMeta } from './LogsTableWrap';
+import { type FieldNameMeta } from './LogsTableWrap';
 
 interface Props {
   dataFrame: DataFrame;
@@ -80,6 +81,7 @@ export function LogsTable(props: Props) {
   const [columnWidthMap, setColumnWidthMap] = useState<Record<string, number>>({});
   const timeIndex = logsFrame?.timeField.index;
   const styles = useStyles2(getStyles);
+  const theme = useTheme2();
 
   // Extract selected log ID from URL parameter
   const selectedLogInfo = useMemo(() => {
@@ -144,7 +146,7 @@ export function LogsTable(props: Props) {
       const [frameWithOverrides] = applyFieldOverrides({
         data: [sortedFrame],
         timeZone,
-        theme: config.theme2,
+        theme,
         replaceVariables: (v: string) => v,
         fieldConfig: {
           defaults: {
@@ -154,9 +156,9 @@ export function LogsTable(props: Props) {
         },
       });
       // `getLinks` and `applyFieldOverrides` are taken from TableContainer.tsx
-      for (const [index, field] of frameWithOverrides.fields.entries()) {
+      for (const [fieldIdx, field] of frameWithOverrides.fields.entries()) {
         // Hide ID field from visualization (it's only needed for row matching)
-        if (logsFrame?.idField && (field.name === logsFrame.idField.name || field.name === 'id')) {
+        if (logsFrame?.idField && (field.name === logsFrame.idField.name || field.name === DATAPLANE_ID_NAME)) {
           field.config = {
             ...field.config,
             custom: {
@@ -180,7 +182,7 @@ export function LogsTable(props: Props) {
         };
 
         // For the first field (time), wrap the cell to include action buttons
-        const isFirstField = index === 0;
+        const isFirstField = fieldIdx === 0;
 
         field.config = {
           ...field.config,
@@ -202,7 +204,6 @@ export function LogsTable(props: Props) {
                         panelState={props.panelState}
                         absoluteRange={props.absoluteRange}
                         logRows={props.logRows}
-                        rowIndex={cellProps.rowIndex}
                       />
                       <span className={styles.firstColumnCell}>
                         {cellProps.field.display?.(cellProps.value).text ?? String(cellProps.value)}
@@ -237,6 +238,7 @@ export function LogsTable(props: Props) {
       timeIndex,
       styles.firstColumnCell,
       styles.firstColumnHeader,
+      theme,
       props.displayedFields,
       props.exploreId,
       props.panelState,

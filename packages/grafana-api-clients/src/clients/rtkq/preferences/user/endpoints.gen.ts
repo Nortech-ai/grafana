@@ -26,11 +26,6 @@ export type UpdateUserPreferencesApiResponse =
 export type UpdateUserPreferencesApiArg = {
   updatePrefsCmd: UpdatePrefsCmd;
 };
-export type PreferencesCookiePreferences = {
-  analytics?: any;
-  functional?: any;
-  performance?: any;
-};
 export type PreferencesNavbarPreference = {
   bookmarkUrls?: string[];
 };
@@ -39,19 +34,20 @@ export type PreferencesQueryHistoryPreference = {
   homeTab?: string;
 };
 export type PreferencesSpec = {
-  cookiePreferences?: PreferencesCookiePreferences;
-  /** UID for the home dashboard */
+  /** UID for the home dashboard. The reserved value "global-home" is not a
+    dashboard UID: it selects the instance default home (home_page, the
+    configured home dashboard file, or the built-in home page) instead of
+    falling through to lower-precedence preferences. */
   homeDashboardUID?: string;
-  /** Selected language (beta) */
+  /** Explicit home URL (NOTE: this can only be modified in the system settings) */
+  homeURL?: string;
+  /** Selected language */
   language?: string;
   navbar?: PreferencesNavbarPreference;
   queryHistory?: PreferencesQueryHistoryPreference;
-  /** Selected locale (beta) */
-  regionalFormat?: string;
-  /** light, dark, empty is default */
+  /** user interface theme */
   theme?: string;
-  /** The timezone selection
-    TODO: this should use the timezone defined in common */
+  /** The timezone selection */
   timezone?: string;
   /** day of the week (sunday, monday, etc) */
   weekStart?: string;
@@ -69,7 +65,6 @@ export type ErrorResponseBody = {
 export type SuccessResponseBody = {
   message?: string;
 };
-export type CookieType = string;
 export type NavbarPreference = {
   bookmarkUrls?: string[];
 };
@@ -77,29 +72,29 @@ export type QueryHistoryPreference = {
   homeTab?: string;
 };
 export type PatchPrefsCmd = {
-  cookies?: CookieType[];
-  /** The numerical :id of a favorited dashboard */
+  /** The numerical :id of a favorited dashboard
+    Deprecated: Use HomeDashboardUID instead */
   homeDashboardId?: number;
   homeDashboardUID?: string;
   language?: string;
   navbar?: NavbarPreference;
   queryHistory?: QueryHistoryPreference;
-  regionalFormat?: string;
   theme?: 'light' | 'dark';
-  timezone?: 'utc' | 'browser';
+  /** Any IANA timezone string (e.g. America/New_York), 'utc', 'browser', or empty string */
+  timezone?: string;
   weekStart?: string;
 };
 export type UpdatePrefsCmd = {
-  cookies?: CookieType[];
-  /** The numerical :id of a favorited dashboard */
+  /** The numerical :id of a favorited dashboard
+    Deprecated: Use HomeDashboardUID instead */
   homeDashboardId?: number;
   homeDashboardUID?: string;
   language?: string;
   navbar?: NavbarPreference;
   queryHistory?: QueryHistoryPreference;
-  regionalFormat?: string;
   theme?: 'light' | 'dark' | 'system';
-  timezone?: 'utc' | 'browser';
+  /** Any IANA timezone string (e.g. America/New_York), 'utc', 'browser', or empty string */
+  timezone?: string;
   weekStart?: string;
 };
 export const {

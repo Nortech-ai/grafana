@@ -1,32 +1,26 @@
 import { config } from '@grafana/runtime';
+import { type AdHocFiltersVariable, type MultiValueVariable, sceneGraph, SceneRefreshPicker } from '@grafana/scenes';
+import { type Dashboard, type VariableModel } from '@grafana/schema';
 import {
-  AdHocFiltersVariable,
-  GroupByVariable,
-  MultiValueVariable,
-  sceneGraph,
-  SceneRefreshPicker,
-} from '@grafana/scenes';
-import { Dashboard, VariableModel } from '@grafana/schema';
-import {
-  Spec as DashboardV2Spec,
+  type Spec as DashboardV2Spec,
   defaultSpec as defaultDashboardV2Spec,
   defaultDataQueryKind,
   defaultPanelQueryKind,
   defaultPanelSpec,
-  GridLayoutKind,
-  PanelKind,
-  PanelSpec,
-  QueryVariableKind,
-} from '@grafana/schema/dist/esm/schema/dashboard/v2';
+  type GridLayoutKind,
+  type PanelKind,
+  type PanelSpec,
+  type QueryVariableKind,
+} from '@grafana/schema/apis/dashboard.grafana.app/v2';
 import { DEFAULT_ANNOTATION_COLOR } from '@grafana/ui';
-import { AnnoKeyDashboardSnapshotOriginalUrl } from 'app/features/apiserver/types';
-import { SaveDashboardAsOptions } from 'app/features/dashboard/components/SaveDashboard/types';
+import { AnnoKeyDashboardSnapshotOriginalUrl, AnnoKeyUseCrossDashboardVariables } from 'app/features/apiserver/types';
+import { type SaveDashboardAsOptions } from 'app/features/dashboard/components/SaveDashboard/types';
 import { DASHBOARD_SCHEMA_VERSION } from 'app/features/dashboard/state/DashboardMigrator';
 
 import { buildPanelEditScene } from '../panel-edit/PanelEditor';
-import { DashboardScene } from '../scene/DashboardScene';
+import { type DashboardScene } from '../scene/DashboardScene';
+import { findVizPanelByKey } from '../utils/findVizPanel';
 import { getTestDashboardSceneFromSaveModel } from '../utils/test-utils';
-import { findVizPanelByKey } from '../utils/utils';
 
 import { V1DashboardSerializer, V2DashboardSerializer } from './DashboardSceneSerializer';
 import nestedDashboard from './testfiles/nested_dashboard.json';
@@ -75,6 +69,12 @@ describe('DashboardSceneSerializer', () => {
       expect(result.diffCount).toBe(0);
     });
 
+    it('reports a dashboard as new by its missing identity, not by its version', () => {
+      expect(setup({ uid: '', version: 0 }).getDashboardChanges().isNew).toBe(true);
+      // A previewed repo file carries version 0 but already has a uid: saving it updates the file
+      expect(setup({ version: 0 }).getDashboardChanges().isNew).toBe(false);
+    });
+
     it('Can detect time changed', () => {
       const dashboard = setup();
 
@@ -105,6 +105,30 @@ describe('DashboardSceneSerializer', () => {
       expect(result.hasChanges).toBe(true);
       expect(result.diffCount).toBe(0); // Diff count is 0 because the diff contemplate only the model
       expect(result.hasFolderChanges).toBe(true);
+    });
+
+    it('Can detect cross-dashboard variables selection change', () => {
+      const dashboard = setup();
+      dashboard.onEnterEditMode();
+
+      const annotation = '{"global":"all","folder":"all"}';
+      dashboard.setState({
+        meta: {
+          ...dashboard.state.meta,
+          k8s: {
+            ...dashboard.state.meta.k8s,
+            annotations: {
+              ...dashboard.state.meta.k8s?.annotations,
+              [AnnoKeyUseCrossDashboardVariables]: annotation,
+            },
+          },
+        },
+      });
+
+      const result = dashboard.getDashboardChanges(false);
+      expect(result.hasChanges).toBe(true);
+      expect(result.diffCount).toBe(0);
+      expect(result.hasPredefinedVariablesChanges).toBe(true);
     });
 
     it('Can detect refresh changed', () => {
@@ -168,57 +192,6 @@ describe('DashboardSceneSerializer', () => {
 
         afterAll(() => {
           config.featureToggles.groupByVariable = false;
-        });
-
-        it('Can detect group by static options change', () => {
-          const dashboard = transformSaveModelToScene({
-            dashboard: {
-              title: 'hello',
-              uid: 'my-uid',
-              schemaVersion: 30,
-              panels: [
-                {
-                  id: 1,
-                  title: 'Panel 1',
-                  type: 'text',
-                },
-              ],
-              version: 10,
-              templating: {
-                list: [
-                  {
-                    type: 'groupby',
-                    datasource: {
-                      type: 'ds',
-                      uid: 'ds-uid',
-                    },
-                    name: 'GroupBy',
-                    options: [
-                      {
-                        text: 'Host',
-                        value: 'host',
-                      },
-                      {
-                        text: 'Region',
-                        value: 'region',
-                      },
-                    ],
-                  },
-                ],
-              },
-            },
-            meta: {},
-          });
-          const initialSaveModel = transformSceneToSaveModel(dashboard);
-          dashboard.setInitialSaveModel(initialSaveModel);
-
-          const variable = sceneGraph.lookupVariable('GroupBy', dashboard) as GroupByVariable;
-          variable.setState({ defaultOptions: [{ text: 'Host', value: 'host' }] });
-          const result = dashboard.getDashboardChanges(false, true);
-
-          expect(result.hasVariableValueChanges).toBe(false);
-          expect(result.hasChanges).toBe(true);
-          expect(result.diffCount).toBe(1);
         });
 
         it('Can detect adhoc filter static options change', () => {
@@ -330,14 +303,30 @@ describe('DashboardSceneSerializer', () => {
               {
                 type: 'query',
                 name: 'server',
+                datasource: {
+                  type: 'influxdb',
+                },
               },
               {
                 type: 'query',
                 name: 'host',
+                datasource: {
+                  type: 'elasticsearch',
+                },
               },
               {
                 type: 'textbox',
                 name: 'search',
+              },
+              {
+                name: 'custom_csv',
+                type: 'custom',
+                valuesFormat: 'csv',
+              },
+              {
+                name: 'custom_json',
+                type: 'custom',
+                valuesFormat: 'json',
               },
             ],
           },
@@ -353,8 +342,15 @@ describe('DashboardSceneSerializer', () => {
           panel_type_row_count: 1,
           variable_type_query_count: 2,
           variable_type_textbox_count: 1,
+          variable_type_custom_count: 2,
+          variable_type_custom_csv_count: 1,
+          variable_type_custom_json_count: 1,
           settings_nowdelay: undefined,
           settings_livenow: true,
+          varsWithDataSource: [
+            { type: 'query', datasource: 'influxdb' },
+            { type: 'query', datasource: 'elasticsearch' },
+          ],
         });
       });
     });
@@ -503,6 +499,30 @@ describe('DashboardSceneSerializer', () => {
       expect(result.hasFolderChanges).toBe(true);
     });
 
+    it('Can detect cross-dashboard variables selection change', () => {
+      const dashboard = setupV2();
+      dashboard.onEnterEditMode();
+
+      const annotation = '{"global":"all","folder":"all"}';
+      dashboard.setState({
+        meta: {
+          ...dashboard.state.meta,
+          k8s: {
+            ...dashboard.state.meta.k8s,
+            annotations: {
+              ...dashboard.state.meta.k8s?.annotations,
+              [AnnoKeyUseCrossDashboardVariables]: annotation,
+            },
+          },
+        },
+      });
+
+      const result = dashboard.getDashboardChanges(false);
+      expect(result.hasChanges).toBe(true);
+      expect(result.diffCount).toBe(0);
+      expect(result.hasPredefinedVariablesChanges).toBe(true);
+    });
+
     it('Can detect refresh changed', () => {
       const dashboard = setupV2();
 
@@ -554,7 +574,7 @@ describe('DashboardSceneSerializer', () => {
 
         expect(result.hasVariableValueChanges).toBe(true);
         expect(result.hasChanges).toBe(true);
-        expect(result.diffCount).toBe(2);
+        expect(result.diffCount).toBe(3);
       });
 
       describe('Experimental variables', () => {
@@ -564,48 +584,6 @@ describe('DashboardSceneSerializer', () => {
 
         afterAll(() => {
           config.featureToggles.groupByVariable = false;
-        });
-
-        it('Can detect group by static options change', () => {
-          const dashboard = setupV2({
-            variables: [
-              {
-                kind: 'GroupByVariable',
-                group: 'ds',
-                datasource: {
-                  name: 'ds-uid',
-                },
-                spec: {
-                  current: {
-                    text: 'Host',
-                    value: 'host',
-                  },
-                  name: 'GroupBy',
-                  options: [
-                    {
-                      text: 'Host',
-                      value: 'host',
-                    },
-                    {
-                      text: 'Region',
-                      value: 'region',
-                    },
-                  ],
-                  multi: false,
-                  hide: 'dontHide',
-                  skipUrlSync: false,
-                },
-              },
-            ],
-          });
-
-          const variable = sceneGraph.lookupVariable('GroupBy', dashboard) as GroupByVariable;
-          variable.setState({ defaultOptions: [{ text: 'Host', value: 'host' }] });
-          const result = dashboard.getDashboardChanges(false, true);
-
-          expect(result.hasVariableValueChanges).toBe(false);
-          expect(result.hasChanges).toBe(true);
-          expect(result.diffCount).toBe(1);
         });
 
         it('Can detect adhoc filter static options change', () => {
@@ -688,16 +666,25 @@ describe('DashboardSceneSerializer', () => {
           schemaVersion: DASHBOARD_SCHEMA_VERSION,
           settings_nowdelay: undefined,
           settings_livenow: true,
-          variable_type_custom_count: 1,
-          variable_type_query_count: 1,
           panel_type_timeseries_count: 6,
+          variable_type_adhoc_count: 1,
+          variable_type_datasource_count: 1,
+          variable_type_custom_count: 3,
+          variable_type_custom_csv_count: 2,
+          variable_type_custom_json_count: 1,
+          variable_type_query_count: 1,
+          varsWithDataSource: [
+            { type: 'query', datasource: 'cloudwatch' },
+            { type: 'adhoc', datasource: 'opensearch' },
+            { type: 'datasource', datasource: 'bigquery' },
+          ],
         });
 
         expect(dashboard.getDynamicDashboardsTrackingInformation()).toEqual({
           panelCount: 6,
           rowCount: 6,
           tabCount: 4,
-          templateVariableCount: 2,
+          templateVariableCount: 6,
           maxNestingLevel: 3,
           dashStructure:
             '[{"kind":"row","children":[{"kind":"row","children":[{"kind":"tab","children":[{"kind":"panel"},{"kind":"panel"},{"kind":"panel"}]},{"kind":"tab","children":[]}]},{"kind":"row","children":[{"kind":"row","children":[{"kind":"panel"}]}]}]},{"kind":"row","children":[{"kind":"row","children":[{"kind":"tab","children":[{"kind":"panel"}]},{"kind":"tab","children":[{"kind":"panel"}]}]}]}]',
@@ -794,7 +781,6 @@ describe('DashboardSceneSerializer', () => {
                 transformations: [],
               },
             },
-            description: '',
             id: 1,
             links: [],
             title: 'Panel 1',
@@ -849,6 +835,7 @@ describe('DashboardSceneSerializer', () => {
               query: 'app1',
               skipUrlSync: false,
               allowCustomValue: true,
+              valuesFormat: 'csv',
             },
           },
         ]);
@@ -1421,6 +1408,11 @@ describe('DashboardSceneSerializer', () => {
   describe('onSaveComplete', () => {
     it('should set the initialSaveModel correctly', () => {
       const serializer = new V2DashboardSerializer();
+      serializer.metadata = {
+        name: 'source-uid',
+        resourceVersion: '1',
+        creationTimestamp: '2023-01-01T00:00:00Z',
+      };
       const saveModel = defaultDashboardV2Spec();
       const response = {
         id: 1,
@@ -1436,6 +1428,9 @@ describe('DashboardSceneSerializer', () => {
       expect(serializer.initialSaveModel).toEqual({
         ...saveModel,
       });
+      // Save As create must update metadata.name so follow-up saves don't PUT the source.
+      expect(serializer.metadata?.name).toBe('aa');
+      expect(serializer.metadata?.generation).toBe(2);
     });
 
     it('should allow retrieving snapshot url', () => {

@@ -2,13 +2,17 @@ package common
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	openfgav1 "github.com/openfga/api/proto/openfga/v1"
 	"google.golang.org/protobuf/types/known/structpb"
 
-	dashboardV1 "github.com/grafana/grafana/apps/dashboard/pkg/apis/dashboard/v1beta1"
-	folderV1 "github.com/grafana/grafana/apps/folder/pkg/apis/folder/v1beta1"
+	dashv0 "github.com/grafana/grafana/apps/dashboard/pkg/apis/dashboard/v0alpha1"
+	dashboardV1 "github.com/grafana/grafana/apps/dashboard/pkg/apis/dashboard/v1"
+	dashv2beta1 "github.com/grafana/grafana/apps/dashboard/pkg/apis/dashboard/v2beta1"
+	folderV1 "github.com/grafana/grafana/apps/folder/pkg/apis/folder/v1"
+	iamv0 "github.com/grafana/grafana/apps/iam/pkg/apis/iam/v0alpha1"
 	"github.com/grafana/grafana/pkg/apimachinery/utils"
 	authzextv1 "github.com/grafana/grafana/pkg/services/authz/proto/v1"
 )
@@ -40,6 +44,14 @@ const (
 	KindFolders    string = folderV1.RESOURCE
 )
 
+var (
+	KindSnapshots       string = dashv0.SnapshotResourceInfo.GroupResource().Resource
+	KindNotebooks       string = dashv2beta1.NotebookResourceInfo.GroupResource().Resource
+	KindTeams           string = iamv0.TeamKind().GroupVersionResource().Resource
+	KindUsers           string = iamv0.UserKind().GroupVersionResource().Resource
+	KindServiceAccounts string = iamv0.ServiceAccountKind().GroupVersionResource().Resource
+)
+
 const (
 	RelationTeamMember string = "member"
 	RelationTeamAdmin  string = "admin"
@@ -58,6 +70,19 @@ const (
 	RelationGetPermissions string = "get_permissions"
 	RelationSetPermissions string = "set_permissions"
 
+	RelationCanGet            string = "can_get"
+	RelationCanUpdate         string = "can_update"
+	RelationCanDelete         string = "can_delete"
+	RelationCanGetPermissions string = "can_get_permissions"
+	RelationCanSetPermissions string = "can_set_permissions"
+
+	RelationCanReadContents           string = "can_read_contents"
+	RelationCanCreateContents         string = "can_create_contents"
+	RelationCanUpdateContents         string = "can_update_contents"
+	RelationCanDeleteContents         string = "can_delete_contents"
+	RelationCanGetContentsPermissions string = "can_get_contents_permissions"
+	RelationCanSetContentsPermissions string = "can_set_contents_permissions"
+
 	RelationSubresourceSetView  string = "resource_" + RelationSetView
 	RelationSubresourceSetEdit  string = "resource_" + RelationSetEdit
 	RelationSubresourceSetAdmin string = "resource_" + RelationSetAdmin
@@ -68,6 +93,12 @@ const (
 	RelationSubresourceDelete         string = "resource_" + RelationDelete
 	RelationSubresourceGetPermissions string = "resource_" + RelationGetPermissions
 	RelationSubresourceSetPermissions string = "resource_" + RelationSetPermissions
+
+	RelationCanSubresourceGet            string = "can_resource_" + RelationGet
+	RelationCanSubresourceUpdate         string = "can_resource_" + RelationUpdate
+	RelationCanSubresourceDelete         string = "can_resource_" + RelationDelete
+	RelationCanSubresourceGetPermissions string = "can_resource_" + RelationGetPermissions
+	RelationCanSubresourceSetPermissions string = "can_resource_" + RelationSetPermissions
 )
 
 // RelationsGroupResource are relations that can be added on type "group_resource".
@@ -99,8 +130,9 @@ var RelationsSubresource = []string{
 	RelationSubresourceSetPermissions,
 }
 
-// RelationsTyped are relations that can be added to typed resources (folders, teams, users, etc).
-var RelationsTyped = append(
+// RelationsFolder are the relations valid on type "folder" (schema_folder.fga). Folders are the
+// one typed object with a full per-object relation set; the flat IAM types use the vars below.
+var RelationsFolder = append(
 	RelationsSubresource,
 	RelationGet,
 	RelationUpdate,
@@ -108,6 +140,44 @@ var RelationsTyped = append(
 	RelationDelete,
 	RelationGetPermissions,
 	RelationSetPermissions,
+)
+
+// RelationsSubresourceTyped are the subresource relations valid on the flat IAM types.
+// Unlike folders, these types have no resource_get_permissions / resource_set_permissions.
+var RelationsSubresourceTyped = []string{
+	RelationSubresourceGet,
+	RelationSubresourceUpdate,
+	RelationSubresourceCreate,
+	RelationSubresourceDelete,
+}
+
+// RelationsTeam are the relations valid on type "team". Like user / service-account, teams
+// have no per-object `create`: creation is governed by the group_resource (the team does not
+// exist yet, so a `create` tuple can't target a specific team object).
+var RelationsTeam = append(append([]string{}, RelationsSubresourceTyped...),
+	RelationGet,
+	RelationUpdate,
+	RelationDelete,
+	RelationGetPermissions,
+	RelationSetPermissions,
+)
+
+// RelationsUser are the relations valid on type "user": no per-object `create`
+// (governed by the group_resource), but get_permissions / set_permissions exist.
+var RelationsUser = append(append([]string{}, RelationsSubresourceTyped...),
+	RelationGet,
+	RelationUpdate,
+	RelationDelete,
+	RelationGetPermissions,
+	RelationSetPermissions,
+)
+
+// RelationsServiceAccount are the relations valid on type "service-account":
+// no per-object `create`, and no get_permissions / set_permissions.
+var RelationsServiceAccount = append(append([]string{}, RelationsSubresourceTyped...),
+	RelationGet,
+	RelationUpdate,
+	RelationDelete,
 )
 
 // VerbMapping is mapping a k8s verb to a zanzana relation.
@@ -134,6 +204,62 @@ var RelationToVerbMapping = map[string]string{
 	RelationSetPermissions: utils.VerbSetPermissions,
 }
 
+// FolderPermissionRelation returns the optimized folder relation for permission management.
+func FolderPermissionRelation(relation string) string {
+	switch relation {
+	case RelationGet:
+		return RelationCanGet
+	case RelationUpdate:
+		return RelationCanUpdate
+	case RelationDelete:
+		return RelationCanDelete
+	case RelationGetPermissions:
+		return RelationCanGetPermissions
+	case RelationSetPermissions:
+		return RelationCanSetPermissions
+	default:
+		return relation
+	}
+}
+
+// FolderContentPermissionRelation keeps folder-only grants from authorizing contained resources.
+func FolderContentPermissionRelation(relation string) string {
+	switch relation {
+	case RelationGet:
+		return RelationCanReadContents
+	case RelationCreate:
+		return RelationCanCreateContents
+	case RelationUpdate:
+		return RelationCanUpdateContents
+	case RelationDelete:
+		return RelationCanDeleteContents
+	case RelationGetPermissions:
+		return RelationCanGetContentsPermissions
+	case RelationSetPermissions:
+		return RelationCanSetContentsPermissions
+	default:
+		return relation
+	}
+}
+
+// SubresourcePermissionRelation returns computed subresource relations that include escalation.
+func SubresourcePermissionRelation(relation string) string {
+	switch relation {
+	case RelationSubresourceGet:
+		return RelationCanSubresourceGet
+	case RelationSubresourceUpdate:
+		return RelationCanSubresourceUpdate
+	case RelationSubresourceDelete:
+		return RelationCanSubresourceDelete
+	case RelationSubresourceGetPermissions:
+		return RelationCanSubresourceGetPermissions
+	case RelationSubresourceSetPermissions:
+		return RelationCanSubresourceSetPermissions
+	default:
+		return relation
+	}
+}
+
 func IsGroupResourceRelation(relation string) bool {
 	return isValidRelation(relation, RelationsGroupResource)
 }
@@ -143,12 +269,7 @@ func IsSubresourceRelation(relation string) bool {
 }
 
 func isValidRelation(relation string, valid []string) bool {
-	for _, r := range valid {
-		if r == relation {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(valid, relation)
 }
 
 func IsFolderResourceTuple(t *openfgav1.TupleKey) bool {
@@ -215,35 +336,76 @@ func NewObjectEntry(objectType, group, resource, subresource, name string) strin
 	return obj
 }
 
+// lookupActionMapping finds the translation and action mapping for the given kind and action.
+// When kind is empty (unscoped permission), it searches all translations for a skipScope match.
+func lookupActionMapping(kind, action string) (resourceTranslation, actionMapping, bool) {
+	if kind != "" {
+		translation, ok := resourceTranslations[kind]
+		if !ok {
+			return resourceTranslation{}, actionMapping{}, false
+		}
+		m, ok := translation.mapping[action]
+		return translation, m, ok
+	}
+	for _, translation := range resourceTranslations {
+		if m, ok := translation.mapping[action]; ok && m.skipScope {
+			return translation, m, true
+		}
+	}
+	return resourceTranslation{}, actionMapping{}, false
+}
+
+// TranslateToResourceTuples keeps action sets compact, adding only creation
+// grants that cannot be inferred from a generic Edit/Admin relation.
+func TranslateToResourceTuples(subject, action, kind, name string) ([]*openfgav1.TupleKey, bool) {
+	translation, m, ok := lookupActionMapping(kind, action)
+	if !ok {
+		return nil, false
+	}
+	tuples := make([]*openfgav1.TupleKey, 1, 2)
+	tuples[0] = translateResourceTuple(subject, translation, m, name)
+	switch action {
+	case "folders:edit", "folders:admin":
+		m.relation = RelationCreate
+	case "dashboards:edit", "dashboards:admin":
+		m.relation = RelationCreate
+		m.subresource = "annotations"
+	default:
+		return tuples, true
+	}
+	return append(tuples, translateResourceTuple(subject, translation, m, name)), true
+}
+
+// TranslateToResourceTuple translates only the base action. Permission writers
+// must use TranslateToResourceTuples to include action-set creation grants.
 func TranslateToResourceTuple(subject string, action, kind, name string) (*openfgav1.TupleKey, bool) {
-	translation, ok := resourceTranslations[kind]
-
+	translation, m, ok := lookupActionMapping(kind, action)
 	if !ok {
 		return nil, false
 	}
+	return translateResourceTuple(subject, translation, m, name), true
+}
 
-	m, ok := translation.mapping[action]
-	if !ok {
-		return nil, false
-	}
-
-	if name == "*" {
-		return NewGroupResourceTuple(subject, m.relation, translation.group, translation.resource, m.subresource), true
+func translateResourceTuple(subject string, translation resourceTranslation, m actionMapping, name string) *openfgav1.TupleKey {
+	if m.skipScope || name == "*" {
+		if m.group != "" && m.resource != "" {
+			return NewGroupResourceTuple(subject, m.relation, m.group, m.resource, m.subresource)
+		}
+		return NewGroupResourceTuple(subject, m.relation, translation.group, translation.resource, m.subresource)
 	}
 
 	if translation.typ == TypeResource {
-		return NewResourceTuple(subject, m.relation, translation.group, translation.resource, m.subresource, name), true
+		return NewResourceTuple(subject, m.relation, translation.group, translation.resource, m.subresource, name)
 	}
 
 	if translation.typ == TypeFolder {
 		if m.group != "" && m.resource != "" {
-			return NewFolderResourceTuple(subject, m.relation, m.group, m.resource, m.subresource, name), true
+			return NewFolderResourceTuple(subject, m.relation, m.group, m.resource, m.subresource, name)
 		}
-
-		return NewFolderTuple(subject, m.relation, name), true
+		return NewFolderTuple(subject, m.relation, name)
 	}
 
-	return NewTypedTuple(translation.typ, subject, m.relation, name), true
+	return NewTypedTuple(translation.typ, subject, m.relation, name)
 }
 
 func MergeFolderResourceTuples(a, b *openfgav1.TupleKey) {

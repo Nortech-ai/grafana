@@ -1,18 +1,21 @@
 import { css } from '@emotion/css';
 import { useId, useMemo } from 'react';
 
-import { createFieldConfigRegistry, SetFieldConfigOptionsArgs } from '@grafana/data';
-import { GraphFieldConfig, TableSparklineCellOptions } from '@grafana/schema';
-import { Field, useStyles2, Stack } from '@grafana/ui';
+import { createFieldConfigRegistry, type SetFieldConfigOptionsArgs, type StandardEditorContext } from '@grafana/data';
+import { t } from '@grafana/i18n';
+import { FlagKeys, getFeatureFlagClient } from '@grafana/runtime/internal';
+import { type GraphFieldConfig, type TableSparklineCellOptions } from '@grafana/schema';
+import { Field, useStyles2 } from '@grafana/ui';
 import { defaultSparklineCellConfig } from '@grafana/ui/internal';
 
 import { getGraphFieldConfig } from '../../timeseries/config';
-import { TableCellEditorProps } from '../TableCellOptionEditor';
+import { type TableCellEditorProps } from '../TableCellOptionEditor';
 
 type OptionKey = keyof TableSparklineCellOptions;
 
 const optionIds: Array<keyof TableSparklineCellOptions> = [
   'hideValue',
+  'showTooltip',
   'drawStyle',
   'lineInterpolation',
   'barAlignment',
@@ -35,6 +38,12 @@ function getChartCellConfig(cfg: GraphFieldConfig): SetFieldConfigOptionsArgs<Gr
         path: 'hideValue',
         name: 'Hide value',
       });
+      builder.addBooleanSwitch({
+        path: 'showTooltip',
+        name: t('table.name-sparkline-show-tooltip', 'Show hover tooltip'),
+        defaultValue: false,
+        showIf: () => getFeatureFlagClient().getBooleanValue(FlagKeys.TableRefreshNewFeatures, false),
+      });
     },
   };
 }
@@ -49,32 +58,36 @@ export const SparklineCellOptionsEditor = (props: TableCellEditorProps<TableSpar
 
   const style = useStyles2(getStyles);
 
+  // This registry is built outside the options pane, so there are no panel options or field config to
+  // put on the context - a showIf that reads one sees undefined and keeps the option hidden.
+  const context = useMemo<StandardEditorContext<unknown>>(() => ({ data: [] }), []);
+
   const values = { ...defaultSparklineCellConfig, ...cellOptions };
 
   const htmlIdBase = useId();
 
   return (
-    <Stack direction="column">
+    <>
       {registry.list(optionIds.map((id) => `custom.${id}`)).map((item) => {
-        if (item.showIf && !item.showIf(values)) {
+        if (item.showIf && !item.showIf(values, context.data, context.annotations, context)) {
           return null;
         }
         const Editor = item.editor;
         const path = item.path;
 
         return (
-          <Field label={item.name} key={item.id} className={style.field}>
+          <Field key={item.id} noMargin label={item.name} className={style.field}>
             <Editor
               onChange={(val) => onChange({ ...cellOptions, [path]: val })}
               value={(isOptionKey(path, values) ? values[path] : undefined) ?? item.defaultValue}
               item={item}
-              context={{ data: [] }}
+              context={context}
               id={`${htmlIdBase}${item.id}`}
             />
           </Field>
         );
       })}
-    </Stack>
+    </>
   );
 };
 

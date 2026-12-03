@@ -1,24 +1,24 @@
 import { css } from '@emotion/css';
-import InfiniteViewer from 'infinite-viewer';
-import Moveable from 'moveable';
-import { CSSProperties } from 'react';
-import { BehaviorSubject, ReplaySubject, Subject, Subscription } from 'rxjs';
-import Selecto from 'selecto';
+import type InfiniteViewer from 'infinite-viewer';
+import type Moveable from 'moveable';
+import { type CSSProperties } from 'react';
+import { BehaviorSubject, ReplaySubject, Subject, type Subscription } from 'rxjs';
+import type Selecto from 'selecto';
 
-import { AppEvents, PanelData, OneClickMode, ActionType } from '@grafana/data';
+import { AppEvents, type PanelData, OneClickMode, ActionType } from '@grafana/data';
 import { locationService } from '@grafana/runtime';
+import { FlagKeys, getFeatureFlagClient } from '@grafana/runtime/internal';
 import {
-  ColorDimensionConfig,
-  ResourceDimensionConfig,
-  ScalarDimensionConfig,
-  ScaleDimensionConfig,
-  TextDimensionConfig,
+  type ColorDimensionConfig,
+  type ResourceDimensionConfig,
+  type ScalarDimensionConfig,
+  type ScaleDimensionConfig,
+  type TextDimensionConfig,
   TooltipDisplayMode,
-  DirectionDimensionConfig,
+  type DirectionDimensionConfig,
 } from '@grafana/schema';
 import { Portal } from '@grafana/ui';
-import { config } from 'app/core/config';
-import { DimensionContext } from 'app/features/dimensions/context';
+import { type DimensionContext } from 'app/features/dimensions/context';
 import {
   getColorDimensionFromData,
   getResourceDimensionFromData,
@@ -31,17 +31,17 @@ import { CanvasContextMenu } from 'app/plugins/panel/canvas/components/CanvasCon
 import { CanvasTooltip } from 'app/plugins/panel/canvas/components/CanvasTooltip';
 import { Connections } from 'app/plugins/panel/canvas/components/connections/Connections';
 import { Connections2 } from 'app/plugins/panel/canvas/components/connections/Connections2';
-import { Options } from 'app/plugins/panel/canvas/panelcfg.gen';
-import { AnchorPoint, CanvasTooltipPayload } from 'app/plugins/panel/canvas/types';
+import { type Options } from 'app/plugins/panel/canvas/panelcfg.gen';
+import { type AnchorPoint, type CanvasTooltipPayload } from 'app/plugins/panel/canvas/types';
 
 import { appEvents } from '../../../core/app_events';
-import { CanvasPanel } from '../../../plugins/panel/canvas/CanvasPanel';
+import { type CanvasPanel } from '../../../plugins/panel/canvas/CanvasPanel';
 import { isInfinityActionWithAuth } from '../../actions/utils';
 import { getDashboardSrv } from '../../dashboard/services/DashboardSrv';
-import { CanvasFrameOptions } from '../frame';
+import { type CanvasFrameOptions } from '../frame';
 import { DEFAULT_CANVAS_ELEMENT_CONFIG } from '../registry';
 
-import { ElementState } from './element';
+import { type ElementState } from './element';
 import { FrameState } from './frame';
 import { RootElement } from './root';
 import { initMoveable, calculateZoomToFitScale } from './sceneAbleManagement';
@@ -129,7 +129,9 @@ export class Scene {
     });
 
     this.panel = panel;
-    this.connections = config.featureToggles.canvasPanelPanZoom ? new Connections2(this) : new Connections(this);
+    this.connections = getFeatureFlagClient().getBooleanValue(FlagKeys.CanvasPanelPanZoom, false)
+      ? new Connections2(this)
+      : new Connections(this);
   }
 
   getNextElementName = (isFrame = false) => {
@@ -173,7 +175,7 @@ export class Scene {
     this.tooltipDisableForOneClick = tooltipDisableForOneClick;
 
     setTimeout(() => {
-      if (config.featureToggles.canvasPanelPanZoom) {
+      if (getFeatureFlagClient().getBooleanValue(FlagKeys.CanvasPanelPanZoom, false)) {
         if (this.viewportDiv && this.viewerDiv) {
           if (!this.shouldPanZoom) {
             this.scale = 1;
@@ -227,7 +229,7 @@ export class Scene {
     this.height = height;
     this.style = { width, height };
 
-    if (config.featureToggles.canvasPanelPanZoom) {
+    if (getFeatureFlagClient().getBooleanValue(FlagKeys.CanvasPanelPanZoom, false)) {
       this.updateConnectionsSize();
       this.fitContent(this, this.zoomToContent!);
 
@@ -268,7 +270,7 @@ export class Scene {
   clearCurrentSelection(skipNextSelectionBroadcast = false) {
     this.skipNextSelectionBroadcast = skipNextSelectionBroadcast;
     let event: MouseEvent = new MouseEvent('click');
-    if (config.featureToggles.canvasPanelPanZoom) {
+    if (getFeatureFlagClient().getBooleanValue(FlagKeys.CanvasPanelPanZoom, false)) {
       this.selecto?.clickTarget(event, this.viewportDiv);
     } else {
       this.selecto?.clickTarget(event, this.div);
@@ -280,7 +282,7 @@ export class Scene {
 
     if (updateMoveable) {
       setTimeout(() => {
-        if (config.featureToggles.canvasPanelPanZoom) {
+        if (getFeatureFlagClient().getBooleanValue(FlagKeys.CanvasPanelPanZoom, false)) {
           if (this.viewportDiv && this.viewerDiv) {
             initMoveable(true, this.isEditingEnabled, this);
             this.updateConnectionsSize();
@@ -407,7 +409,7 @@ export class Scene {
       </>
     );
 
-    return config.featureToggles.canvasPanelPanZoom ? (
+    return getFeatureFlagClient().getBooleanValue(FlagKeys.CanvasPanelPanZoom, false) ? (
       <div className={this.styles.viewer} ref={this.setViewerRef} key={this.revId} data-testid="canvas-scene-wrapper">
         <div
           className={this.styles.viewport}

@@ -16,27 +16,29 @@ import { css, cx } from '@emotion/css';
 import { isEqual } from 'lodash';
 import memoizeOne from 'memoize-one';
 import * as React from 'react';
-import { RefObject } from 'react';
+import { type RefObject } from 'react';
 
-import { CoreApp, GrafanaTheme2, LinkModel, TimeRange, TraceLog } from '@grafana/data';
+import { type CoreApp, type GrafanaTheme2, type LinkModel, type TimeRange, type TraceLog } from '@grafana/data';
 import { t } from '@grafana/i18n';
-import { TraceToProfilesOptions } from '@grafana/o11y-ds-frontend';
+import { type TraceToProfilesOptions } from '@grafana/o11y-ds-frontend';
 import { config, reportInteraction } from '@grafana/runtime';
-import { TimeZone } from '@grafana/schema';
+import { type TimeZone } from '@grafana/schema';
 import { stylesFactory, withTheme2, ToolbarButton } from '@grafana/ui';
 
 import { PEER_SERVICE } from '../constants/tag-keys';
-import { SpanBarOptions } from '../settings/SpanBarSettings';
-import TNil from '../types/TNil';
-import TTraceTimeline from '../types/TTraceTimeline';
-import { SpanLinkFunc } from '../types/links';
-import { TraceSpan, Trace, TraceSpanReference, CriticalPathSection } from '../types/trace';
+import { type SpanBarOptions } from '../settings/SpanBarSettings';
+import type TNil from '../types/TNil';
+import type TTraceTimeline from '../types/TTraceTimeline';
+import { type SpanLinkFunc } from '../types/links';
+import { type TraceSpan, type Trace, type TraceSpanReference, type CriticalPathSection } from '../types/trace';
 import { getColorByKey } from '../utils/color-generator';
+import { getServiceColorKey, getServiceDisplayName } from '../utils/service-name';
+import { countSummarySpans } from '../utils/summary-span';
 
 import ListView from './ListView';
-import SpanBarRow from './SpanBarRow';
-import { TraceFlameGraphs } from './SpanDetail';
-import DetailState from './SpanDetail/DetailState';
+import { SpanBarRow } from './SpanBarRow';
+import { type TraceFlameGraphs } from './SpanDetail';
+import type DetailState from './SpanDetail/DetailState';
 import SpanDetailRow from './SpanDetailRow';
 import {
   createViewedBoundsFunc,
@@ -44,7 +46,7 @@ import {
   isErrorSpan,
   isKindClient,
   spanContainsErredSpan,
-  ViewedBoundsFunctionType,
+  type ViewedBoundsFunctionType,
 } from './utils';
 
 const getStyles = stylesFactory(() => ({
@@ -90,6 +92,7 @@ type TVirtualizedTraceViewOwnProps = {
   detailReferenceItemToggle: (spanID: string, reference: TraceSpanReference) => void;
   detailProcessToggle: (spanID: string) => void;
   detailTagsToggle: (spanID: string) => void;
+  detailSummaryAttributesToggle: (spanID: string) => void;
   detailToggle: (spanID: string) => void;
   setSpanNameColumnWidth: (width: number) => void;
   hoverIndentGuideIds: Set<string>;
@@ -99,10 +102,10 @@ type TVirtualizedTraceViewOwnProps = {
   createSpanLink?: SpanLinkFunc;
   scrollElement?: Element;
   focusedSpanId?: string;
-  focusedSpanIdForSearch: string;
+  focusedSpanForSearch?: { spanID: string };
   showSpanFilterMatchesOnly: boolean;
   createFocusSpanLink: (traceId: string, spanId: string) => LinkModel;
-  topOfViewRef?: RefObject<HTMLDivElement>;
+  topOfViewRef?: RefObject<HTMLDivElement | null>;
   datasourceType: string;
   datasourceUid: string;
   headerHeight: number;
@@ -112,13 +115,13 @@ type TVirtualizedTraceViewOwnProps = {
   redrawListView: {};
   setRedrawListView: (redraw: {}) => void;
   timeRange: TimeRange;
-  app: CoreApp;
+  app: CoreApp | string;
 };
 
 export type VirtualizedTraceViewProps = TVirtualizedTraceViewOwnProps & TTraceTimeline;
 
 // export for tests
-export const DEFAULT_HEIGHTS = {
+const DEFAULT_HEIGHTS = {
   bar: 28,
   detail: 161,
   detailWithLogs: 197,
@@ -226,7 +229,7 @@ const memoizedGetClipping = memoizeOne(getClipping, isEqual);
 const memoizedChildSpansMap = memoizeOne(childSpansMap);
 
 // export from tests
-export class UnthemedVirtualizedTraceView extends React.Component<VirtualizedTraceViewProps> {
+class UnthemedVirtualizedTraceView extends React.Component<VirtualizedTraceViewProps> {
   listView: ListView | TNil;
   hasScrolledToSpan = false;
 
@@ -246,7 +249,7 @@ export class UnthemedVirtualizedTraceView extends React.Component<VirtualizedTra
   }
 
   componentDidUpdate(prevProps: Readonly<VirtualizedTraceViewProps>) {
-    const { headerHeight, focusedSpanId, focusedSpanIdForSearch } = this.props;
+    const { headerHeight, focusedSpanId, focusedSpanForSearch } = this.props;
 
     if (!this.hasScrolledToSpan) {
       this.scrollToSpan(headerHeight, focusedSpanId);
@@ -257,8 +260,8 @@ export class UnthemedVirtualizedTraceView extends React.Component<VirtualizedTra
       this.scrollToSpan(headerHeight, focusedSpanId);
     }
 
-    if (focusedSpanIdForSearch !== prevProps.focusedSpanIdForSearch) {
-      this.scrollToSpan(headerHeight, focusedSpanIdForSearch);
+    if (focusedSpanForSearch !== prevProps.focusedSpanForSearch) {
+      this.scrollToSpan(headerHeight, focusedSpanForSearch?.spanID);
     }
   }
 
@@ -402,7 +405,7 @@ export class UnthemedVirtualizedTraceView extends React.Component<VirtualizedTra
     visibleSpanIds: string[]
   ) {
     const { spanID, childSpanIds } = span;
-    const { serviceName } = span.process;
+    const serviceColorKey = getServiceColorKey(span.process);
     const {
       childrenHiddenIDs,
       childrenToggle,
@@ -417,7 +420,7 @@ export class UnthemedVirtualizedTraceView extends React.Component<VirtualizedTra
       removeHoverIndentGuideId,
       createSpanLink,
       focusedSpanId,
-      focusedSpanIdForSearch,
+      focusedSpanForSearch,
       showSpanFilterMatchesOnly,
       theme,
       datasourceType,
@@ -427,11 +430,11 @@ export class UnthemedVirtualizedTraceView extends React.Component<VirtualizedTra
     if (!trace) {
       return null;
     }
-    const color = getColorByKey(serviceName, theme);
+    const color = getColorByKey(serviceColorKey, theme);
     const isCollapsed = childrenHiddenIDs.has(spanID);
     const isDetailExpanded = detailStates.has(spanID);
     const isMatchingFilter = findMatchesIDs ? findMatchesIDs.has(spanID) : false;
-    const isFocused = spanID === focusedSpanId || spanID === focusedSpanIdForSearch;
+    const isFocused = spanID === focusedSpanId || spanID === focusedSpanForSearch?.spanID;
     const showErrorIcon = isErrorSpan(span) || (isCollapsed && spanContainsErredSpan(trace.spans, spanIndex));
 
     // Check for direct child "server" span if the span is a "client" span.
@@ -441,9 +444,9 @@ export class UnthemedVirtualizedTraceView extends React.Component<VirtualizedTra
       if (rpcSpan) {
         const rpcViewBounds = this.getViewedBounds()(rpcSpan.startTime, rpcSpan.startTime + rpcSpan.duration);
         rpc = {
-          color: getColorByKey(rpcSpan.process.serviceName, theme),
+          color: getColorByKey(getServiceColorKey(rpcSpan.process), theme),
           operationName: rpcSpan.operationName,
-          serviceName: rpcSpan.process.serviceName,
+          serviceName: getServiceDisplayName(rpcSpan.process),
           viewEnd: rpcViewBounds.end,
           viewStart: rpcViewBounds.start,
         };
@@ -510,7 +513,9 @@ export class UnthemedVirtualizedTraceView extends React.Component<VirtualizedTra
           removeHoverIndentGuideId={removeHoverIndentGuideId}
           createSpanLink={createSpanLink}
           datasourceType={datasourceType}
-          showServiceName={prevSpan === null || prevSpan.process.serviceName !== span.process.serviceName}
+          showServiceName={
+            prevSpan === null || getServiceColorKey(prevSpan.process) !== getServiceColorKey(span.process)
+          }
           visibleSpanIds={visibleSpanIds}
           criticalPath={criticalPathSections}
         />
@@ -520,7 +525,7 @@ export class UnthemedVirtualizedTraceView extends React.Component<VirtualizedTra
 
   renderSpanDetailRow(span: TraceSpan, key: string, style: React.CSSProperties, attrs: {}, visibleSpanIds: string[]) {
     const { spanID } = span;
-    const { serviceName } = span.process;
+    const serviceColorKey = getServiceColorKey(span.process);
     const {
       detailLogItemToggle,
       detailLogsToggle,
@@ -531,6 +536,7 @@ export class UnthemedVirtualizedTraceView extends React.Component<VirtualizedTra
       detailStackTracesToggle,
       detailStates,
       detailTagsToggle,
+      detailSummaryAttributesToggle,
       detailToggle,
       spanNameColumnWidth,
       trace,
@@ -555,7 +561,7 @@ export class UnthemedVirtualizedTraceView extends React.Component<VirtualizedTra
     if (!trace || !detailState) {
       return null;
     }
-    const color = getColorByKey(serviceName, theme);
+    const color = getColorByKey(serviceColorKey, theme);
     const styles = getStyles();
 
     return (
@@ -576,6 +582,7 @@ export class UnthemedVirtualizedTraceView extends React.Component<VirtualizedTra
           traceToProfilesOptions={traceToProfilesOptions}
           timeZone={timeZone}
           tagsToggle={detailTagsToggle}
+          summaryAttributesToggle={detailSummaryAttributesToggle}
           traceStartTime={trace.startTime}
           traceDuration={trace.duration}
           traceName={trace.traceName}
@@ -601,11 +608,16 @@ export class UnthemedVirtualizedTraceView extends React.Component<VirtualizedTra
   scrollToTop = () => {
     const { topOfViewRef, datasourceType, trace } = this.props;
     topOfViewRef?.current?.scrollIntoView({ behavior: 'smooth' });
+    // trace can be unset (button still renders); skip analytics rather than dereference it.
+    if (!trace) {
+      return;
+    }
     reportInteraction('grafana_traces_trace_view_scroll_to_top_clicked', {
       datasourceType: datasourceType,
       grafana_version: config.buildInfo.version,
       numServices: trace.services.length,
       numSpans: trace.spans.length,
+      numSummarySpans: countSummarySpans(trace.spans),
     });
   };
 

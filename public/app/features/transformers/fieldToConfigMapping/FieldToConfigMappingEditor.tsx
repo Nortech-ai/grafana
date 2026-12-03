@@ -1,16 +1,22 @@
 import { css } from '@emotion/css';
 import { capitalize } from 'lodash';
 
-import { DataFrame, getFieldDisplayName, GrafanaTheme2, ReducerID, SelectableValue } from '@grafana/data';
+import {
+  type DataFrame,
+  getFieldDisplayName,
+  type GrafanaTheme2,
+  ReducerID,
+  type SelectableValue,
+} from '@grafana/data';
 import { Trans } from '@grafana/i18n';
 import { Select, StatsPicker, useStyles2 } from '@grafana/ui';
 
 import {
   configMapHandlers,
   evaluateFieldMappings,
-  FieldToConfigMapHandler,
-  FieldToConfigMapping,
-  HandlerArguments,
+  type FieldToConfigMapHandler,
+  type FieldToConfigMapping,
+  type HandlerArguments,
   lookUpConfigHandler as findConfigHandlerFor,
 } from '../fieldToConfigMapping/fieldToConfigMapping';
 
@@ -30,9 +36,7 @@ export interface Props {
 export function FieldToConfigMappingEditor({ frame, mappings, onChange, withReducers, withNameAndValue }: Props) {
   const styles = useStyles2(getStyles);
   const rows = getViewModelRows(frame, mappings, withNameAndValue);
-  const configProps = configMapHandlers.map((def) => configHandlerToSelectOption(def, false)) as Array<
-    SelectableValue<string>
-  >;
+  const configProps = configMapHandlers.map((def) => configHandlerToSelectOption(def, false));
   const hasAdditionalSettings = mappings.reduce(
     (prev, mapping) => prev || createsArgumentsEditor(mapping.handlerKey),
     false
@@ -196,6 +200,11 @@ function getViewModelRows(
   return Object.values(rows);
 }
 
+function configHandlerToSelectOption(def: FieldToConfigMapHandler, isAutomatic: boolean): SelectableValue<string>;
+function configHandlerToSelectOption(
+  def: FieldToConfigMapHandler | null,
+  isAutomatic: boolean
+): SelectableValue<string> | null;
 function configHandlerToSelectOption(
   def: FieldToConfigMapHandler | null,
   isAutomatic: boolean

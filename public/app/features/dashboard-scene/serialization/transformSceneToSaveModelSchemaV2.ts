@@ -1,65 +1,77 @@
 import { omit } from 'lodash';
 
-import { AnnotationQuery, isEmptyObject, TimeRange } from '@grafana/data';
+import { type AnnotationQuery, isEmptyObject, type TimeRange } from '@grafana/data';
 import { config } from '@grafana/runtime';
+import { ExpressionDatasourceRef } from '@grafana/runtime/internal';
 import {
   behaviors,
   dataLayers,
-  QueryVariable,
-  SceneDataQuery,
+  LocalValueVariable,
+  type QueryVariable,
+  sceneGraph,
+  type SceneDataQuery,
   SceneDataTransformer,
-  SceneQueryRunner,
-  SceneVariables,
+  type SceneObject,
+  type SceneQueryRunner,
+  type SceneVariables,
   SceneVariableSet,
   VizPanel,
 } from '@grafana/scenes';
-import { DataSourceRef, VariableRefresh } from '@grafana/schema';
+import { type DataSourceRef } from '@grafana/schema';
 import { sortedDeepCloneWithoutNulls } from 'app/core/utils/object';
+import { getPanelDataFrames } from 'app/features/dashboard/components/HelpWizard/utils';
+import { GrafanaQueryType } from 'app/plugins/datasource/grafana/types';
+import { MIXED_DATASOURCE_NAME } from 'app/plugins/datasource/mixed/MixedDataSource';
 
 import {
-  Spec as DashboardV2Spec,
+  type Spec as DashboardV2Spec,
   defaultSpec as defaultDashboardV2Spec,
   defaultFieldConfigSource,
-  PanelKind,
-  PanelQueryKind,
-  TransformationKind,
-  FieldConfigSource,
-  DataTransformerConfig,
-  PanelQuerySpec,
-  DataQueryKind,
-  QueryOptionsSpec,
-  QueryVariableKind,
-  TextVariableKind,
-  IntervalVariableKind,
-  DatasourceVariableKind,
-  CustomVariableKind,
-  ConstantVariableKind,
-  GroupByVariableKind,
-  AdhocVariableKind,
-  AnnotationQueryKind,
-  DataLink,
-  LibraryPanelKind,
-  Element,
-  DashboardCursorSync,
-  FieldColor,
+  type PanelKind,
+  type PanelQueryKind,
+  type TransformationKind,
+  type FieldConfigSource,
+  type TransformationSpec,
+  type PanelQuerySpec,
+  type DataQueryKind,
+  type QueryOptionsSpec,
+  type QueryVariableKind,
+  type TextVariableKind,
+  type IntervalVariableKind,
+  type DatasourceVariableKind,
+  type CustomVariableKind,
+  type ConstantVariableKind,
+  type GroupByVariableKind,
+  type AdhocVariableKind,
+  type AnnotationQueryKind,
+  type DataLink,
+  type LibraryPanelKind,
+  type Element,
+  type DashboardCursorSync,
+  type FieldColor,
   defaultFieldConfig,
   defaultDataQueryKind,
-  SwitchVariableKind,
-  defaultTimeSettingsSpec,
+  type SwitchVariableKind,
   defaultDashboardLinkType,
   defaultDashboardLink,
+  type Preferences,
 } from '../../../../../packages/grafana-schema/src/schema/dashboard/v2';
 import { DashboardDataLayerSet } from '../scene/DashboardDataLayerSet';
-import { DashboardScene, DashboardSceneState } from '../scene/DashboardScene';
+import { type DashboardScene } from '../scene/DashboardScene';
 import { PanelTimeRange } from '../scene/panel-timerange/PanelTimeRange';
+import { type DashboardSceneState } from '../scene/types/dashboard';
+import { isLinkEditable } from '../settings/links/utils';
 import { dashboardSceneGraph } from '../utils/dashboardSceneGraph';
-import { getLibraryPanelBehavior, getPanelIdForVizPanel, getQueryRunnerFor, isLibraryPanel } from '../utils/utils';
+import { djb2Hash } from '../utils/djb2Hash';
+import { getQueryRunnerFor } from '../utils/getQueryRunnerFor';
+import { getLibraryPanelBehavior, isLibraryPanel } from '../utils/utils';
+import { getPanelIdForVizPanel } from '../utils/utils-panels';
 
-import { DSReferencesMapping } from './DashboardSceneSerializer';
+import { type DSReferencesMapping } from './DashboardSceneSerializer';
 import { transformV1ToV2AnnotationQuery } from './annotations';
 import { sceneVariablesSetToSchemaV2Variables } from './sceneVariablesSetToVariables';
+import { buildTimeSettingsSpec } from './shared/timeSettings';
 import { colorIdEnumToColorIdV2, transformCursorSynctoEnum } from './transformToV2TypesUtils';
-
 // FIXME: This is temporary to avoid creating partial types for all the new schema, it has some performance implications, but it's fine for now
 type DeepPartial<T> = T extends object
   ? {
@@ -74,52 +86,57 @@ type DeepPartial<T> = T extends object
  */
 export function transformSceneToSaveModelSchemaV2(scene: DashboardScene, isSnapshot = false): DashboardV2Spec {
   const sceneDash = scene.state;
-  const timeRange = sceneDash.$timeRange!.state;
-
   const controlsState = sceneDash.controls?.state;
-  const refreshPicker = controlsState?.refreshPicker;
 
   const dsReferencesMapping = scene.serializer.getDSReferencesMapping();
 
-  const timeSettingsDefaults = defaultTimeSettingsSpec();
+  let preferences: Preferences | undefined = undefined;
+
+  if (sceneDash.preferences?.defaultLayoutTemplate) {
+    const template = sceneDash.preferences.defaultLayoutTemplate;
+    const serialized = template.serialize();
+    if (serialized.kind === 'AutoGridLayout' || serialized.kind === 'GridLayout') {
+      preferences = {
+        layout: serialized,
+      };
+    }
+  }
 
   const dashboardSchemaV2: DeepPartial<DashboardV2Spec> = {
     //dashboard settings
     title: sceneDash.title,
-    description: sceneDash.description,
+    preferences,
+    description: sceneDash.description || undefined,
     cursorSync: getCursorSync(sceneDash),
     liveNow: getLiveNow(sceneDash),
     preload: sceneDash.preload ?? defaultDashboardV2Spec().preload,
     editable: sceneDash.editable ?? defaultDashboardV2Spec().editable,
-    links: (sceneDash.links || []).map((link) => ({
-      title: link.title ?? defaultDashboardLink().title,
-      url: link.url ?? defaultDashboardLink().url,
-      type: link.type ?? defaultDashboardLinkType(),
-      icon: link.icon ?? defaultDashboardLink().icon,
-      tooltip: link.tooltip ?? defaultDashboardLink().tooltip,
-      tags: link.tags ?? defaultDashboardLink().tags,
-      asDropdown: link.asDropdown ?? defaultDashboardLink().asDropdown,
-      keepTime: link.keepTime ?? defaultDashboardLink().keepTime,
-      includeVars: link.includeVars ?? defaultDashboardLink().includeVars,
-      targetBlank: link.targetBlank ?? defaultDashboardLink().targetBlank,
-      ...(link.placement !== undefined && { placement: link.placement }),
-    })),
+    links: (sceneDash.links || [])
+      // Links with a `origin` property didn't come from the persisted JSON schema, so we also skip them
+      // from generating the JSON model from the scenes object.
+      .filter(isLinkEditable)
+      .map((link) => ({
+        title: link.title ?? defaultDashboardLink().title,
+        url: link.url ?? defaultDashboardLink().url,
+        type: link.type ?? defaultDashboardLinkType(),
+        icon: link.icon ?? defaultDashboardLink().icon,
+        tooltip: link.tooltip ?? defaultDashboardLink().tooltip,
+        tags: link.tags ?? defaultDashboardLink().tags,
+        asDropdown: link.asDropdown ?? defaultDashboardLink().asDropdown,
+        keepTime: link.keepTime ?? defaultDashboardLink().keepTime,
+        includeVars: link.includeVars ?? defaultDashboardLink().includeVars,
+        targetBlank: link.targetBlank ?? defaultDashboardLink().targetBlank,
+        ...(link.placement !== undefined && { placement: link.placement }),
+      })),
     tags: sceneDash.tags ?? defaultDashboardV2Spec().tags,
     // EOF dashboard settings
 
     // time settings
-    timeSettings: {
-      timezone: timeRange.timeZone || timeSettingsDefaults.timezone,
-      from: timeRange.from,
-      to: timeRange.to,
-      autoRefresh: refreshPicker?.state.refresh || timeSettingsDefaults.autoRefresh,
-      autoRefreshIntervals: refreshPicker?.state.intervals || timeSettingsDefaults.autoRefreshIntervals,
-      hideTimepicker: controlsState?.hideTimeControls || timeSettingsDefaults.hideTimepicker,
-      weekStart: timeRange.weekStart,
-      fiscalYearStartMonth: timeRange.fiscalYearStartMonth,
-      nowDelay: timeRange.UNSAFE_nowDelay,
-      quickRanges: controlsState?.timePicker.state.quickRanges,
-    },
+    timeSettings: buildTimeSettingsSpec(sceneDash.$timeRange!, {
+      timePicker: controlsState?.timePicker,
+      refreshPicker: controlsState?.refreshPicker,
+      hideTimeControls: controlsState?.hideTimeControls,
+    }),
     // EOF time settings
 
     // variables
@@ -127,7 +144,7 @@ export function transformSceneToSaveModelSchemaV2(scene: DashboardScene, isSnaps
     // EOF variables
 
     // elements
-    elements: getElements(scene, dsReferencesMapping),
+    elements: getElements(scene, dsReferencesMapping, isSnapshot),
     // EOF elements
 
     // annotations
@@ -135,14 +152,19 @@ export function transformSceneToSaveModelSchemaV2(scene: DashboardScene, isSnaps
     // EOF annotations
 
     // layout
-    layout: sceneDash.body.serialize(),
+    // Not type-checked: body is AnyDashboardLayoutManager, so serialize() is typed `any` and any
+    // layout kind assigns here. validateDashboardSchemaV2 only dispatches on GridLayout and
+    // RowsLayout, so a sibling kind like the notebook layout passes and is written out silently.
+    // A save path for a sibling resource should narrow to its own manager instead of reusing this.
+    layout: sceneDash.body.serialize(isSnapshot),
     // EOF layout
   };
 
   try {
     // validateDashboardSchemaV2 will throw an error if the dashboard is not valid
     if (validateDashboardSchemaV2(dashboardSchemaV2)) {
-      return sortedDeepCloneWithoutNulls(dashboardSchemaV2, true);
+      // Strip BOMs from all strings to prevent CUE validation errors ("illegal byte order mark")
+      return sortedDeepCloneWithoutNulls(dashboardSchemaV2, true, true);
     }
     // should never reach this point, validation should throw an error
     throw new Error('Error we could transform the dashboard to schema v2: ' + dashboardSchemaV2);
@@ -170,17 +192,123 @@ function getLiveNow(state: DashboardSceneState) {
   return Boolean(liveNow);
 }
 
-function getElements(scene: DashboardScene, dsReferencesMapping?: DSReferencesMapping) {
+function getElements(scene: DashboardScene, dsReferencesMapping?: DSReferencesMapping, isSnapshot = false) {
   const panels = scene.state.body.getVizPanels() ?? [];
-  const panelsArray = panels.map((vizPanel) => {
-    return vizPanelToSchemaV2(vizPanel, dsReferencesMapping);
+
+  // For snapshot serialization we must also include repeated panel clones (panel repeaters store clones in state,
+  // not as layout children) and the panels inside repeated row clones, otherwise the snapshot layout will
+  // reference elements that are missing.
+  if (isSnapshot) {
+    panels.push(...getRepeatedPanelsForSnapshot(scene));
+    panels.push(...getRepeatedSectionPanelsForSnapshot(scene));
+  }
+
+  return panels.reduce<Record<string, Element>>((elements, vizPanel) => {
+    const element = vizPanelToSchemaV2(vizPanel, dsReferencesMapping, isSnapshot);
+
+    // Snapshot layout expands repeaters into explicit panels and references clones by a disambiguated key
+    // (panel clones by their own `key`, panels inside a repeated row clone additionally prefixed with the
+    // enclosing clone's key). Non-clone panels keep their stable element identifier.
+    const elementKey = isSnapshot
+      ? dashboardSceneGraph.getSnapshotElementIdentifierForVizPanel(vizPanel)
+      : dashboardSceneGraph.getElementIdentifierForVizPanel(vizPanel);
+
+    elements[elementKey] = element;
+    return elements;
+  }, {});
+}
+
+// A repeated row/tab clone: duck-typed (rather than importing RowItem/TabItem, which would create a circular
+// dependency through the layout serializers). Sections expose `dashboardLayoutItemType` and `getLayout()`;
+// VizPanels also carry `repeatSourceKey` but have no `getLayout`, so they're excluded.
+type RepeatCloneSection = SceneObject & {
+  dashboardLayoutItemType: 'row' | 'tab';
+  getLayout: () => { getVizPanels: () => VizPanel[] };
+};
+
+function isRepeatCloneSection(obj: SceneObject): obj is RepeatCloneSection {
+  const layoutItemType = 'dashboardLayoutItemType' in obj ? obj.dashboardLayoutItemType : undefined;
+  const repeatSourceKey = 'repeatSourceKey' in obj.state ? obj.state.repeatSourceKey : undefined;
+  return (
+    (layoutItemType === 'row' || layoutItemType === 'tab') &&
+    Boolean(repeatSourceKey) &&
+    'getLayout' in obj &&
+    typeof obj.getLayout === 'function'
+  );
+}
+
+// Panels inside a repeated row/tab clone are not returned by the layout's getVizPanels() (which only walks
+// source sections), so collect them explicitly for snapshot serialization.
+function getRepeatedSectionPanelsForSnapshot(scene: DashboardScene): VizPanel[] {
+  const panels: VizPanel[] = [];
+
+  const cloneSections = sceneGraph.findAllObjects(scene.getRoot(), isRepeatCloneSection);
+
+  for (const section of cloneSections) {
+    if (isRepeatCloneSection(section)) {
+      panels.push(...section.getLayout().getVizPanels());
+    }
+  }
+
+  return panels;
+}
+
+function getRepeatedPanelsForSnapshot(scene: DashboardScene): VizPanel[] {
+  const panels: VizPanel[] = [];
+
+  const repeaters = sceneGraph.findAllObjects(scene.getRoot(), (obj) => {
+    const state = obj.state;
+    if (state === null || typeof state !== 'object') {
+      return false;
+    }
+
+    const repeatedPanels = Object.getOwnPropertyDescriptor(state, 'repeatedPanels')?.value;
+    return Array.isArray(repeatedPanels) && repeatedPanels.length > 0;
   });
-  return createElements(panelsArray, scene);
+
+  for (const repeater of repeaters) {
+    const state = repeater.state;
+    if (state === null || typeof state !== 'object') {
+      continue;
+    }
+
+    const repeatedPanels = Object.getOwnPropertyDescriptor(state, 'repeatedPanels')?.value;
+    if (!Array.isArray(repeatedPanels)) {
+      continue;
+    }
+
+    for (const panel of repeatedPanels) {
+      if (panel instanceof VizPanel) {
+        panels.push(panel);
+      }
+    }
+  }
+
+  return panels;
+}
+
+// A panel is in a repeat context when it (or an ancestor) carries a repeat's LocalValueVariable. Such
+// values are not persisted in the snapshot, so titles referencing them (e.g. "server = $server") must be
+// interpolated at serialization time or they would fall back to the global variable value (e.g. "All").
+function panelHasRepeatLocalVariable(vizPanel: VizPanel): boolean {
+  let current: SceneObject | undefined = vizPanel;
+  while (current) {
+    const variables = current.state.$variables;
+    if (
+      variables instanceof SceneVariableSet &&
+      variables.state.variables.some((variable) => variable instanceof LocalValueVariable)
+    ) {
+      return true;
+    }
+    current = current.parent;
+  }
+  return false;
 }
 
 export function vizPanelToSchemaV2(
   vizPanel: VizPanel,
-  dsReferencesMapping?: DSReferencesMapping
+  dsReferencesMapping?: DSReferencesMapping,
+  isSnapshot = false
 ): PanelKind | LibraryPanelKind {
   if (isLibraryPanel(vizPanel)) {
     const behavior = getLibraryPanelBehavior(vizPanel)!;
@@ -205,19 +333,48 @@ export function vizPanelToSchemaV2(
     overrides: vizPanel.state.fieldConfig?.overrides ?? [],
   };
 
+  // Repeat clones share the same numeric panel id (parsed from `panel-<id>-clone-<n>`), and panels inside
+  // repeated row clones reuse the source panels' keys/ids, so snapshots must assign a stable unique id
+  // derived from the disambiguated element identifier.
+  const isDisambiguatedSnapshotPanel =
+    isSnapshot &&
+    (Boolean(vizPanel.state.repeatSourceKey && vizPanel.state.key) ||
+      dashboardSceneGraph.getEnclosingRepeatCloneKeys(vizPanel).length > 0);
+
+  // Bake the interpolated title/description for repeated panels so per-repeat values survive in the
+  // snapshot. Match the panel renderer's formats so the snapshot matches the live dashboard: the title
+  // uses the 'text' format (display label, e.g. "Bob") while the description uses the default format
+  // (raw value, e.g. "1").
+  const bakeRepeatValues = isSnapshot && panelHasRepeatLocalVariable(vizPanel);
+  const title = bakeRepeatValues
+    ? sceneGraph.interpolate(vizPanel, vizPanel.state.title, undefined, 'text')
+    : vizPanel.state.title;
+  const description =
+    bakeRepeatValues && vizPanel.state.description
+      ? sceneGraph.interpolate(vizPanel, vizPanel.state.description)
+      : (vizPanel.state.description ?? '');
+
+  const subtitle =
+    bakeRepeatValues && vizPanel.state.subtitle
+      ? sceneGraph.interpolate(vizPanel, vizPanel.state.subtitle, undefined, 'text')
+      : vizPanel.state.subtitle;
+
   const elementSpec: PanelKind = {
     kind: 'Panel',
     spec: {
-      id: getPanelIdForVizPanel(vizPanel),
-      title: vizPanel.state.title,
-      description: vizPanel.state.description ?? '',
+      id: isDisambiguatedSnapshotPanel
+        ? djb2Hash(dashboardSceneGraph.getSnapshotElementIdentifierForVizPanel(vizPanel))
+        : getPanelIdForVizPanel(vizPanel),
+      title,
+      description,
+      subtitle,
       links: getPanelLinks(vizPanel),
       transparent: vizPanel.state.displayMode === 'transparent' ? true : undefined,
       data: {
         kind: 'QueryGroup',
         spec: {
-          queries: getVizPanelQueries(vizPanel, dsReferencesMapping),
-          transformations: getVizPanelTransformations(vizPanel),
+          queries: getVizPanelQueries(vizPanel, dsReferencesMapping, isSnapshot),
+          transformations: getVizPanelTransformations(vizPanel, bakeRepeatValues),
           queryOptions: getVizPanelQueryOptions(vizPanel),
         },
       },
@@ -290,9 +447,51 @@ function getPanelLinks(panel: VizPanel): DataLink[] {
   return [];
 }
 
-export function getVizPanelQueries(vizPanel: VizPanel, dsReferencesMapping?: DSReferencesMapping): PanelQueryKind[] {
+export function getVizPanelQueries(
+  vizPanel: VizPanel,
+  dsReferencesMapping?: DSReferencesMapping,
+  isSnapshot = false
+): PanelQueryKind[] {
   const queries: PanelQueryKind[] = [];
   const queryRunner = getQueryRunnerFor(vizPanel);
+
+  if (isSnapshot) {
+    const dataProvider = vizPanel.state.$data;
+    if (!dataProvider) {
+      return queries;
+    }
+
+    let snapshotData = getPanelDataFrames(dataProvider.state.data);
+    if (dataProvider instanceof SceneDataTransformer) {
+      snapshotData = getPanelDataFrames(dataProvider.state.$data!.state.data);
+    }
+
+    const snapshotQuery: DataQueryKind = {
+      kind: 'DataQuery',
+      version: defaultDataQueryKind().version,
+      group: 'grafana',
+      datasource: {
+        name: 'grafana',
+      },
+      spec: {
+        queryType: GrafanaQueryType.Snapshot,
+        snapshot: snapshotData,
+      },
+    };
+
+    queries.push({
+      kind: 'PanelQuery',
+      spec: {
+        query: snapshotQuery,
+        refId: 'A',
+        hidden: false,
+      },
+    });
+
+    return queries;
+  }
+
+  // Regular query handling (non-snapshot)
   const vizPanelQueries = queryRunner?.state.queries;
 
   if (vizPanelQueries) {
@@ -312,7 +511,9 @@ export function getVizPanelQueries(vizPanel: VizPanel, dsReferencesMapping?: DSR
       const dataQuery: DataQueryKind = {
         kind: 'DataQuery',
         version: defaultDataQueryKind().version,
-        group: queryDatasource ? getDataQueryKind(query, queryRunner) : defaultDataQueryKind().group,
+        group: queryDatasource
+          ? queryDatasource.type || getDataQueryKind(query, queryRunner)
+          : defaultDataQueryKind().group,
         datasource: {
           name: queryDatasource?.uid,
         },
@@ -350,11 +551,6 @@ export function getDataQueryKind(query: SceneDataQuery | string | undefined, que
     return defaultDS?.type || '';
   }
 
-  // Query has explicit datasource with type
-  if (query.datasource?.type) {
-    return query.datasource.type;
-  }
-
   // If query has a datasource UID (even without type), check if it matches the queryRunner's datasource
   // Only use queryRunner's type if the UIDs match or if query has no datasource at all
   if (queryRunner?.state.datasource?.type) {
@@ -371,7 +567,8 @@ export function getDataQueryKind(query: SceneDataQuery | string | undefined, que
   return defaultDS?.type || '';
 }
 
-function getVizPanelTransformations(vizPanel: VizPanel): TransformationKind[] {
+// bakeRepeatValues is true only when saving a snapshot of a panel that sits inside a repeat.
+function getVizPanelTransformations(vizPanel: VizPanel, bakeRepeatValues = false): TransformationKind[] {
   let transformations: TransformationKind[] = [];
   const dataProvider = vizPanel.state.$data;
   if (dataProvider instanceof SceneDataTransformer) {
@@ -385,17 +582,19 @@ function getVizPanelTransformations(vizPanel: VizPanel): TransformationKind[] {
       const transformation = transformationItem;
 
       if ('id' in transformation) {
-        // Transformation is a DataTransformerConfig
-        const transformationSpec: DataTransformerConfig = {
-          id: transformation.id,
+        const transformationSpec: TransformationSpec = {
+          ...(transformation.refId !== undefined && { refId: transformation.refId }),
           disabled: transformation.disabled,
           filter: transformation.filter,
           ...(transformation.topic && { topic: transformation.topic }),
-          options: transformation.options,
+          options: bakeRepeatValues
+            ? interpolateRepeatValues(dataProvider, transformation.options)
+            : transformation.options,
         };
 
         transformations.push({
-          kind: transformation.id,
+          kind: 'Transformation',
+          group: transformation.id,
           spec: transformationSpec,
         });
       } else {
@@ -404,6 +603,33 @@ function getVizPanelTransformations(vizPanel: VizPanel): TransformationKind[] {
     }
   }
   return transformations;
+}
+
+// A repeat gives each copy a private value for its variable. That value only exists while the
+// dashboard is running, so it is not part of what gets saved. Any transformation using $var has to be
+// handed the value at save time. Without this the snapshot interpolates against the dashboard
+// variable, and a multi-value one gives back the whole array instead of this copy's value.
+// Keys too, not just values: organize transformation keeps field names in excludeByName.
+// Copies rather than mutates, because the dashboard stays open after saving.
+function interpolateRepeatValues(sceneObject: SceneObject, value: unknown): unknown {
+  if (typeof value === 'string') {
+    return sceneGraph.interpolate(sceneObject, value);
+  }
+
+  if (Array.isArray(value)) {
+    return value.map((item) => interpolateRepeatValues(sceneObject, item));
+  }
+
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [
+        sceneGraph.interpolate(sceneObject, key),
+        interpolateRepeatValues(sceneObject, item),
+      ])
+    );
+  }
+
+  return value;
 }
 
 function getVizPanelQueryOptions(vizPanel: VizPanel): QueryOptionsSpec {
@@ -520,19 +746,6 @@ function getAnnotations(state: DashboardSceneState, dsReferencesMapping?: DSRefe
   return annotations;
 }
 
-export function getAnnotationQueryKind(annotationQuery: AnnotationQuery): string {
-  if (annotationQuery.datasource?.type) {
-    return annotationQuery.datasource.type;
-  } else {
-    const ds = getDefaultDataSourceRef();
-    if (ds) {
-      return ds.type!; // in the datasource list from bootData "id" is the type
-    }
-    // if we can't find the default datasource, return grafana as default
-    return 'grafana';
-  }
-}
-
 export function getDefaultDataSourceRef(): DataSourceRef {
   // we need to return the default datasource configured in the BootConfig
   const defaultDatasource = config.defaultDatasource;
@@ -631,15 +844,16 @@ export function trimDashboardForSnapshot(title: string, time: TimeRange, dash: D
 
   if (spec.variables) {
     spec.variables.forEach((variable) => {
-      if ('query' in variable) {
-        variable.query = '';
+      if ('query' in variable.spec) {
+        variable.spec.query = '';
       }
-      if ('options' in variable && 'current' in variable) {
-        variable.options = variable.current && !isEmptyObject(variable.current) ? [variable.current] : [];
+      if ('options' in variable.spec && 'current' in variable.spec) {
+        variable.spec.options =
+          variable.spec.current && !isEmptyObject(variable.spec.current) ? [variable.spec.current] : [];
       }
 
-      if ('refresh' in variable) {
-        variable.refresh = VariableRefresh.never;
+      if ('refresh' in variable.spec) {
+        variable.spec.refresh = 'never';
       }
     });
   }
@@ -829,6 +1043,20 @@ export function getAutoAssignedDSRef(
   throw new Error(`Invalid type ${type} for getAutoAssignedDSRef`);
 }
 
+export function normalizeDataSourceRef(ds: DataSourceRef | string | null | undefined): DataSourceRef | undefined {
+  if (!ds) {
+    return undefined;
+  }
+
+  // Known datasource names are resolved to refs when a v1 dashboard is loaded (see resolveLegacyDatasourceNames),
+  // so a string that is left is a template variable or an unknown datasource.
+  if (typeof ds === 'string') {
+    return { uid: ds };
+  }
+
+  return Object.keys(ds).length === 0 ? undefined : ds;
+}
+
 /**
  * Returns the datasource value that should be persisted for a panel query, variable or annotation
  * - Undefined if the datasource was not defined in the initial save model
@@ -842,40 +1070,43 @@ export function getPersistedDSFor<T extends SceneDataQuery | QueryVariable | Ann
   type: 'query' | 'variable' | 'annotation',
   context?: SceneQueryRunner
 ): DataSourceRef | undefined {
-  // Get the element identifier - refId for queries, name for variables
-  const elementId = getElementIdentifier(element, type);
+  let datasource: DataSourceRef | undefined;
 
-  // If the ds was autossigned, return the datasource initial ds value.
-  if (autoAssignedDsRef?.has(elementId)) {
-    const dsType = autoAssignedDsRef.get(elementId);
-    // If the ds type was not undefined means the datasource was autossigned, so return the datasource with only the type
-    return dsType ? { type: dsType } : undefined;
-  }
-
-  // Return appropriate datasource reference based on element type
+  // First, try to resolve from the element's current datasource if it has one
   if (type === 'query') {
-    if ('datasource' in element && element.datasource) {
-      // Check if datasource is empty object {} (no keys), treat it as missing
-      // and fall through to use panel datasource (matches backend behavior)
-      const isEmptyDatasourceObject =
-        typeof element.datasource === 'object' && Object.keys(element.datasource).length === 0;
+    datasource = normalizeDataSourceRef('datasource' in element ? element.datasource : undefined);
 
-      if (!isEmptyDatasourceObject) {
-        // If element has its own datasource (and it's not empty), use that
-        return element.datasource;
+    const panelDS = normalizeDataSourceRef(context?.state?.datasource);
+    if (panelDS?.uid) {
+      const notMixed = panelDS?.uid !== MIXED_DATASOURCE_NAME;
+      const notExpr =
+        !datasource ||
+        (datasource.uid !== ExpressionDatasourceRef.uid && datasource.type !== ExpressionDatasourceRef.type);
+
+      if (notMixed && (!datasource || (panelDS?.uid !== datasource.uid && notExpr))) {
+        datasource = panelDS;
       }
     }
-
-    // For queries missing a datasource or with empty datasource object, use datasource from context (queryRunner)
-    return context?.state?.datasource;
   }
 
   if (type === 'variable' && 'state' in element && 'datasource' in element.state) {
-    return element.state.datasource || undefined;
+    datasource = normalizeDataSourceRef(element.state.datasource);
   }
 
   if (type === 'annotation' && 'datasource' in element) {
-    return element.datasource || undefined;
+    datasource = normalizeDataSourceRef(element.datasource);
+  }
+
+  // If a datasource was resolved from the element, use it
+  if (datasource) {
+    return datasource;
+  }
+
+  const elementId = getElementIdentifier(element, type);
+  if (autoAssignedDsRef?.has(elementId)) {
+    const dsType = autoAssignedDsRef.get(elementId);
+    // If the ds type was defined, return datasource with only the type; otherwise undefined
+    return dsType ? { type: dsType } : undefined;
   }
 
   return undefined;

@@ -11,19 +11,27 @@ import (
 	"github.com/spf13/pflag"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	_ "google.golang.org/grpc/health" // Register client-side health checking.
+	"google.golang.org/grpc/keepalive"
 	genericapiserver "k8s.io/apiserver/pkg/server"
 	"k8s.io/apiserver/pkg/server/options"
 	"k8s.io/client-go/rest"
+
+	grpc_retry "github.com/grpc-ecosystem/go-grpc-middleware/retry"
 
 	apiserverrest "github.com/grafana/grafana/pkg/apiserver/rest"
 	"github.com/grafana/grafana/pkg/infra/tracing"
 	secret "github.com/grafana/grafana/pkg/registry/apis/secret/contracts"
 	inlinesecurevalue "github.com/grafana/grafana/pkg/registry/apis/secret/inline"
+	"github.com/grafana/grafana/pkg/services/apiserver/versionpolicy"
 	"github.com/grafana/grafana/pkg/services/authn/grpcutils"
 	"github.com/grafana/grafana/pkg/setting"
 	"github.com/grafana/grafana/pkg/storage/unified/apistore"
 	"github.com/grafana/grafana/pkg/storage/unified/resource"
+	"github.com/grafana/grafana/pkg/storage/unified/resourcepb"
 )
 
 type StorageType string
@@ -35,10 +43,9 @@ const (
 	StorageTypeUnifiedGrpc   StorageType = "unified-grpc"
 	StorageTypeUnifiedKVGrpc StorageType = "unified-kv-grpc"
 
-	// Deprecated: legacy is a shim that is no longer necessary
-	StorageTypeLegacy StorageType = "legacy"
-
 	BlobThresholdDefault int = 0
+
+	DefaultGrpcClientKeepaliveTime time.Duration = 0
 )
 
 type RestConfigProvider interface {
@@ -57,15 +64,17 @@ type StorageOptions struct {
 	GrpcClientAuthenticationTokenNamespace   string
 	GrpcClientAuthenticationAllowInsecure    bool
 	GrpcClientKeepaliveTime                  time.Duration
+	GrpcClientMaxRecvMsgSize                 int
 
 	// Secrets Manager Configuration for InlineSecureValueSupport
-	SecretsManagerGrpcClientEnable        bool
-	SecretsManagerGrpcClientLoadBalancing bool
-	SecretsManagerGrpcServerAddress       string
-	SecretsManagerGrpcServerUseTLS        bool
-	SecretsManagerGrpcServerTLSSkipVerify bool
-	SecretsManagerGrpcServerTLSServerName string
-	SecretsManagerGrpcServerTLSCAFile     string
+	SecretsManagerGrpcClientEnable               bool
+	SecretsManagerGrpcClientLoadBalancing        bool
+	SecretsManagerGrpcServerAddress              string
+	SecretsManagerGrpcServerUseTLS               bool
+	SecretsManagerGrpcServerTLSSkipVerify        bool
+	SecretsManagerGrpcServerTLSServerName        string
+	SecretsManagerGrpcServerTLSCAFile            string
+	SecretsManagerGrpcTokenExchangerNamespaceAll bool
 
 	// For file storage, this is the requested path
 	DataPath string
@@ -83,11 +92,29 @@ type StorageOptions struct {
 	// Support writing secrets inline
 	InlineSecrets secret.InlineSecureValueSupport
 
+	// SearchIndexClient is the search half of the client ApplyTo built, kept so
+	// the search endpoints do not build a second client with the same
+	// credentials. Deliberately the narrow interface: this is not a general back
+	// door to unified storage. Nil until ApplyTo runs, and for storage types that
+	// have no client.
+	SearchIndexClient resourcepb.ResourceIndexClient
+
+	// KeysStoreClient is the list half of the same client, kept for the list-keys
+	// endpoints on the same terms as SearchIndexClient: the narrow interface, not a
+	// general back door to unified storage. Nil until ApplyTo runs, and for storage
+	// types that have no client.
+	KeysStoreClient resourcepb.ResourceStoreClient
+
 	// {resource}.{group} = 1|2|3|4
 	UnifiedStorageConfig map[string]setting.UnifiedStorageConfig
 
 	// Access to the other clients
 	ConfigProvider RestConfigProvider
+
+	// VersionPolicy caps the version each resource may persist. Built by the caller, which is where
+	// the scheme's natural version order and the configured cap are both available; nil disables
+	// enforcement.
+	VersionPolicy *versionpolicy.VersionPolicyRegistry
 }
 
 // unifiedStorageConfigValue implements pflag.Value for parsing unified storage config
@@ -112,8 +139,8 @@ func (v *unifiedStorageConfigValue) Set(val string) error {
 	}
 
 	// Parse comma-separated key=value pairs
-	pairs := strings.Split(val, ",")
-	for _, pair := range pairs {
+	pairs := strings.SplitSeq(val, ",")
+	for pair := range pairs {
 		kv := strings.SplitN(pair, "=", 2)
 		if len(kv) != 2 {
 			return fmt.Errorf("invalid format: %s (expected key=value)", pair)
@@ -130,8 +157,7 @@ func (v *unifiedStorageConfigValue) Set(val string) error {
 		}
 
 		(*v.config)[key] = setting.UnifiedStorageConfig{
-			DualWriterMode:                      apiserverrest.DualWriterMode(mode),
-			DualWriterMigrationDataSyncDisabled: true,
+			DualWriterMode: apiserverrest.DualWriterMode(mode),
 		}
 	}
 
@@ -148,7 +174,7 @@ func NewStorageOptions() *StorageOptions {
 		Address:                                "localhost:10000",
 		GrpcClientAuthenticationTokenNamespace: "*",
 		GrpcClientAuthenticationAllowInsecure:  false,
-		GrpcClientKeepaliveTime:                0,
+		GrpcClientKeepaliveTime:                DefaultGrpcClientKeepaliveTime,
 		BlobThresholdBytes:                     BlobThresholdDefault,
 		UnifiedStorageConfig:                   make(map[string]setting.UnifiedStorageConfig),
 	}
@@ -164,6 +190,7 @@ func (o *StorageOptions) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&o.GrpcClientAuthenticationTokenNamespace, "grpc-client-authentication-token-namespace", o.GrpcClientAuthenticationTokenNamespace, "Token namespace for grpc client authentication")
 	fs.BoolVar(&o.GrpcClientAuthenticationAllowInsecure, "grpc-client-authentication-allow-insecure", o.GrpcClientAuthenticationAllowInsecure, "Allow insecure grpc client authentication")
 	fs.DurationVar(&o.GrpcClientKeepaliveTime, "grpc-client-keepalive-time", o.GrpcClientKeepaliveTime, "gRPC client keep-alive ping interval (e.g., 6m).")
+	fs.IntVar(&o.GrpcClientMaxRecvMsgSize, "grpc-client-max-recv-msg-size", o.GrpcClientMaxRecvMsgSize, "Maximum gRPC response message size in bytes for storage and search clients; 0 uses the gRPC default (4 MiB).")
 
 	// Use custom flag value for unified storage config
 	fs.Var(&unifiedStorageConfigValue{config: &o.UnifiedStorageConfig},
@@ -178,21 +205,23 @@ func (o *StorageOptions) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&o.SecretsManagerGrpcServerTLSServerName, "grafana.secrets-manager.grpc-server-tls-server-name", "", "Server name for TLS verification")
 	fs.StringVar(&o.SecretsManagerGrpcServerTLSCAFile, "grafana.secrets-manager.grpc-server-tls-ca-file", "", "CA file for TLS verification")
 	fs.BoolVar(&o.SecretsManagerGrpcClientLoadBalancing, "grafana.secrets-manager.grpc-client-load-balancing", false, "Enable client-side load balancing for gRPC client")
+	fs.BoolVar(&o.SecretsManagerGrpcTokenExchangerNamespaceAll, "grafana.secrets-manager.grpc-token-exchanger-namespace-all", false, "Whether to override the token exchanger namespace to *")
 }
 
 func (o *StorageOptions) Validate() []error {
 	errs := []error{}
+	if o.GrpcClientMaxRecvMsgSize < 0 {
+		errs = append(errs, fmt.Errorf("--grpc-client-max-recv-msg-size must be non-negative"))
+	}
 	switch o.StorageType {
 	// nolint:staticcheck
-	case StorageTypeLegacy:
-		// no-op
 	case StorageTypeUnifiedKVGrpc:
 		// no-op (enterprise only)
 	case StorageTypeFile, StorageTypeEtcd, StorageTypeUnified, StorageTypeUnifiedGrpc:
 		// no-op
 	default:
 		// nolint:staticcheck
-		errs = append(errs, fmt.Errorf("--grafana-apiserver-storage-type must be one of %s, %s, %s, %s, %s", StorageTypeFile, StorageTypeEtcd, StorageTypeLegacy, StorageTypeUnified, StorageTypeUnifiedGrpc))
+		errs = append(errs, fmt.Errorf("--grafana-apiserver-storage-type must be one of %s, %s, %s, %s", StorageTypeFile, StorageTypeEtcd, StorageTypeUnified, StorageTypeUnifiedGrpc))
 	}
 
 	if _, _, err := net.SplitHostPort(o.Address); err != nil {
@@ -232,19 +261,16 @@ func (o *StorageOptions) ApplyTo(serverConfig *genericapiserver.RecommendedConfi
 	if o.StorageType != StorageTypeUnifiedGrpc {
 		return nil
 	}
-	conn, err := grpc.NewClient(o.Address,
-		grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
+
+	grpcOpts := o.buildGrpcDialOptions()
+
+	conn, err := grpc.NewClient(o.Address, grpcOpts...)
 	if err != nil {
 		return err
 	}
 	var indexConn *grpc.ClientConn
 	if o.SearchServerAddress != "" {
-		indexConn, err = grpc.NewClient(o.SearchServerAddress,
-			grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
-		)
+		indexConn, err = grpc.NewClient(o.SearchServerAddress, grpcOpts...)
 		if err != nil {
 			return err
 		}
@@ -254,7 +280,7 @@ func (o *StorageOptions) ApplyTo(serverConfig *genericapiserver.RecommendedConfi
 
 	const resourceStoreAudience = "resourceStore"
 
-	unified, err := resource.NewRemoteResourceClient(tracer, conn, indexConn, resource.RemoteResourceClientConfig{
+	unified, err := resource.NewStandaloneRemoteResourceClient(tracer, conn, indexConn, resource.RemoteResourceClientConfig{
 		Token:            o.GrpcClientAuthenticationToken,
 		TokenExchangeURL: o.GrpcClientAuthenticationTokenExchangeURL,
 		Namespace:        o.GrpcClientAuthenticationTokenNamespace,
@@ -282,6 +308,7 @@ func (o *StorageOptions) ApplyTo(serverConfig *genericapiserver.RecommendedConfi
 			tlsCfg,
 			tracer,
 			o.SecretsManagerGrpcClientLoadBalancing,
+			o.SecretsManagerGrpcTokenExchangerNamespaceAll,
 		)
 		if err != nil {
 			return fmt.Errorf("failed to create inline secure value service: %w", err)
@@ -289,7 +316,52 @@ func (o *StorageOptions) ApplyTo(serverConfig *genericapiserver.RecommendedConfi
 		o.InlineSecrets = inlineSecureValueService
 	}
 
-	getter := apistore.NewRESTOptionsGetterForClient(unified, o.InlineSecrets, etcdOptions.StorageConfig, o.ConfigProvider)
-	serverConfig.RESTOptionsGetter = getter
+	o.SearchIndexClient = unified
+	o.KeysStoreClient = unified
+
+	serverConfig.RESTOptionsGetter = apistore.NewRESTOptionsGetterForClient(unified, o.InlineSecrets, etcdOptions.StorageConfig, o.ConfigProvider, o.VersionPolicy)
 	return nil
+}
+
+// buildGrpcDialOptions creates gRPC dial options with resilience mechanisms:
+// - Round-robin load balancing with client-side health checking
+// - Retry interceptor for transient connection issues
+// - Keepalive for long-lived connections
+func (o *StorageOptions) buildGrpcDialOptions() []grpc.DialOption {
+	// Retry transient failures (codes.Unavailable includes connection refused), but leave
+	// resource-version conflicts to callers that can re-read.
+	retryInterceptor := grpc_retry.UnaryClientInterceptor(
+		grpc_retry.WithMax(3),
+		grpc_retry.WithBackoff(grpc_retry.BackoffExponentialWithJitter(time.Second, 0.5)),
+		grpc_retry.WithCodes(codes.ResourceExhausted, codes.Unavailable),
+	)
+
+	opts := []grpc.DialOption{
+		grpc.WithStatsHandler(otelgrpc.NewClientHandler()),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithChainUnaryInterceptor(retryInterceptor),
+		grpc.WithDefaultServiceConfig(`{"loadBalancingPolicy":"round_robin","healthCheckConfig":{"serviceName":""}}`),
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff: backoff.Config{
+				BaseDelay:  100 * time.Millisecond,
+				Multiplier: 1.6,
+				Jitter:     0.2,
+				MaxDelay:   10 * time.Second,
+			},
+			MinConnectTimeout: 5 * time.Second,
+		}),
+	}
+
+	if o.GrpcClientMaxRecvMsgSize > 0 {
+		opts = append(opts, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(o.GrpcClientMaxRecvMsgSize)))
+	}
+
+	if o.GrpcClientKeepaliveTime > 0 {
+		opts = append(opts, grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:    o.GrpcClientKeepaliveTime,
+			Timeout: 10 * time.Second,
+		}))
+	}
+
+	return opts
 }

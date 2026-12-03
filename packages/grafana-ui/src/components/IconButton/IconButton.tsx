@@ -1,16 +1,16 @@
 import { css, cx } from '@emotion/css';
 import * as React from 'react';
 
-import { GrafanaTheme2, deprecationWarning } from '@grafana/data';
+import { type GrafanaTheme2, deprecationWarning } from '@grafana/data';
 
 import { useStyles2 } from '../../themes/ThemeContext';
 import { getFocusStyles, getMouseFocusStyles } from '../../themes/mixins';
-import { IconName, IconSize, IconType } from '../../types/icon';
-import { ComponentSize } from '../../types/size';
+import { type IconName, type IconSize, type IconType } from '../../types/icon';
+import { type ComponentSize } from '../../types/size';
 import { getActiveButtonStyles, IconRenderer } from '../Button/Button';
 import { getSvgSize } from '../Icon/utils';
 import { Tooltip } from '../Tooltip/Tooltip';
-import { PopoverContent, TooltipPlacement } from '../Tooltip/types';
+import { type PopoverContent, type TooltipPlacement } from '../Tooltip/types';
 
 export type IconButtonVariant = 'primary' | 'secondary' | 'destructive';
 
@@ -81,7 +81,7 @@ export const IconButton = React.forwardRef<HTMLButtonElement, Props>((props, ref
 
   // When using tooltip, ref is forwarded to Tooltip component instead for https://github.com/grafana/grafana/issues/65632
   if ('tooltip' in props) {
-    const { name, iconType, className, tooltip, tooltipPlacement, ...restProps } = props;
+    const { name, iconType, className, tooltip, tooltipPlacement, type, ...restProps } = props;
     return (
       <Tooltip ref={ref} content={tooltip} placement={tooltipPlacement}>
         <button
@@ -89,21 +89,21 @@ export const IconButton = React.forwardRef<HTMLButtonElement, Props>((props, ref
           ref={buttonRef}
           aria-label={ariaLabel}
           className={cx(styles.button, className)}
-          type="button"
+          type={type || 'button'}
         >
           <IconRenderer icon={name} size={limitedIconSize} className={styles.icon} iconType={iconType} />
         </button>
       </Tooltip>
     );
   } else {
-    const { name, iconType, className, ...restProps } = props;
+    const { name, iconType, className, type, ...restProps } = props;
     return (
       <button
         {...restProps}
         ref={buttonRef}
         aria-label={ariaLabel}
         className={cx(styles.button, className)}
-        type="button"
+        type={type || 'button'}
       >
         <IconRenderer icon={name} size={limitedIconSize} className={styles.icon} iconType={iconType} />
       </button>
@@ -117,17 +117,22 @@ const getStyles = (theme: GrafanaTheme2, size: IconSize, variant: IconButtonVari
   // overall size of the IconButton on hover
   // theme.spacing.gridSize originates from 2*4px for padding and letting the IconSize generally decide on the hoverSize
   const hoverSize = getSvgSize(size) + theme.spacing.gridSize;
-  const activeButtonStyle = getActiveButtonStyles(theme.colors.secondary, 'text');
+  const solid = variant === 'primary' && Boolean(theme.flags.visualDesignRefresh);
+  const activeButtonStyle = solid
+    ? getActiveButtonStyles(theme.colors.primary, 'solid', true)
+    : getActiveButtonStyles(theme.colors.secondary, 'text', theme.flags.visualDesignRefresh);
 
   let iconColor = theme.colors.primary.text;
-  let hoverColor = theme.colors.primary.transparent;
+  let hoverColor = theme.colors.action.hover;
 
   if (variant === 'secondary') {
     iconColor = theme.colors.secondary.text;
-    hoverColor = theme.colors.secondary.transparent;
   } else if (variant === 'destructive') {
     iconColor = theme.colors.error.text;
     hoverColor = theme.colors.error.transparent;
+  } else if (solid) {
+    iconColor = theme.colors.primary.contrastText;
+    hoverColor = theme.colors.primary.backgroundEmphasis;
   }
 
   return {
@@ -154,16 +159,17 @@ const getStyles = (theme: GrafanaTheme2, size: IconSize, variant: IconButtonVari
       '&[disabled], &:disabled': {
         cursor: 'not-allowed',
         color: theme.colors.action.disabledText,
-        opacity: 0.65,
-        '&:hover:before': {
-          backgroundColor: 'transparent',
+        opacity: solid ? 1 : 0.65,
+        '&:before, &:hover:before': {
+          backgroundColor: solid ? theme.colors.action.disabledBackground : 'transparent',
         },
       },
 
       '&:before': {
         zIndex: -1,
         position: 'absolute',
-        opacity: 0,
+        opacity: solid ? 1 : 0,
+        backgroundColor: solid ? theme.colors.primary.background : undefined,
         width: `${hoverSize}px`,
         height: `${hoverSize}px`,
         borderRadius: theme.shape.radius.default,
@@ -175,9 +181,10 @@ const getStyles = (theme: GrafanaTheme2, size: IconSize, variant: IconButtonVari
         },
       },
 
-      '&:focus, &:focus-visible': getFocusStyles(theme),
+      // The solid fill (:before) extends past the button and would cover its focus ring, so the ring goes on the fill
+      '&:focus, &:focus-visible': solid ? { '&:before': getFocusStyles(theme) } : getFocusStyles(theme),
 
-      '&:focus:not(:focus-visible)': getMouseFocusStyles(theme),
+      '&:focus:not(:focus-visible)': solid ? { '&:before': getMouseFocusStyles(theme) } : getMouseFocusStyles(theme),
 
       '&:hover:before': {
         backgroundColor: hoverColor,

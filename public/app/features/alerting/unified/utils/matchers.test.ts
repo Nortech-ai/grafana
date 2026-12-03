@@ -1,9 +1,11 @@
-import { Matcher, MatcherOperator, Route } from '../../../../plugins/datasource/alertmanager/types';
+import { type Matcher, MatcherOperator, type Route } from '../../../../plugins/datasource/alertmanager/types';
 
 import {
   encodeMatcher,
   getMatcherQueryParams,
   isPromQLStyleMatcher,
+  isValidRE2Regex,
+  labelsToMatchersParam,
   matcherToObjectMatcher,
   normalizeMatchers,
   parseMatcher,
@@ -273,9 +275,54 @@ describe('parsePromQLStyleMatcherLooseSafe', () => {
       { name: 'baz-bar.foo', value: 'bazz', isEqual: true, isRegex: false },
     ]);
   });
+
+  it.each([
+    'state:firing',
+    'state:nodata',
+    'High CPU Usage',
+    'Payment Gateway Errors',
+    'auth.service.SessionTimeout',
+    'prod/api-gateway',
+    'eu-west/em-processor',
+    'k8s-cluster-alerts',
+    'PaymentService-Prod',
+  ])('should return empty array for non-matcher legacy queryString input "%s"', (input) => {
+    expect(parsePromQLStyleMatcherLooseSafe(input)).toEqual([]);
+  });
 });
 
 describe('parsePromQLStyleMatcherLoose', () => {
+  it('normalizes formatting whitespace for all operators when requested', () => {
+    expect(
+      parsePromQLStyleMatcherLoose(
+        '{ team = operations , severity != warning , service =~ api.* , region !~ test.* }',
+        { trimValue: true }
+      )
+    ).toEqual([
+      { name: 'team', value: 'operations', isEqual: true, isRegex: false },
+      { name: 'severity', value: 'warning', isEqual: false, isRegex: false },
+      { name: 'service', value: 'api.*', isEqual: true, isRegex: true },
+      { name: 'region', value: 'test.*', isEqual: false, isRegex: true },
+    ]);
+  });
+
+  it.each([
+    ['team = platform operations', 'platform operations'],
+    ['team = " operations "', ' operations '],
+    ['team = "platform, operations"', 'platform, operations'],
+    ['team = ""', ''],
+  ])('preserves the value in %s when normalizing formatting whitespace', (query, value) => {
+    expect(parsePromQLStyleMatcherLoose(query, { trimValue: true })).toEqual([
+      { name: 'team', value, isEqual: true, isRegex: false },
+    ]);
+  });
+
+  it('preserves leading value whitespace by default', () => {
+    expect(parsePromQLStyleMatcherLoose('team = operations')).toEqual([
+      { name: 'team', value: ' operations', isEqual: true, isRegex: false },
+    ]);
+  });
+
   it('should throw on invalid matcher', () => {
     expect(() => {
       parsePromQLStyleMatcherLoose('foo');
@@ -295,5 +342,50 @@ describe('parsePromQLStyleMatcherLoose', () => {
       { isEqual: true, isRegex: false, name: 'foo', value: 'bar' },
       { isEqual: true, isRegex: false, name: 'bar', value: 'baz' },
     ]);
+  });
+});
+
+describe('labelsToMatchersParam', () => {
+  it('should return undefined for empty labels', () => {
+    expect(labelsToMatchersParam({})).toBeUndefined();
+  });
+
+  it('should convert single label to matcher param', () => {
+    expect(labelsToMatchersParam({ alertname: 'cpu' })).toBe('{alertname="cpu"}');
+  });
+
+  it('should convert multiple labels to matcher param', () => {
+    expect(labelsToMatchersParam({ alertname: 'cpu', env: 'prod' })).toBe('{alertname="cpu",env="prod"}');
+  });
+
+  it('should escape special characters in values', () => {
+    expect(labelsToMatchersParam({ alertname: 'cpu"alert' })).toBe('{alertname="cpu\\"alert"}');
+  });
+
+  it('should handle labels with special characters', () => {
+    expect(labelsToMatchersParam({ 'job-name': 'my\\job' })).toBe('{job-name="my\\\\job"}');
+  });
+});
+
+describe('isValidRE2Regex', () => {
+  it('accepts valid regex patterns', () => {
+    expect(isValidRE2Regex('foo.*bar')).toBe(true);
+    expect(isValidRE2Regex('frontend|backend')).toBe(true);
+    expect(isValidRE2Regex('[a-z]+')).toBe(true);
+    expect(isValidRE2Regex('')).toBe(true);
+  });
+
+  it('rejects invalid regex patterns', () => {
+    expect(isValidRE2Regex('[')).toBe(false);
+    expect(isValidRE2Regex('(unclosed')).toBe(false);
+    expect(isValidRE2Regex('*invalid')).toBe(false);
+  });
+
+  it('accepts RE2 inline flag groups that would throw in plain JS', () => {
+    expect(isValidRE2Regex('(?i)foo')).toBe(true);
+    expect(isValidRE2Regex('(?s)foo.bar')).toBe(true);
+    expect(isValidRE2Regex('(?im)foo')).toBe(true);
+    expect(isValidRE2Regex('(?-i)foo')).toBe(true);
+    expect(isValidRE2Regex('(?i)(?m)foo')).toBe(true);
   });
 });

@@ -16,246 +16,379 @@ labels:
     - oss
     - cloud
 title: 'Playlist HTTP API '
+weight: 100
 ---
 
 # Playlist API
 
-## Search Playlist
+{{< admonition type="note" >}}
+Available in Grafana 12.4 and later.
 
-`GET /api/playlists`
+This API complies with the new Grafana API structure. To learn more refer to documentation about the [API structure in Grafana](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/developer-resources/api-reference/http-api/apis/).
 
-Get all existing playlist for the current organization using pagination
+**This document may not contain the latest version of the API. For the most up-to-date list of available endpoints, refer to [playlist.grafana.app/v1](https://play.grafana.org/swagger?api=playlist.grafana.app-v1) in Swagger.**
 
-**Example Request**:
+{{< /admonition >}}
+
+## Requirements
+
+By default, users with the Viewer role can read playlists, and users with the Editor or Admin role can also create, update, and delete them. Users with the None role can also read playlists. If the `playlistsRBAC` feature toggle is turned on, access uses the `playlists:read` and `playlists:write` actions instead. For the related fixed roles, refer to [RBAC role definitions](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/administration/roles-and-permissions/access-control/rbac-fixed-basic-role-definitions/). For more information about the default access, refer to [Organization roles](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/administration/roles-and-permissions/#organization-roles).
+
+## Endpoints
+
+These are the available endpoints:
+
+**Base path:** `/apis/playlist.grafana.app/v1/namespaces/{namespace}/`
+
+Replace `{namespace}` with your namespace. To learn which namespace to use, refer to the [API overview](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/developer-resources/api-reference/http-api/apis/).
+
+| Method | Summary                                 | Path               |
+| ------ | --------------------------------------- | ------------------ |
+| GET    | [List Playlists](#list-playlists)       | `playlists`        |
+| GET    | [Get a Playlist](#get-a-playlist)       | `playlists/{name}` |
+| POST   | [Create a Playlist](#create-a-playlist) | `playlists`        |
+| PUT    | [Update a Playlist](#update-a-playlist) | `playlists/{name}` |
+| DELETE | [Delete a Playlist](#delete-a-playlist) | `playlists/{name}` |
+
+## List Playlists
+
+`GET /apis/playlist.grafana.app/v1/namespaces/{namespace}/playlists`
+
+Lists all playlists in the specified namespace.
+
+**Path parameters**:
+
+- `{namespace}`: To learn more about which namespace to use, refer to the [API overview](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/developer-resources/api-reference/http-api/apis/).
+
+### Example request
+
+The following example shows a request to list playlists:
 
 ```http
-GET /api/playlists HTTP/1.1
+GET /apis/playlist.grafana.app/v1/namespaces/default/playlists HTTP/1.1
 Accept: application/json
-Authorization: Bearer eyJrIjoiT0tTcG1pUlY2RnVKZTFVaDFsNFZXdE9ZWmNrMkZYbk
+Authorization: Bearer <SERVICE_ACCOUNT_TOKEN>
 ```
 
-Querystring Parameters:
+### Example response
 
-These parameters are used as querystring parameters.
-
-- **query** - Limit response to playlist having a name like this value.
-- **limit** - Limit response to _X_ number of playlist.
-
-**Example Response**:
+The following example shows the response:
 
 ```http
 HTTP/1.1 200
 Content-Type: application/json
-[
-  {
-    "uid": "1",
-    "name": "my playlist",
-    "interval": "5m"
-  }
-]
-```
 
-## Get one playlist
-
-`GET /api/playlists/:uid`
-
-**Example Request**:
-
-```http
-GET /api/playlists/1 HTTP/1.1
-Accept: application/json
-Authorization: Bearer eyJrIjoiT0tTcG1pUlY2RnVKZTFVaDFsNFZXdE9ZWmNrMkZYbk
-```
-
-**Example Response**:
-
-```http
-HTTP/1.1 200
-Content-Type: application/json
 {
-  "uid" : "1",
-  "name": "my playlist",
-  "interval": "5m",
+  "kind": "PlaylistList",
+  "apiVersion": "playlist.grafana.app/v1",
+  "metadata": {},
   "items": [
     {
-      "id": 1,
-      "playlistUid": "1",
-      "type": "dashboard_by_uid",
-      "value": "3",
-      "order": 1,
-      "title":"my third dashboard"
-    },
-    {
-      "id": 2,
-      "playlistUid": "1",
-      "type": "dashboard_by_tag",
-      "value": "myTag",
-      "order": 2,
-      "title":"my other dashboard"
+      "kind": "Playlist",
+      "apiVersion": "playlist.grafana.app/v1",
+      "metadata": {
+        "name": "my-playlist-uid",
+        "namespace": "default",
+        "resourceVersion": "1234567890",
+        "creationTimestamp": "2024-01-15T10:30:00Z"
+      },
+      "spec": {
+        "title": "My Playlist",
+        "interval": "5m",
+        "items": [
+          {
+            "type": "dashboard_by_uid",
+            "value": "dashboard-uid-1"
+          },
+          {
+            "type": "dashboard_by_tag",
+            "value": "important"
+          }
+        ]
+      }
     }
   ]
 }
 ```
 
-## Get Playlist items
+## Get a Playlist
 
-`GET /api/playlists/:uid/items`
+`GET /apis/playlist.grafana.app/v1/namespaces/{namespace}/playlists/{name}`
 
-**Example Request**:
+Retrieves a specific playlist by name.
+
+**Path parameters**:
+
+- `{namespace}`: To learn more about which namespace to use, refer to the [API overview](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/developer-resources/api-reference/http-api/apis/).
+- `{name}`: The UID of the playlist.
+
+### Example request
+
+The following example shows a request to get a playlist:
 
 ```http
-GET /api/playlists/1/items HTTP/1.1
+GET /apis/playlist.grafana.app/v1/namespaces/default/playlists/my-playlist-uid HTTP/1.1
 Accept: application/json
-Authorization: Bearer eyJrIjoiT0tTcG1pUlY2RnVKZTFVaDFsNFZXdE9ZWmNrMkZYbk
+Authorization: Bearer <SERVICE_ACCOUNT_TOKEN>
 ```
 
-**Example Response**:
+### Example response
+
+The following example shows the response:
 
 ```http
 HTTP/1.1 200
 Content-Type: application/json
-[
-  {
-    "id": 1,
-    "playlistUid": "1",
-    "type": "dashboard_by_uid",
-    "value": "3",
-    "order": 1,
-    "title":"my third dashboard"
+
+{
+  "kind": "Playlist",
+  "apiVersion": "playlist.grafana.app/v1",
+  "metadata": {
+    "name": "my-playlist-uid",
+    "namespace": "default",
+    "resourceVersion": "1234567890",
+    "creationTimestamp": "2024-01-15T10:30:00Z"
   },
-  {
-    "id": 2,
-    "playlistUid": "1",
-    "type": "dashboard_by_tag",
-    "value": "myTag",
-    "order": 2,
-    "title":"my other dashboard"
-  }
-]
-```
-
-## Create a playlist
-
-`POST /api/playlists/`
-
-**Example Request**:
-
-```http
-PUT /api/playlists/1 HTTP/1.1
-Accept: application/json
-Content-Type: application/json
-Authorization: Bearer eyJrIjoiT0tTcG1pUlY2RnVKZTFVaDFsNFZXdE9ZWmNrMkZYbk
-  {
-    "name": "my playlist",
+  "spec": {
+    "title": "My Playlist",
     "interval": "5m",
     "items": [
       {
         "type": "dashboard_by_uid",
-        "value": "3",
-        "order": 1,
-        "title":"my third dashboard"
+        "value": "dashboard-uid-1"
       },
       {
         "type": "dashboard_by_tag",
-        "value": "myTag",
-        "order": 2,
-        "title":"my other dashboard"
+        "value": "important"
       }
     ]
   }
-```
-
-**Example Response**:
-
-```http
-HTTP/1.1 200
-Content-Type: application/json
-  {
-    "uid": "1",
-    "name": "my playlist",
-    "interval": "5m"
-  }
-```
-
-## Update a playlist
-
-`PUT /api/playlists/:uid`
-
-**Example Request**:
-
-```http
-PUT /api/playlists/1 HTTP/1.1
-Accept: application/json
-Content-Type: application/json
-Authorization: Bearer eyJrIjoiT0tTcG1pUlY2RnVKZTFVaDFsNFZXdE9ZWmNrMkZYbk
-  {
-    "name": "my playlist",
-    "interval": "5m",
-    "items": [
-      {
-        "playlistUid": "1",
-        "type": "dashboard_by_uid",
-        "value": "3",
-        "order": 1,
-        "title":"my third dashboard"
-      },
-      {
-        "playlistUid": "1",
-        "type": "dashboard_by_tag",
-        "value": "myTag",
-        "order": 2,
-        "title":"my other dashboard"
-      }
-    ]
-  }
-```
-
-**Example Response**:
-
-```http
-HTTP/1.1 200
-Content-Type: application/json
-{
-  "uid" : "1",
-  "name": "my playlist",
-  "interval": "5m",
-  "items": [
-    {
-      "id": 1,
-      "playlistUid": "1",
-      "type": "dashboard_by_uid",
-      "value": "3",
-      "order": 1,
-      "title":"my third dashboard"
-    },
-    {
-      "id": 2,
-      "playlistUid": "1",
-      "type": "dashboard_by_tag",
-      "value": "myTag",
-      "order": 2,
-      "title":"my other dashboard"
-    }
-  ]
 }
 ```
 
-## Delete a playlist
+## Create a Playlist
 
-`DELETE /api/playlists/:uid`
+`POST /apis/playlist.grafana.app/v1/namespaces/{namespace}/playlists`
 
-**Example Request**:
+Creates a new playlist.
+
+**Path parameters**:
+
+- `{namespace}`: To learn more about which namespace to use, refer to the [API overview](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/developer-resources/api-reference/http-api/apis/).
+
+### Example request
+
+The following example shows a request to create a playlist:
 
 ```http
-DELETE /api/playlists/1 HTTP/1.1
+POST /apis/playlist.grafana.app/v1/namespaces/default/playlists HTTP/1.1
 Accept: application/json
-Authorization: Bearer eyJrIjoiT0tTcG1pUlY2RnVKZTFVaDFsNFZXdE9ZWmNrMkZYbk
+Content-Type: application/json
+Authorization: Bearer <SERVICE_ACCOUNT_TOKEN>
+
+{
+  "kind": "Playlist",
+  "apiVersion": "playlist.grafana.app/v1",
+  "metadata": {
+    "name": "my-new-playlist-uid"
+  },
+  "spec": {
+    "title": "My New Playlist",
+    "interval": "5m",
+    "items": [
+      {
+        "type": "dashboard_by_uid",
+        "value": "dashboard-uid-1"
+      },
+      {
+        "type": "dashboard_by_tag",
+        "value": "monitoring"
+      }
+    ]
+  }
+}
 ```
 
-**Example Response**:
+### Example response
+
+The following example shows the response:
 
 ```http
-HTTP/1.1 200
+HTTP/1.1 201 Created
 Content-Type: application/json
-{}
+
+{
+  "kind": "Playlist",
+  "apiVersion": "playlist.grafana.app/v1",
+  "metadata": {
+    "name": "my-new-playlist-uid",
+    "namespace": "default",
+    "resourceVersion": "1234567891",
+    "creationTimestamp": "2024-01-15T10:35:00Z"
+  },
+  "spec": {
+    "title": "My New Playlist",
+    "interval": "5m",
+    "items": [
+      {
+        "type": "dashboard_by_uid",
+        "value": "dashboard-uid-1"
+      },
+      {
+        "type": "dashboard_by_tag",
+        "value": "monitoring"
+      }
+    ]
+  }
+}
 ```
+
+## Update a Playlist
+
+`PUT /apis/playlist.grafana.app/v1/namespaces/{namespace}/playlists/{name}`
+
+Updates an existing playlist. Provide the entire playlist, including `metadata.resourceVersion` from the latest version you read.
+
+**Path parameters**:
+
+- `{namespace}`: To learn more about which namespace to use, refer to the [API overview](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/developer-resources/api-reference/http-api/apis/).
+- `{name}`: The UID of the playlist.
+
+### Example request
+
+The following example shows a request to update a playlist:
+
+```http
+PUT /apis/playlist.grafana.app/v1/namespaces/default/playlists/my-playlist-uid HTTP/1.1
+Accept: application/json
+Content-Type: application/json
+Authorization: Bearer <SERVICE_ACCOUNT_TOKEN>
+
+{
+  "kind": "Playlist",
+  "apiVersion": "playlist.grafana.app/v1",
+  "metadata": {
+    "name": "my-playlist-uid",
+    "namespace": "default",
+    "resourceVersion": "1234567890"
+  },
+  "spec": {
+    "title": "My Updated Playlist",
+    "interval": "10m",
+    "items": [
+      {
+        "type": "dashboard_by_uid",
+        "value": "dashboard-uid-1"
+      },
+      {
+        "type": "dashboard_by_uid",
+        "value": "dashboard-uid-2"
+      },
+      {
+        "type": "dashboard_by_tag",
+        "value": "updated-tag"
+      }
+    ]
+  }
+}
+```
+
+### Example response
+
+The following example shows the response:
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{
+  "kind": "Playlist",
+  "apiVersion": "playlist.grafana.app/v1",
+  "metadata": {
+    "name": "my-playlist-uid",
+    "namespace": "default",
+    "resourceVersion": "1234567892",
+    "creationTimestamp": "2024-01-15T10:30:00Z"
+  },
+  "spec": {
+    "title": "My Updated Playlist",
+    "interval": "10m",
+    "items": [
+      {
+        "type": "dashboard_by_uid",
+        "value": "dashboard-uid-1"
+      },
+      {
+        "type": "dashboard_by_uid",
+        "value": "dashboard-uid-2"
+      },
+      {
+        "type": "dashboard_by_tag",
+        "value": "updated-tag"
+      }
+    ]
+  }
+}
+```
+
+## Delete a Playlist
+
+`DELETE /apis/playlist.grafana.app/v1/namespaces/{namespace}/playlists/{name}`
+
+Deletes a playlist.
+
+**Path parameters**:
+
+- `{namespace}`: To learn more about which namespace to use, refer to the [API overview](https://grafana.com/docs/grafana/<GRAFANA_VERSION>/developer-resources/api-reference/http-api/apis/).
+- `{name}`: The UID of the playlist.
+
+### Example request
+
+The following example shows a request to delete a playlist:
+
+```http
+DELETE /apis/playlist.grafana.app/v1/namespaces/default/playlists/my-playlist-uid HTTP/1.1
+Accept: application/json
+Authorization: Bearer <SERVICE_ACCOUNT_TOKEN>
+```
+
+### Example response
+
+The following example shows the response:
+
+```http
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{
+  "kind": "Status",
+  "apiVersion": "v1",
+  "metadata": {},
+  "status": "Success",
+  "code": 200
+}
+```
+
+## Playlist Item Types
+
+Playlist items support three types:
+
+- `dashboard_by_uid`: Include a specific dashboard by its UID
+- `dashboard_by_tag`: Include all dashboards with a specific tag
+- `dashboard_by_id`: (Deprecated) Include a dashboard by internal ID
+
+## Status codes
+
+The endpoints on this page return the following status codes:
+
+| Code  | Meaning                                                                      | Returned by                                                                                                 |
+| ----- | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `200` | OK.                                                                          | [List](#list-playlists), [Get](#get-a-playlist), [Update](#update-a-playlist), [Delete](#delete-a-playlist) |
+| `201` | Created.                                                                     | [Create](#create-a-playlist)                                                                                |
+| `400` | Bad request (invalid JSON).                                                  | [Create](#create-a-playlist), [Update](#update-a-playlist)                                                  |
+| `401` | Unauthorized.                                                                | All endpoints                                                                                               |
+| `403` | Access denied.                                                               | All endpoints                                                                                               |
+| `404` | Playlist not found.                                                          | [Get](#get-a-playlist), [Update](#update-a-playlist), [Delete](#delete-a-playlist)                          |
+| `409` | Conflict (a playlist with the same `metadata.name` already exists).          | [Create](#create-a-playlist)                                                                                |
+| `409` | Conflict (the playlist changed since you read it).                           | [Update](#update-a-playlist)                                                                                |
+| `422` | Invalid playlist, for example because `metadata.resourceVersion` is missing. | [Update](#update-a-playlist)                                                                                |

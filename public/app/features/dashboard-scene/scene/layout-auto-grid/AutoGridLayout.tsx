@@ -1,9 +1,16 @@
-import { createRef, CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
+import { createRef, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react';
 
-import { SceneLayout, SceneObjectBase, SceneObjectState, VizPanel, SceneGridItemLike } from '@grafana/scenes';
+import {
+  type SceneLayout,
+  SceneObjectBase,
+  type SceneObjectState,
+  type VizPanel,
+  type SceneGridItemLike,
+} from '@grafana/scenes';
 
 import { isRepeatCloneOrChildOf } from '../../utils/clone';
 import { getLayoutOrchestratorFor } from '../../utils/utils';
+import { AUTO_GRID_ITEM_DROP_TARGET_ATTR } from '../types/DashboardDropTarget';
 
 import { AutoGridItem } from './AutoGridItem';
 import { AutoGridLayoutRenderer } from './AutoGridLayoutRenderer';
@@ -11,6 +18,8 @@ import { DRAGGED_ITEM_HEIGHT, DRAGGED_ITEM_LEFT, DRAGGED_ITEM_TOP, DRAGGED_ITEM_
 
 export interface AutoGridLayoutState extends SceneObjectState, AutoGridLayoutOptions {
   children: AutoGridItem[];
+
+  draggedChildren?: AutoGridItem[];
 
   /**
    * True when the item should be rendered but not visible.
@@ -30,7 +39,7 @@ export interface AutoGridLayoutState extends SceneObjectState, AutoGridLayoutOpt
   draggingKey?: string;
 }
 
-export interface AutoGridLayoutOptions {
+interface AutoGridLayoutOptions {
   /**
    * Useful for setting a height on items without specifying how many rows there will be.
    * Defaults to 320px
@@ -65,7 +74,10 @@ export class AutoGridLayout extends SceneObjectBase<AutoGridLayoutState> impleme
     top: number;
     left: number;
   } | null = null;
+  /** Container's initial page position, used to compensate for layout shifts during drag */
+  private _initialContainerRect: { top: number; left: number } | null = null;
   private _lastDropTargetGridItemKey: string | null = null;
+  protected _renderBeforeActivation = true;
 
   public constructor(state: Partial<AutoGridLayoutState>) {
     super({
@@ -87,8 +99,6 @@ export class AutoGridLayout extends SceneObjectBase<AutoGridLayoutState> impleme
   private _activationHandler() {
     return () => {
       this._resetPanelPositionAndSize();
-      document.body.removeEventListener('pointermove', this._onDrag);
-      document.body.removeEventListener('pointerup', this._onDragEnd);
       document.body.classList.remove('dashboard-draggable-transparent-selection');
     };
   }
@@ -110,6 +120,10 @@ export class AutoGridLayout extends SceneObjectBase<AutoGridLayoutState> impleme
   }
 
   public getDragHooks() {
+    if (!this.isDraggable()) {
+      return {};
+    }
+
     return {
       onDragStart: (evt: ReactPointerEvent, panel: VizPanel) => {
         const gridItem = panel.parent;
@@ -150,16 +164,23 @@ export class AutoGridLayout extends SceneObjectBase<AutoGridLayoutState> impleme
 
     const { top, left, width, height } = this._draggedGridItem.getBoundingBox();
     this._initialGridItemPosition = { pageX: evt.pageX, pageY: evt.pageY, top, left: left };
+
+    // Capture container's initial page position to compensate for layout shifts
+    // (e.g., when a grid above expands due to placeholder insertion)
+    const containerRect = this.containerRef.current?.getBoundingClientRect();
+    this._initialContainerRect = containerRect ? { top: containerRect.top, left: containerRect.left } : null;
+
     this._updatePanelSize(width, height);
     this._updatePanelPosition(top, left);
 
     this.setState({ draggingKey: this._draggedGridItem.state.key });
 
-    document.body.addEventListener('pointermove', this._onDrag);
-    document.body.addEventListener('pointerup', this._onDragEnd);
     document.body.classList.add('dashboard-draggable-transparent-selection');
 
-    getLayoutOrchestratorFor(this)?.startDraggingSync(evt, this._draggedGridItem);
+    getLayoutOrchestratorFor(this)?.startDraggingSync(evt, this._draggedGridItem, {
+      onDrag: this._onDrag,
+      onDragEnd: this._onDragEnd,
+    });
   }
 
   // Stop inside dragging
@@ -168,36 +189,50 @@ export class AutoGridLayout extends SceneObjectBase<AutoGridLayoutState> impleme
 
     this._draggedGridItem = null;
     this._initialGridItemPosition = null;
+    this._initialContainerRect = null;
     this._lastDropTargetGridItemKey = null;
-    this._resetPanelPositionAndSize();
 
+    this._resetPanelPositionAndSize();
     this.setState({ draggingKey: undefined });
 
-    document.body.removeEventListener('pointermove', this._onDrag);
-    document.body.removeEventListener('pointerup', this._onDragEnd);
     document.body.classList.remove('dashboard-draggable-transparent-selection');
+
+    if (this.state.draggedChildren) {
+      this.setState({ draggedChildren: undefined });
+    }
   }
 
   // Handle inside drag moves
   private _onDrag(evt: PointerEvent) {
-    if (!this._draggedGridItem || !this._initialGridItemPosition) {
+    if (!this.isDraggable() || !this._draggedGridItem || !this._initialGridItemPosition) {
       this._onDragEnd();
       return;
     }
 
+    // Calculate how much the container has shifted since drag started
+    // This can happen when a grid above expands (e.g., placeholder causes row wrap)
+    let containerShiftY = 0;
+    let containerShiftX = 0;
+    if (this._initialContainerRect && this.containerRef.current) {
+      const currentRect = this.containerRef.current.getBoundingClientRect();
+      containerShiftY = currentRect.top - this._initialContainerRect.top;
+      containerShiftX = currentRect.left - this._initialContainerRect.left;
+    }
+
+    // Adjust position to compensate for container movement
     this._updatePanelPosition(
-      this._initialGridItemPosition.top + (evt.pageY - this._initialGridItemPosition.pageY),
-      this._initialGridItemPosition.left + (evt.pageX - this._initialGridItemPosition.pageX)
+      this._initialGridItemPosition.top + (evt.pageY - this._initialGridItemPosition.pageY) - containerShiftY,
+      this._initialGridItemPosition.left + (evt.pageX - this._initialGridItemPosition.pageX) - containerShiftX
     );
 
     const dropTargetGridItemKey = document
       .elementsFromPoint(evt.clientX, evt.clientY)
       ?.find((element) => {
-        const key = element.getAttribute('data-auto-grid-item-drop-target');
+        const key = element.getAttribute(AUTO_GRID_ITEM_DROP_TARGET_ATTR);
 
         return !!key && key !== this._draggedGridItem!.state.key;
       })
-      ?.getAttribute('data-auto-grid-item-drop-target');
+      ?.getAttribute(AUTO_GRID_ITEM_DROP_TARGET_ATTR);
 
     if (dropTargetGridItemKey && dropTargetGridItemKey !== this._lastDropTargetGridItemKey) {
       this._onDragOverItem(dropTargetGridItemKey);
@@ -206,7 +241,7 @@ export class AutoGridLayout extends SceneObjectBase<AutoGridLayoutState> impleme
 
   // Handle dragging an item from the same grid over another item from the same grid
   private _onDragOverItem(key: string) {
-    const children = [...this.state.children];
+    const children = [...(this.state.draggedChildren ?? this.state.children)];
     const draggedIdx = children.findIndex((child) => child === this._draggedGridItem);
     const draggedOverIdx = children.findIndex((child) => child.state.key === key);
 
@@ -219,7 +254,7 @@ export class AutoGridLayout extends SceneObjectBase<AutoGridLayoutState> impleme
     children.splice(draggedOverIdx, 0, this._draggedGridItem!);
     this._lastDropTargetGridItemKey = this._draggedGridItem!.state.key!;
 
-    this.setState({ children });
+    this.setState({ draggedChildren: children });
   }
 
   private _updatePanelPosition(top: number, left: number) {

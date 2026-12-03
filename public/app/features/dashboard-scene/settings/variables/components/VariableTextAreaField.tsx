@@ -1,10 +1,10 @@
 import { css } from '@emotion/css';
 import { useId } from '@react-aria/utils';
-import { FormEvent, PropsWithChildren, ReactElement } from 'react';
-import * as React from 'react';
+import { type FormEvent, type PropsWithChildren, type ReactElement, type ReactNode } from 'react';
 
-import { GrafanaTheme2 } from '@grafana/data';
+import { type GrafanaTheme2 } from '@grafana/data';
 import { Field, TextArea, useStyles2 } from '@grafana/ui';
+import { useOptionsPaneReadOnly } from 'app/features/dashboard/components/PanelEditor/OptionsPaneReadOnlyContext';
 
 interface VariableTextAreaFieldProps {
   name: string;
@@ -17,7 +17,8 @@ interface VariableTextAreaFieldProps {
   required?: boolean;
   testId?: string;
   onBlur?: (event: FormEvent<HTMLTextAreaElement>) => void;
-  description?: React.ReactNode;
+  description?: ReactNode;
+  noMargin?: boolean;
 }
 
 export function VariableTextAreaField({
@@ -31,13 +32,21 @@ export function VariableTextAreaField({
   ariaLabel,
   required,
   width,
+  noMargin,
   testId,
 }: PropsWithChildren<VariableTextAreaFieldProps>): ReactElement {
   const styles = useStyles2(getStyles);
   const id = useId();
+  const readOnly = useOptionsPaneReadOnly();
 
   return (
-    <Field label={name} description={description} htmlFor={id}>
+    <Field
+      label={name}
+      description={description}
+      htmlFor={id}
+      noMargin={noMargin}
+      disabled={readOnly ? true : undefined}
+    >
       <TextArea
         id={id}
         rows={2}

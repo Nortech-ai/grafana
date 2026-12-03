@@ -1,26 +1,37 @@
 import { css } from '@emotion/css';
-import { CSSProperties, FC } from 'react';
+import { type CSSProperties, type FC } from 'react';
 
 import {
-  StandardEditorProps,
+  type StandardEditorProps,
   FieldColorModeId,
-  SelectableValue,
-  FieldColor,
+  type SelectableValue,
+  type FieldColor,
   fieldColorModeRegistry,
-  FieldColorMode,
-  GrafanaTheme2,
-  FieldColorConfigSettings,
-  FieldColorSeriesByMode,
+  type FieldColorMode,
+  type GrafanaTheme2,
+  type FieldColorConfigSettings,
+  type FieldColorSeriesByMode,
   getFieldColorMode,
 } from '@grafana/data';
 import { t } from '@grafana/i18n';
-import { useStyles2, useTheme2, Field, RadioButtonGroup, Select } from '@grafana/ui';
+import {
+  useFlagDatavizExperimentalColorSchemes,
+  useFlagEnableColorblindSafePanelOptions,
+  useFlagPieChartGradientColorScheme,
+} from '@grafana/runtime/internal';
+import { useStyles2, useTheme2, Field, RadioButtonGroup, Select, Stack } from '@grafana/ui';
 
 import { ColorValueEditor } from './color';
+
+const GRADIENT_DEFAULT_FROM = '#73BF69';
+const GRADIENT_DEFAULT_TO = '#F2495C';
 
 type Props = StandardEditorProps<FieldColor | undefined, FieldColorConfigSettings>;
 
 export const FieldColorEditor = ({ value, onChange, item, id }: Props) => {
+  const colorblindSafePanelOptions = useFlagEnableColorblindSafePanelOptions();
+  const pieChartGradientColorScheme = useFlagPieChartGradientColorScheme();
+  const experimentalColorSchemesEnabled = useFlagDatavizExperimentalColorSchemes();
   const theme = useTheme2();
   const styles = useStyles2(getStyles);
 
@@ -29,7 +40,19 @@ export const FieldColorEditor = ({ value, onChange, item, id }: Props) => {
     ? fieldColorModeRegistry.list()
     : fieldColorModeRegistry.list().filter((m) => !m.isByValue);
 
-  const filteredOptions = availableOptions.filter((option) => !option.excludeFromPicker);
+  const experimentalColorSchemeModes: string[] = [
+    FieldColorModeId.PaletteCategoricalNext,
+    FieldColorModeId.PaletteCategoricalNext2,
+    FieldColorModeId.PaletteCategoricalNext3,
+  ];
+
+  const filteredOptions = availableOptions.filter(
+    (option) =>
+      !option.excludeFromPicker &&
+      (option.id !== FieldColorModeId.PaletteColorblind || colorblindSafePanelOptions) &&
+      (!experimentalColorSchemeModes.includes(option.id) || experimentalColorSchemesEnabled) &&
+      (option.id !== FieldColorModeId.Gradient || (item.settings?.gradientSupport && pieChartGradientColorScheme))
+  );
 
   const options: Array<SelectableValue<string>> = [];
   // collect any grouped options in this map
@@ -64,10 +87,13 @@ export const FieldColorEditor = ({ value, onChange, item, id }: Props) => {
   }
 
   const onModeChange = (newMode: SelectableValue<string>) => {
-    onChange({
-      ...value,
-      mode: newMode.value!,
-    });
+    const update: FieldColor = { ...value, mode: newMode.value! };
+    // Seed gradient defaults so the pickers are never empty when first selected.
+    if (newMode.value === FieldColorModeId.Gradient) {
+      update.fixedColor = value?.fixedColor ?? GRADIENT_DEFAULT_FROM;
+      update.gradientColorTo = value?.gradientColorTo ?? GRADIENT_DEFAULT_TO;
+    }
+    onChange(update);
   };
 
   const onColorChange = (color?: string) => {
@@ -75,6 +101,14 @@ export const FieldColorEditor = ({ value, onChange, item, id }: Props) => {
       ...value,
       mode,
       fixedColor: color,
+    });
+  };
+
+  const onGradientColorToChange = (color?: string) => {
+    onChange({
+      ...value,
+      mode,
+      gradientColorTo: color,
     });
   };
 
@@ -100,6 +134,25 @@ export const FieldColorEditor = ({ value, onChange, item, id }: Props) => {
           inputId={id}
         />
         <ColorValueEditor value={value?.fixedColor} onChange={onColorChange} />
+      </div>
+    );
+  }
+
+  if (mode === FieldColorModeId.Gradient) {
+    return (
+      <div className={styles.group}>
+        <Select
+          minMenuHeight={200}
+          options={options}
+          value={mode}
+          onChange={onModeChange}
+          className={styles.select}
+          inputId={id}
+        />
+        <Stack gap={0.5}>
+          <ColorValueEditor value={value?.fixedColor ?? GRADIENT_DEFAULT_FROM} onChange={onColorChange} />
+          <ColorValueEditor value={value?.gradientColorTo ?? GRADIENT_DEFAULT_TO} onChange={onGradientColorToChange} />
+        </Stack>
       </div>
     );
   }

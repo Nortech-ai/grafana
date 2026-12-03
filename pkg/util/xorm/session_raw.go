@@ -94,7 +94,7 @@ func value2Bytes(rawValue *reflect.Value) ([]byte, error) {
 func row2map(rows *core.Rows, fields []string) (resultsMap map[string][]byte, err error) {
 	result := make(map[string][]byte)
 	scanResultContainers := make([]any, len(fields))
-	for i := 0; i < len(fields); i++ {
+	for i := range fields {
 		var scanResultContainer any
 		scanResultContainers[i] = &scanResultContainer
 	}
@@ -220,4 +220,11 @@ func (session *Session) Exec(sqlOrArgs ...any) (sql.Result, error) {
 	}
 
 	return session.exec(sqlStr, args...)
+}
+
+// QueryRows executes a raw SQL query on the session's database connection (including
+// any active transaction). The SQL is processed through dialect filters. The caller
+// must close the returned rows.
+func (session *Session) QueryRows(sqlStr string, args ...any) (*core.Rows, error) {
+	return session.queryRows(sqlStr, args...)
 }

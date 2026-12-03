@@ -185,19 +185,29 @@ func (st ProtoInstanceDBStore) FullSync(ctx context.Context, instances []models.
 }
 
 func alertInstanceModelToProto(modelInstance models.AlertInstance) *pb.AlertInstance {
+	var lastResult *pb.LastResult
+	if len(modelInstance.LastResult.Values) > 0 || modelInstance.LastResult.Condition != "" {
+		lastResult = &pb.LastResult{
+			Values:    modelInstance.LastResult.Values,
+			Condition: modelInstance.LastResult.Condition,
+		}
+	}
 	return &pb.AlertInstance{
-		Labels:            modelInstance.Labels,
-		LabelsHash:        modelInstance.LabelsHash,
-		Annotations:       modelInstance.Annotations,
-		CurrentState:      string(modelInstance.CurrentState),
-		CurrentStateSince: timestamppb.New(modelInstance.CurrentStateSince),
-		CurrentStateEnd:   timestamppb.New(modelInstance.CurrentStateEnd),
-		CurrentReason:     modelInstance.CurrentReason,
-		LastEvalTime:      timestamppb.New(modelInstance.LastEvalTime),
-		LastSentAt:        nullableTimeToTimestamp(modelInstance.LastSentAt),
-		FiredAt:           nullableTimeToTimestamp(modelInstance.FiredAt),
-		ResolvedAt:        nullableTimeToTimestamp(modelInstance.ResolvedAt),
-		ResultFingerprint: modelInstance.ResultFingerprint,
+		Labels:               modelInstance.Labels,
+		LabelsHash:           modelInstance.LabelsHash,
+		Annotations:          modelInstance.Annotations,
+		CurrentState:         string(modelInstance.CurrentState),
+		CurrentStateSince:    timestamppb.New(modelInstance.CurrentStateSince),
+		CurrentStateEnd:      timestamppb.New(modelInstance.CurrentStateEnd),
+		CurrentReason:        modelInstance.CurrentReason,
+		LastEvalTime:         timestamppb.New(modelInstance.LastEvalTime),
+		LastSentAt:           nullableTimeToTimestamp(modelInstance.LastSentAt),
+		FiredAt:              nullableTimeToTimestamp(modelInstance.FiredAt),
+		ResolvedAt:           nullableTimeToTimestamp(modelInstance.ResolvedAt),
+		ResultFingerprint:    modelInstance.ResultFingerprint,
+		EvaluationDurationNs: int64(modelInstance.EvaluationDuration),
+		LastError:            truncate(modelInstance.LastError, maxLastErrorLength),
+		LastResult:           lastResult,
 	}
 }
 
@@ -249,23 +259,34 @@ func alertInstanceProtoToModel(ruleUID string, ruleOrgID int64, protoInstance *p
 		return nil
 	}
 
+	var lastResult models.LastResult
+	if protoInstance.LastResult != nil {
+		lastResult = models.LastResult{
+			Values:    protoInstance.LastResult.Values,
+			Condition: protoInstance.LastResult.Condition,
+		}
+	}
+
 	return &models.AlertInstance{
 		AlertInstanceKey: models.AlertInstanceKey{
 			RuleOrgID:  ruleOrgID,
 			RuleUID:    ruleUID,
 			LabelsHash: protoInstance.LabelsHash,
 		},
-		Labels:            protoInstance.Labels,
-		Annotations:       protoInstance.Annotations,
-		CurrentState:      models.InstanceStateType(protoInstance.CurrentState),
-		CurrentStateSince: protoInstance.CurrentStateSince.AsTime(),
-		CurrentStateEnd:   protoInstance.CurrentStateEnd.AsTime(),
-		CurrentReason:     protoInstance.CurrentReason,
-		LastEvalTime:      protoInstance.LastEvalTime.AsTime(),
-		LastSentAt:        nullableTimestampToTime(protoInstance.LastSentAt),
-		FiredAt:           nullableTimestampToTime(protoInstance.FiredAt),
-		ResolvedAt:        nullableTimestampToTime(protoInstance.ResolvedAt),
-		ResultFingerprint: protoInstance.ResultFingerprint,
+		Labels:             protoInstance.Labels,
+		Annotations:        protoInstance.Annotations,
+		CurrentState:       models.InstanceStateType(protoInstance.CurrentState),
+		CurrentStateSince:  protoInstance.CurrentStateSince.AsTime(),
+		CurrentStateEnd:    protoInstance.CurrentStateEnd.AsTime(),
+		CurrentReason:      protoInstance.CurrentReason,
+		LastEvalTime:       protoInstance.LastEvalTime.AsTime(),
+		LastSentAt:         nullableTimestampToTime(protoInstance.LastSentAt),
+		FiredAt:            nullableTimestampToTime(protoInstance.FiredAt),
+		ResolvedAt:         nullableTimestampToTime(protoInstance.ResolvedAt),
+		ResultFingerprint:  protoInstance.ResultFingerprint,
+		EvaluationDuration: time.Duration(protoInstance.EvaluationDurationNs),
+		LastError:          protoInstance.LastError,
+		LastResult:         lastResult,
 	}
 }
 
@@ -303,4 +324,16 @@ func nullableTimestampToTime(ts *timestamppb.Timestamp) *time.Time {
 	}
 	t := ts.AsTime()
 	return &t
+}
+
+const maxLastErrorLength = 1000
+
+func truncate(s string, maxLen int) string {
+	runes := []rune(s)
+	if len(runes) <= maxLen {
+		return s
+	}
+	const suffix = "... (truncated)"
+	suffixRunes := []rune(suffix)
+	return string(runes[:maxLen-len(suffixRunes)]) + suffix
 }

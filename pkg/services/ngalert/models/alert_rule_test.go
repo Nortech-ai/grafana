@@ -1,10 +1,13 @@
 package models
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/rand"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -16,12 +19,46 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v3"
-	"golang.org/x/exp/maps"
 
 	"github.com/grafana/grafana/pkg/setting"
 	"github.com/grafana/grafana/pkg/util"
 	"github.com/grafana/grafana/pkg/util/cmputil"
 )
+
+func TestGroupCursorEncodeDecode(t *testing.T) {
+	t.Run("encodes and decodes fullpath cursor", func(t *testing.T) {
+		in := GroupCursor{
+			FolderFullpath: "parent/child",
+			NamespaceUID:   "namespace-1",
+			RuleGroup:      "group-a",
+		}
+
+		token := EncodeGroupCursor(in)
+		out, err := DecodeGroupCursor(token)
+		require.NoError(t, err)
+		require.Equal(t, in, out)
+	})
+
+	t.Run("decodes legacy cursor format without fullpath", func(t *testing.T) {
+		legacy := struct {
+			NamespaceUID string `json:"n"`
+			RuleGroup    string `json:"g"`
+		}{
+			NamespaceUID: "namespace-legacy",
+			RuleGroup:    "group-legacy",
+		}
+
+		payload, err := json.Marshal(legacy)
+		require.NoError(t, err)
+		token := base64.URLEncoding.EncodeToString(payload)
+
+		decoded, err := DecodeGroupCursor(token)
+		require.NoError(t, err)
+		require.Equal(t, "", decoded.FolderFullpath)
+		require.Equal(t, legacy.NamespaceUID, decoded.NamespaceUID)
+		require.Equal(t, legacy.RuleGroup, decoded.RuleGroup)
+	})
+}
 
 func TestSortAlertRulesByGroupKeyAndIndex(t *testing.T) {
 	tc := []struct {
@@ -277,7 +314,7 @@ func TestPatchPartialAlertRule(t *testing.T) {
 		for _, testCase := range testCases {
 			t.Run(testCase.name, func(t *testing.T) {
 				var existing *AlertRuleWithOptionals
-				for i := 0; i < 10; i++ {
+				for range 10 {
 					rule := gen.Generate()
 					existing = &AlertRuleWithOptionals{AlertRule: rule}
 					cloned := *existing
@@ -760,8 +797,9 @@ func TestDiff(t *testing.T) {
 	t.Run("should detect changes in NotificationSettings", func(t *testing.T) {
 		rule1 := RuleGen.GenerateRef()
 
-		baseSettings := NotificationSettingsGen(NSMuts.WithGroupBy("test1", "test2"))()
-		rule1.NotificationSettings = []NotificationSettings{baseSettings}
+		baseNotificationSettings := NotificationSettingsGen(NSMuts.WithGroupBy("test1", "test2"))()
+		baseSettings := baseNotificationSettings.ContactPointRouting
+		rule1.NotificationSettings = &baseNotificationSettings
 
 		addTime := func(d *model.Duration, duration time.Duration) *time.Duration {
 			dur := time.Duration(*d)
@@ -776,10 +814,10 @@ func TestDiff(t *testing.T) {
 		}{
 			{
 				name:                 "should detect changes in Receiver",
-				notificationSettings: CopyNotificationSettings(baseSettings, NSMuts.WithReceiver(baseSettings.Receiver+"-modified")),
+				notificationSettings: CopyNotificationSettings(baseNotificationSettings, NSMuts.WithReceiver(baseSettings.Receiver+"-modified")),
 				diffs: []cmputil.Diff{
 					{
-						Path:  "NotificationSettings[0].Receiver",
+						Path:  "NotificationSettings.ContactPointRouting.Receiver",
 						Left:  reflect.ValueOf(baseSettings.Receiver),
 						Right: reflect.ValueOf(baseSettings.Receiver + "-modified"),
 					},
@@ -787,10 +825,10 @@ func TestDiff(t *testing.T) {
 			},
 			{
 				name:                 "should detect changes in GroupWait",
-				notificationSettings: CopyNotificationSettings(baseSettings, NSMuts.WithGroupWait(addTime(baseSettings.GroupWait, 1*time.Second))),
+				notificationSettings: CopyNotificationSettings(baseNotificationSettings, NSMuts.WithGroupWait(addTime(baseSettings.GroupWait, 1*time.Second))),
 				diffs: []cmputil.Diff{
 					{
-						Path:  "NotificationSettings[0].GroupWait",
+						Path:  "NotificationSettings.ContactPointRouting.GroupWait",
 						Left:  reflect.ValueOf(*baseSettings.GroupWait),
 						Right: reflect.ValueOf(model.Duration(*addTime(baseSettings.GroupWait, 1*time.Second))),
 					},
@@ -798,10 +836,10 @@ func TestDiff(t *testing.T) {
 			},
 			{
 				name:                 "should detect changes in GroupInterval",
-				notificationSettings: CopyNotificationSettings(baseSettings, NSMuts.WithGroupInterval(addTime(baseSettings.GroupInterval, 1*time.Second))),
+				notificationSettings: CopyNotificationSettings(baseNotificationSettings, NSMuts.WithGroupInterval(addTime(baseSettings.GroupInterval, 1*time.Second))),
 				diffs: []cmputil.Diff{
 					{
-						Path:  "NotificationSettings[0].GroupInterval",
+						Path:  "NotificationSettings.ContactPointRouting.GroupInterval",
 						Left:  reflect.ValueOf(*baseSettings.GroupInterval),
 						Right: reflect.ValueOf(model.Duration(*addTime(baseSettings.GroupInterval, 1*time.Second))),
 					},
@@ -809,10 +847,10 @@ func TestDiff(t *testing.T) {
 			},
 			{
 				name:                 "should detect changes in RepeatInterval",
-				notificationSettings: CopyNotificationSettings(baseSettings, NSMuts.WithRepeatInterval(addTime(baseSettings.RepeatInterval, 1*time.Second))),
+				notificationSettings: CopyNotificationSettings(baseNotificationSettings, NSMuts.WithRepeatInterval(addTime(baseSettings.RepeatInterval, 1*time.Second))),
 				diffs: []cmputil.Diff{
 					{
-						Path:  "NotificationSettings[0].RepeatInterval",
+						Path:  "NotificationSettings.ContactPointRouting.RepeatInterval",
 						Left:  reflect.ValueOf(*baseSettings.RepeatInterval),
 						Right: reflect.ValueOf(model.Duration(*addTime(baseSettings.RepeatInterval, 1*time.Second))),
 					},
@@ -820,15 +858,15 @@ func TestDiff(t *testing.T) {
 			},
 			{
 				name:                 "should detect changes in GroupBy",
-				notificationSettings: CopyNotificationSettings(baseSettings, NSMuts.WithGroupBy(baseSettings.GroupBy[0]+"-modified", baseSettings.GroupBy[1]+"-modified")),
+				notificationSettings: CopyNotificationSettings(baseNotificationSettings, NSMuts.WithGroupBy(baseSettings.GroupBy[0]+"-modified", baseSettings.GroupBy[1]+"-modified")),
 				diffs: []cmputil.Diff{
 					{
-						Path:  "NotificationSettings[0].GroupBy[0]",
+						Path:  "NotificationSettings.ContactPointRouting.GroupBy[0]",
 						Left:  reflect.ValueOf(baseSettings.GroupBy[0]),
 						Right: reflect.ValueOf(baseSettings.GroupBy[0] + "-modified"),
 					},
 					{
-						Path:  "NotificationSettings[0].GroupBy[1]",
+						Path:  "NotificationSettings.ContactPointRouting.GroupBy[1]",
 						Left:  reflect.ValueOf(baseSettings.GroupBy[1]),
 						Right: reflect.ValueOf(baseSettings.GroupBy[1] + "-modified"),
 					},
@@ -836,15 +874,15 @@ func TestDiff(t *testing.T) {
 			},
 			{
 				name:                 "should detect changes in MuteTimeIntervals",
-				notificationSettings: CopyNotificationSettings(baseSettings, NSMuts.WithMuteTimeIntervals(baseSettings.MuteTimeIntervals[0]+"-modified", baseSettings.MuteTimeIntervals[1]+"-modified")),
+				notificationSettings: CopyNotificationSettings(baseNotificationSettings, NSMuts.WithMuteTimeIntervals(baseSettings.MuteTimeIntervals[0]+"-modified", baseSettings.MuteTimeIntervals[1]+"-modified")),
 				diffs: []cmputil.Diff{
 					{
-						Path:  "NotificationSettings[0].MuteTimeIntervals[0]",
+						Path:  "NotificationSettings.ContactPointRouting.MuteTimeIntervals[0]",
 						Left:  reflect.ValueOf(baseSettings.MuteTimeIntervals[0]),
 						Right: reflect.ValueOf(baseSettings.MuteTimeIntervals[0] + "-modified"),
 					},
 					{
-						Path:  "NotificationSettings[0].MuteTimeIntervals[1]",
+						Path:  "NotificationSettings.ContactPointRouting.MuteTimeIntervals[1]",
 						Left:  reflect.ValueOf(baseSettings.MuteTimeIntervals[1]),
 						Right: reflect.ValueOf(baseSettings.MuteTimeIntervals[1] + "-modified"),
 					},
@@ -852,15 +890,15 @@ func TestDiff(t *testing.T) {
 			},
 			{
 				name:                 "should detect changes in ActiveTimeIntervals",
-				notificationSettings: CopyNotificationSettings(baseSettings, NSMuts.WithActiveTimeIntervals(baseSettings.ActiveTimeIntervals[0]+"-modified", baseSettings.ActiveTimeIntervals[1]+"-modified")),
+				notificationSettings: CopyNotificationSettings(baseNotificationSettings, NSMuts.WithActiveTimeIntervals(baseSettings.ActiveTimeIntervals[0]+"-modified", baseSettings.ActiveTimeIntervals[1]+"-modified")),
 				diffs: []cmputil.Diff{
 					{
-						Path:  "NotificationSettings[0].ActiveTimeIntervals[0]",
+						Path:  "NotificationSettings.ContactPointRouting.ActiveTimeIntervals[0]",
 						Left:  reflect.ValueOf(baseSettings.ActiveTimeIntervals[0]),
 						Right: reflect.ValueOf(baseSettings.ActiveTimeIntervals[0] + "-modified"),
 					},
 					{
-						Path:  "NotificationSettings[0].ActiveTimeIntervals[1]",
+						Path:  "NotificationSettings.ContactPointRouting.ActiveTimeIntervals[1]",
 						Left:  reflect.ValueOf(baseSettings.ActiveTimeIntervals[1]),
 						Right: reflect.ValueOf(baseSettings.ActiveTimeIntervals[1] + "-modified"),
 					},
@@ -871,7 +909,7 @@ func TestDiff(t *testing.T) {
 		for _, tt := range testCases {
 			t.Run(tt.name, func(t *testing.T) {
 				rule2 := CopyRule(rule1)
-				rule2.NotificationSettings = []NotificationSettings{tt.notificationSettings}
+				rule2.NotificationSettings = &tt.notificationSettings
 				diffs := rule1.Diff(rule2)
 
 				cOpt := []cmp.Option{
@@ -920,7 +958,7 @@ func TestDiff(t *testing.T) {
 
 func TestSortByGroupIndex(t *testing.T) {
 	ensureNotSorted := func(t *testing.T, rules []*AlertRule, less func(i, j int) bool) {
-		for i := 0; i < 5; i++ {
+		for range 5 {
 			rand.Shuffle(len(rules), func(i, j int) {
 				rules[i], rules[j] = rules[j], rules[i]
 			})
@@ -1014,7 +1052,7 @@ func TestAlertRuleGetMissingSeriesEvalsToResolve(t *testing.T) {
 
 func TestAlertRuleCopy(t *testing.T) {
 	t.Run("should return a copy of the rule", func(t *testing.T) {
-		for i := 0; i < 100; i++ {
+		for range 100 {
 			rule := RuleGen.GenerateRef()
 			copied := rule.Copy()
 			require.Empty(t, rule.Diff(copied))
@@ -1029,7 +1067,7 @@ func TestAlertRuleCopy(t *testing.T) {
 		require.NotSame(t, rule.Metadata.PrometheusStyleRule, copied.Metadata.PrometheusStyleRule)
 	})
 	t.Run("should return an exact copy of recording rule", func(t *testing.T) {
-		for i := 0; i < 100; i++ {
+		for range 100 {
 			rule := RuleGen.With(RuleGen.WithAllRecordingRules()).GenerateRef()
 			copied := rule.Copy()
 			require.Empty(t, rule.Diff(copied))
@@ -1040,28 +1078,30 @@ func TestAlertRuleCopy(t *testing.T) {
 // This test makes sure the default generator
 func TestGeneratorFillsAllFields(t *testing.T) {
 	ignoredFields := map[string]struct{}{
-		"ID":       {},
-		"IsPaused": {},
-		"Record":   {},
+		"ID":             {},
+		"IsPaused":       {},
+		"Record":         {},
+		"FolderFullpath": {},
+		"K8sStatus":      {},
 	}
 
-	tpe := reflect.TypeOf(AlertRule{})
+	tpe := reflect.TypeFor[AlertRule]()
 	fields := make(map[string]struct{}, tpe.NumField())
-	for i := 0; i < tpe.NumField(); i++ {
-		if _, ok := ignoredFields[tpe.Field(i).Name]; ok {
+	for field := range tpe.Fields() {
+		if _, ok := ignoredFields[field.Name]; ok {
 			continue
 		}
-		fields[tpe.Field(i).Name] = struct{}{}
+		fields[field.Name] = struct{}{}
 	}
 
-	for i := 0; i < 1000; i++ {
+	for range 1000 {
 		rule := RuleGen.Generate()
 		v := reflect.ValueOf(rule)
 
 		for j := 0; j < tpe.NumField(); j++ {
 			field := tpe.Field(j)
 			value := v.Field(j)
-			if !value.IsValid() || value.Kind() == reflect.Ptr && value.IsNil() || value.IsZero() {
+			if !value.IsValid() || value.Kind() == reflect.Pointer && value.IsNil() || value.IsZero() {
 				continue
 			}
 			delete(fields, field.Name)
@@ -1071,7 +1111,7 @@ func TestGeneratorFillsAllFields(t *testing.T) {
 		}
 	}
 
-	require.FailNow(t, "AlertRule generator does not populate fields", "skipped fields: %v", maps.Keys(fields))
+	require.FailNow(t, "AlertRule generator does not populate fields", "skipped fields: %v", slices.Collect(maps.Keys(fields)))
 }
 
 func TestGeneratorFillsAllRecordingRuleFields(t *testing.T) {
@@ -1085,25 +1125,27 @@ func TestGeneratorFillsAllRecordingRuleFields(t *testing.T) {
 		"MissingSeriesEvalsToResolve": {},
 		"For":                         {},
 		"NotificationSettings":        {},
+		"FolderFullpath":              {},
+		"K8sStatus":                   {},
 	}
 
-	tpe := reflect.TypeOf(AlertRule{})
+	tpe := reflect.TypeFor[AlertRule]()
 	fields := make(map[string]struct{}, tpe.NumField())
-	for i := 0; i < tpe.NumField(); i++ {
-		if _, ok := ignoredFields[tpe.Field(i).Name]; ok {
+	for field := range tpe.Fields() {
+		if _, ok := ignoredFields[field.Name]; ok {
 			continue
 		}
-		fields[tpe.Field(i).Name] = struct{}{}
+		fields[field.Name] = struct{}{}
 	}
 
-	for i := 0; i < 1000; i++ {
+	for range 1000 {
 		rule := RuleGen.With(RuleGen.WithAllRecordingRules()).Generate()
 		v := reflect.ValueOf(rule)
 
 		for j := 0; j < tpe.NumField(); j++ {
 			field := tpe.Field(j)
 			value := v.Field(j)
-			if !value.IsValid() || value.Kind() == reflect.Ptr && value.IsNil() || value.IsZero() {
+			if !value.IsValid() || value.Kind() == reflect.Pointer && value.IsNil() || value.IsZero() {
 				continue
 			}
 			delete(fields, field.Name)
@@ -1113,7 +1155,7 @@ func TestGeneratorFillsAllRecordingRuleFields(t *testing.T) {
 		}
 	}
 
-	require.FailNow(t, "AlertRule generator does not populate fields", "skipped fields: %v", maps.Keys(fields))
+	require.FailNow(t, "AlertRule generator does not populate fields", "skipped fields: %v", slices.Collect(maps.Keys(fields)))
 }
 
 func TestValidateAlertRule(t *testing.T) {
@@ -1171,17 +1213,17 @@ func TestValidateAlertRule(t *testing.T) {
 			},
 			{
 				name:                        "should reject negative value",
-				missingSeriesEvalsToResolve: util.Pointer[int64](-1),
+				missingSeriesEvalsToResolve: new(int64(-1)),
 				expectedErrorContains:       "field `missing_series_evals_to_resolve` must be greater than 0",
 			},
 			{
 				name:                        "should reject 0",
-				missingSeriesEvalsToResolve: util.Pointer[int64](0),
+				missingSeriesEvalsToResolve: new(int64(0)),
 				expectedErrorContains:       "field `missing_series_evals_to_resolve` must be greater than 0",
 			},
 			{
 				name:                        "should accept positive value",
-				missingSeriesEvalsToResolve: util.Pointer[int64](2),
+				missingSeriesEvalsToResolve: new(int64(2)),
 			},
 		}
 
@@ -1445,6 +1487,74 @@ func TestWithoutPrivateLabels(t *testing.T) {
 
 			require.Equal(t, tt.expected, result)
 			require.Equal(t, inputCopy, tt.input, "input map should not be modified")
+		})
+	}
+}
+
+func TestAlertRuleGetEvalCondition_Origin(t *testing.T) {
+	const sloOrigin = PluginGrafanaSLOOrigin
+	const otherOrigin = "plugin/grafana-other-app"
+
+	tests := []struct {
+		name           string
+		labels         map[string]string
+		expectedOrigin string // empty means key should be absent
+	}{
+		{
+			name:           "no origin label",
+			labels:         map[string]string{},
+			expectedOrigin: "",
+		},
+		{
+			name:           "origin only",
+			labels:         map[string]string{PluginGrafanaOriginLabel: otherOrigin},
+			expectedOrigin: otherOrigin,
+		},
+		{
+			name: "origin with generic uid label",
+			labels: map[string]string{
+				PluginGrafanaOriginLabel:    otherOrigin,
+				PluginGrafanaOriginUIDLabel: "generic-uid",
+			},
+			expectedOrigin: otherOrigin + "|generic-uid",
+		},
+		{
+			name: "SLO origin with slo uuid fallback",
+			labels: map[string]string{
+				PluginGrafanaOriginLabel:  sloOrigin,
+				PluginGrafanaSLOUUIDLabel: "slo-uuid-123",
+			},
+			expectedOrigin: sloOrigin + "|slo-uuid-123",
+		},
+		{
+			name: "SLO origin with both labels — generic takes precedence",
+			labels: map[string]string{
+				PluginGrafanaOriginLabel:    sloOrigin,
+				PluginGrafanaOriginUIDLabel: "generic-uid",
+				PluginGrafanaSLOUUIDLabel:   "slo-uuid-123",
+			},
+			expectedOrigin: sloOrigin + "|generic-uid",
+		},
+		{
+			name: "non-SLO origin with slo uuid label — fallback not triggered",
+			labels: map[string]string{
+				PluginGrafanaOriginLabel:  otherOrigin,
+				PluginGrafanaSLOUUIDLabel: "slo-uuid-123",
+			},
+			expectedOrigin: otherOrigin,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rule := RuleGen.With(RuleMuts.WithLabels(tt.labels)).Generate()
+			condition := rule.GetEvalCondition()
+
+			if tt.expectedOrigin == "" {
+				require.NotContains(t, condition.Metadata, "Origin")
+			} else {
+				require.Equal(t, tt.expectedOrigin, condition.Metadata["Origin"])
+			}
 		})
 	}
 }

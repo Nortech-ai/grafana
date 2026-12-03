@@ -1,32 +1,36 @@
 import { merge } from 'lodash';
 
 import {
-  AppPluginConfig as AppPluginConfigGrafanaData,
-  AuthSettings,
-  AzureSettings as AzureSettingsGrafanaData,
-  BootData,
-  BuildInfo,
-  DataSourceInstanceSettings,
-  FeatureToggles,
-  GrafanaTheme,
-  GrafanaTheme2,
-  LicenseInfo,
-  MapLayerOptions,
-  OAuthSettings,
-  PanelPluginMeta,
-  PreinstalledPlugin as PreinstalledPluginGrafanaData,
+  type AppPluginConfig as AppPluginConfigGrafanaData,
+  type AuthSettings,
+  type AzureSettings as AzureSettingsGrafanaData,
+  type BootData,
+  type BuildInfo,
+  type DataSourceInstanceSettings,
+  type FeatureToggles,
+  type GrafanaJavascriptAgentConfig,
+  type GrafanaTheme,
+  type GrafanaTheme2,
+  type LicenseInfo,
+  type MapLayerOptions,
+  type OAuthSettings,
+  type PanelPluginMeta,
+  type PreinstalledPlugin as PreinstalledPluginGrafanaData,
+  store,
   systemDateFormats,
-  SystemDateFormatSettings,
+  type SystemDateFormatSettings,
   getThemeById,
-  AngularMeta,
-  PluginLoadingStrategy,
-  PluginDependencies,
-  PluginExtensions,
-  TimeOption,
-  UnifiedAlertingConfig,
-  GrafanaConfig,
-  CurrentUserDTO,
+  type AngularMeta,
+  type PluginLoadingStrategy,
+  type PluginDependencies,
+  type PluginExtensions,
+  type TimeOption,
+  type UnifiedAlertingConfig,
+  type GrafanaConfig,
+  type CurrentUserDTO,
 } from '@grafana/data';
+
+import { getLegacyFeatureToggleMode, reportOrBlockLegacyFeatureToggles } from './utils/legacyFeatureToggles';
 
 /**
  * @deprecated Use the type from `@grafana/data`
@@ -85,7 +89,9 @@ export class GrafanaBootConfig {
   publicDashboardsEnabled = true;
   snapshotEnabled = true;
   datasources: { [str: string]: DataSourceInstanceSettings } = {};
+  /** @deprecated it will be removed in a future release, use isPanelPluginInstalled, getPanelPluginVersion or getListedPanelPluginIds instead */
   panels: { [key: string]: PanelPluginMeta } = {};
+  /** @deprecated it will be removed in a future release, use isAppPluginInstalled or getAppPluginVersion instead */
   apps: Record<string, AppPluginConfigGrafanaData> = {};
   auth: AuthSettings = {};
   minRefreshInterval = '';
@@ -104,6 +110,7 @@ export class GrafanaBootConfig {
   externalUserMngInfo = '';
   externalUserMngAnalytics = false;
   externalUserMngAnalyticsParams = '';
+  externalUserUpgradeLinkUrl = '';
   allowOrgCreate = false;
   feedbackLinksEnabled = true;
   disableLoginForm = false;
@@ -135,6 +142,7 @@ export class GrafanaBootConfig {
   trustedTypesDefaultPolicyEnabled = false;
   cspReportOnlyEnabled = false;
   liveEnabled = true;
+  liveNamespaced = false; // orgId vs namespace
   liveMessageSizeLimit = 65536;
   /** @deprecated Use `theme2` instead. */
   theme: GrafanaTheme;
@@ -151,7 +159,7 @@ export class GrafanaBootConfig {
   supportBundlesEnabled = false;
   http2Enabled = false;
   dateFormats?: SystemDateFormatSettings;
-  grafanaJavascriptAgent = {
+  grafanaJavascriptAgent: GrafanaJavascriptAgentConfig = {
     enabled: false,
     apiKey: '',
     customEndpoint: '',
@@ -159,7 +167,6 @@ export class GrafanaBootConfig {
     performanceInstrumentalizationEnabled: false,
     cspInstrumentalizationEnabled: false,
     tracingInstrumentalizationEnabled: false,
-    webVitalsAttribution: false,
     internalLoggerLevel: 0,
     botFilterEnabled: false,
   };
@@ -167,13 +174,13 @@ export class GrafanaBootConfig {
   pluginAdminEnabled = true;
   pluginAdminExternalManageEnabled = false;
   pluginCatalogHiddenPlugins: string[] = [];
-  pluginCatalogManagedPlugins: string[] = [];
   pluginCatalogPreinstalledPlugins: PreinstalledPluginGrafanaData[] = [];
   pluginCatalogPreinstalledAutoUpdate?: boolean;
   pluginsCDNBaseURL = '';
   expressionsEnabled = false;
   awsAllowedAuthProviders: string[] = [];
   awsAssumeRoleEnabled = false;
+  awsPerDatasourceHTTPProxyEnabled = false;
   azure: AzureSettingsGrafanaData = {
     managedIdentityEnabled: false,
     workloadIdentityEnabled: false,
@@ -184,6 +191,7 @@ export class GrafanaBootConfig {
   caching = {
     enabled: false,
     cleanCacheEnabled: true,
+    defaultTTLMs: 300000,
   };
   geomapDefaultBaseLayerConfig?: MapLayerOptions;
   geomapDisableCustomBaseLayer?: boolean;
@@ -197,6 +205,7 @@ export class GrafanaBootConfig {
       prometheusMetricName: undefined,
     },
     recordingRulesEnabled: false,
+    notificationHistoryEnabled: undefined,
     defaultRecordingRulesTargetDatasourceUID: undefined,
 
     // Backward compatibility fields - populated by backend
@@ -209,14 +218,12 @@ export class GrafanaBootConfig {
   recordedQueries = {
     enabled: true,
   };
-  featureHighlights = {
-    enabled: false,
-  };
   reporting = {
     enabled: true,
   };
   analytics = {
     enabled: true,
+    presenceIndicatorsDisabled: false,
   };
   googleAnalyticsId?: string;
   googleAnalytics4Id?: string;
@@ -224,11 +231,17 @@ export class GrafanaBootConfig {
   rudderstackWriteKey?: string;
   rudderstackDataPlaneUrl?: string;
   rudderstackSdkUrl?: string;
+  rudderstackV3SdkUrl?: string;
   rudderstackConfigUrl?: string;
   rudderstackIntegrationsUrl?: string;
+  rudderstackBatchInterval?: number;
+  postHogToken?: string;
+  postHogHost?: string;
   analyticsConsoleReporting = false;
+  pluginImportTelemetryPackages: string[] = [];
   dashboardPerformanceMetrics: string[] = [];
   panelSeriesLimit = 0;
+  dashboardDefaultPreload = false;
   sqlConnectionLimits = {
     maxOpenConns: 100,
     maxIdleConns: 100,
@@ -241,6 +254,7 @@ export class GrafanaBootConfig {
   sharedWithMeFolderUID?: string;
   rootFolderUID?: string;
   localFileSystemAvailable?: boolean;
+  provisioningEnabled = true;
   cloudMigrationEnabled?: boolean;
   cloudMigrationIsTarget?: boolean;
   cloudMigrationPollIntervalMs = 2000;
@@ -257,11 +271,6 @@ export class GrafanaBootConfig {
    */
   language: string | undefined;
 
-  /**
-   * regionalFormat used in Grafana's UI. Default to 'es-US' in the backend and overwritten when the user select a different one in SharedPreferences.
-   * This is the regionalFormat that is used for date formatting and other locale-specific features.
-   */
-  regionalFormat: string;
   listDashboardScopesEndpoint = '';
   listScopesEndpoint = '';
 
@@ -283,22 +292,31 @@ export class GrafanaBootConfig {
     overrideFeatureTogglesFromUrl(this);
     overrideFeatureTogglesFromLocalStorage(this);
 
+    // Installed after the overrides so the URL and localStorage switches still reach the real map,
+    // and before the bootData aliasing below so both access paths share the same proxy.
+    const legacyMode = getLegacyFeatureToggleMode();
+    if (legacyMode !== 'off') {
+      // eslint-disable-next-line @grafana/no-config-feature-toggles
+      this.featureToggles = reportOrBlockLegacyFeatureToggles(this.featureToggles, legacyMode);
+    }
+
+    // eslint-disable-next-line @grafana/no-config-feature-toggles -- owns the legacy toggle map
     this.bootData.settings.featureToggles = this.featureToggles;
 
     // Creating theme after applying feature toggle overrides in case we need to toggle anything
     this.theme2 = getThemeById(this.bootData.user.theme);
     this.bootData.user.lightTheme = this.theme2.isLight;
     this.theme = this.theme2.v1;
-    this.regionalFormat = options.bootData.user.regionalFormat;
   }
 }
 
 // localstorage key: grafana.featureToggles
 // example value: panelEditor=1,panelInspector=1
 function overrideFeatureTogglesFromLocalStorage(config: GrafanaBootConfig) {
+  // eslint-disable-next-line @grafana/no-config-feature-toggles -- implements the localStorage toggle override
   const featureToggles = config.featureToggles;
   const localStorageKey = 'grafana.featureToggles';
-  const localStorageValue = window.localStorage.getItem(localStorageKey);
+  const localStorageValue = store.get(localStorageKey);
   if (localStorageValue) {
     const features = localStorageValue.split(',');
     for (const feature of features) {
@@ -318,19 +336,16 @@ function overrideFeatureTogglesFromUrl(config: GrafanaBootConfig) {
 
   const isDevelopment = config.buildInfo.env === 'development';
 
-  // Although most flags can not be changed from the URL in production,
-  // some of them are safe (and useful!) to change dynamically from the browser URL
-  const safeRuntimeFeatureFlags = new Set(['queryServiceFromUI', 'dashboardSceneSolo']);
-
   const params = new URLSearchParams(window.location.search);
   params.forEach((value, key) => {
     if (key.startsWith('__feature.')) {
+      // eslint-disable-next-line @grafana/no-config-feature-toggles -- implements the URL toggle override
       const featureToggles = config.featureToggles as Record<string, boolean>;
       const featureName = key.substring(10);
 
       const toggleState = value === 'true' || value === ''; // browser rewrites true as ''
       if (toggleState !== featureToggles[key]) {
-        if (isDevelopment || safeRuntimeFeatureFlags.has(featureName)) {
+        if (isDevelopment) {
           featureToggles[featureName] = toggleState;
           console.log(`Setting feature toggle ${featureName} = ${toggleState} via url`);
         } else {

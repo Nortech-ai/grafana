@@ -24,6 +24,7 @@ type FakeUserService struct {
 	ExpectedUsageStats         map[string]any
 
 	UpdateFn            func(ctx context.Context, cmd *user.UpdateUserCommand) error
+	DeleteFn            func(ctx context.Context, cmd *user.DeleteUserCommand) error
 	GetSignedInUserFn   func(ctx context.Context, query *user.GetSignedInUserQuery) (*user.SignedInUser, error)
 	CreateFn            func(ctx context.Context, cmd *user.CreateUserCommand) (*user.User, error)
 	GetByLoginFn        func(ctx context.Context, query *user.GetUserByLoginQuery) (*user.User, error)
@@ -56,6 +57,9 @@ func (f *FakeUserService) CreateServiceAccount(ctx context.Context, cmd *user.Cr
 }
 
 func (f *FakeUserService) Delete(ctx context.Context, cmd *user.DeleteUserCommand) error {
+	if f.DeleteFn != nil {
+		return f.DeleteFn(ctx, cmd)
+	}
 	return f.ExpectedError
 }
 
@@ -77,6 +81,10 @@ func (f *FakeUserService) GetByLogin(ctx context.Context, query *user.GetUserByL
 		return f.GetByLoginFn(ctx, query)
 	}
 	return f.ExpectedUser, f.ExpectedError
+}
+
+func (f *FakeUserService) GetByLoginWithPassword(ctx context.Context, query *user.GetUserByLoginQuery) (*user.User, error) {
+	return f.GetByLogin(ctx, query)
 }
 
 func (f *FakeUserService) GetByEmail(ctx context.Context, query *user.GetUserByEmailQuery) (*user.User, error) {

@@ -5,8 +5,12 @@ const DASHBOARD_NAME = 'Templating - Nested Template Variables';
 
 test.use({
   featureToggles: {
-    kubernetesDashboards: process.env.FORCE_V2_DASHBOARDS_API === 'true',
-    kubernetesDashboardsV2: process.env.FORCE_V2_DASHBOARDS_API === 'true',
+    dashboardNewLayouts: true,
+  },
+  openFeature: {
+    flags: {
+      'grafana.dashboardSettingsRedesign': false,
+    },
   },
 });
 
@@ -69,7 +73,7 @@ test.describe(
       await expect(datasourceSelect).toBeVisible();
       await expect(datasourceSelect).toHaveAttribute('placeholder', 'gdev-testdata');
 
-      await expect(page.locator('label').filter({ hasText: 'Refresh' })).toBeVisible();
+      await expect(page.getByRole('group', { name: 'Refresh' })).toBeVisible();
       await expect(page.locator('label').filter({ hasText: 'On dashboard load' })).toBeVisible();
 
       const regexInput = dashboardPage.getByGrafanaSelector(
@@ -78,6 +82,16 @@ test.describe(
       await expect(regexInput).toBeVisible();
       await expect(regexInput).toHaveAttribute('placeholder', '/.*-(?<text>.*)-(?<value>.*)-.*/');
       await expect(regexInput).toHaveValue('');
+
+      // Check regex apply to field - should default to "Variable value"
+      const regexApplyToField = dashboardPage.getByGrafanaSelector(
+        selectors.pages.Dashboard.Settings.Variables.Edit.QueryVariable.queryOptionsRegExApplyToSelectV2
+      );
+      await expect(regexApplyToField).toBeVisible();
+      const variableValueRadio = page.getByRole('radio', { name: 'Variable value' });
+      await expect(variableValueRadio).toBeChecked();
+      const displayTextRadio = page.getByRole('radio', { name: 'Display text' });
+      await expect(displayTextRadio).not.toBeChecked();
 
       const sortSelect = dashboardPage.getByGrafanaSelector(
         selectors.pages.Dashboard.Settings.Variables.Edit.QueryVariable.queryOptionsSortSelectV2
@@ -93,8 +107,8 @@ test.describe(
         checked: false,
       });
 
-      // Check Include All option checkbox
-      const includeAllLabel = page.locator('label').filter({ hasText: 'Include All option' });
+      // Check Include All value checkbox
+      const includeAllLabel = page.locator('label').filter({ hasText: 'Include All value' });
       const includeAllCheckbox = includeAllLabel.locator('input[type="checkbox"]');
       await expect(includeAllCheckbox).toBeChecked({
         checked: false,
@@ -209,8 +223,8 @@ test.describe(
       await multiValueCheckbox.click({ force: true });
       await expect(multiValueCheckbox).toBeChecked();
 
-      // Enable Include All option
-      const includeAllLabel = page.locator('label').filter({ hasText: 'Include All option' });
+      // Enable Include All value
+      const includeAllLabel = page.locator('label').filter({ hasText: 'Include All value' });
       const includeAllCheckbox = includeAllLabel.locator('input[type="checkbox"]');
       await includeAllCheckbox.click({ force: true });
       await expect(includeAllCheckbox).toBeChecked();

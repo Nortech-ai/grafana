@@ -1,43 +1,47 @@
+import { useBooleanFlagValue } from '@openfeature/react-sdk';
 import {
   createContext,
-  Dispatch,
-  ReactNode,
-  SetStateAction,
+  type Dispatch,
+  type ReactNode,
+  type SetStateAction,
   useCallback,
   useContext,
   useEffect,
   useMemo,
   useState,
 } from 'react';
+import { usePrevious } from 'react-use';
 
-import { createAssistantContextItem, OpenAssistantProps, useAssistant } from '@grafana/assistant';
+import { createAssistantContextItem, type OpenAssistantProps, useAssistant } from '@grafana/assistant';
 import {
   CoreApp,
-  DataFrame,
-  LogLevel,
-  LogRowModel,
+  type DataFrame,
+  type LogLevel,
+  type LogRowModel,
   LogsDedupStrategy,
-  LogsMetaItem,
+  type LogsMetaItem,
   LogsSortOrder,
   shallowCompare,
   store,
 } from '@grafana/data';
 import { t } from '@grafana/i18n';
-import { config, getDataSourceSrv } from '@grafana/runtime';
-import { PopoverContent } from '@grafana/ui';
+import { reportInteraction, getDataSourceInstance } from '@grafana/runtime';
+import { type PopoverContent } from '@grafana/ui';
 
-import { checkLogsError, checkLogsSampled, downloadLogs as download, DownloadFormat } from '../../utils';
-import { getSidebarState } from '../fieldSelector/FieldSelector';
+import { checkLogsError, checkLogsSampled, downloadLogs as download, type DownloadFormat } from '../../utils';
+import { getFieldSelectorState } from '../fieldSelector/fieldSelectorUtils';
 import { getDisplayedFieldsForLogs } from '../otel/formats';
 
 import { getDefaultDetailsMode, getDetailsWidth } from './LogDetailsContext';
-import { LogLineTimestampResolution } from './LogLine';
-import { GetRowContextQueryFn, LogLineMenuCustomItem } from './LogLineMenu';
-import { LogListOptions, LogListFontSize } from './LogList';
-import { reportInteractionOnce } from './analytics';
-import { LogListModel } from './processing';
+import { type LogLineTimestampResolution } from './LogLine';
+import { type GetRowContextQueryFn, type LogLineMenuCustomItem } from './LogLineMenu';
+import { type LogListOptions, type LogListFontSize } from './LogList';
+import { collectInsights } from './analytics';
+import { logsSupportHighlighting } from './grammar';
+import { type LogListModel } from './processing';
 
-export interface LogListContextData extends Omit<Props, 'containerElement' | 'logs' | 'logsMeta' | 'showControls'> {
+export interface LogListContextData
+  extends Omit<Props, 'containerElement' | 'logs' | 'logsMeta' | 'showControls' | 'showLevel' | 'unwrappedColumns'> {
   controlsExpanded: boolean;
   downloadLogs: (format: DownloadFormat) => void;
   filterLevels: LogLevel[];
@@ -55,18 +59,26 @@ export interface LogListContextData extends Omit<Props, 'containerElement' | 'lo
   setPinnedLogs: (pinnedlogs: string[]) => void;
   setPrettifyJSON: (prettifyJSON: boolean) => void;
   setSyntaxHighlighting: (syntaxHighlighting: boolean) => void;
+  setShowLevel: (showLevel: boolean) => void;
   setShowTime: (showTime: boolean) => void;
   setShowUniqueLabels: (showUniqueLabels: boolean) => void;
   setSortOrder: (sortOrder: LogsSortOrder) => void;
   setTimestampResolution: (format: LogLineTimestampResolution) => void;
+  setUnwrappedColumns: (unwrappedColumns: boolean) => void;
   setWrapLogMessage: (showTime: boolean) => void;
+  showLevel: boolean;
   timestampResolution: LogLineTimestampResolution;
   isAssistantAvailable: boolean;
   openAssistantByLog: ((log: LogListModel) => void) | undefined;
+  unwrappedColumns: boolean;
+  // Big log payloads can freeze or OOM the browser when highlighted. In those
+  // situations highlighting is unavailable to protect the user experience.
+  syntaxHighlightingUnavailable: boolean;
 }
 
 export const LogListContext = createContext<LogListContextData>({
   app: CoreApp.Unknown,
+  allowDownload: true,
   controlsExpanded: false,
   dedupStrategy: LogsDedupStrategy.none,
   displayedFields: [],
@@ -84,19 +96,24 @@ export const LogListContext = createContext<LogListContextData>({
   setLogListState: () => {},
   setPinnedLogs: () => {},
   setPrettifyJSON: () => {},
+  setShowLevel: () => {},
   setShowTime: () => {},
   setShowUniqueLabels: () => {},
   setSortOrder: () => {},
   setSyntaxHighlighting: () => {},
   setTimestampResolution: () => {},
+  setUnwrappedColumns: () => {},
   setWrapLogMessage: () => {},
+  showLevel: true,
   showTime: true,
   sortOrder: LogsSortOrder.Ascending,
   syntaxHighlighting: true,
+  syntaxHighlightingUnavailable: false,
   timestampResolution: 'ns',
   wrapLogMessage: false,
   isAssistantAvailable: false,
   openAssistantByLog: () => {},
+  unwrappedColumns: false,
 });
 
 export const useLogListContextData = (key: keyof LogListContextData) => {
@@ -134,14 +151,16 @@ export type LogListState = Pick<
 
 export interface Props {
   app: CoreApp;
+  allowDownload?: boolean;
   children?: ReactNode;
-  // Only ControlledLogRows can send an undefined containerElement. See LogList.tsx
+  // Optional. Table-only consumers omit this; LogList passes its scroll container.
   containerElement?: HTMLDivElement;
   dedupStrategy: LogsDedupStrategy;
   displayedFields: string[];
   filterLevels?: LogLevel[];
   fontSize: LogListFontSize;
   getRowContextQuery?: GetRowContextQueryFn;
+  isCustomGrammar?: boolean;
   isLabelFilterActive?: (key: string, value: string, refId?: string) => Promise<boolean>;
   logs: LogRowModel[];
   logLineMenuCustomItems?: LogLineMenuCustomItem[];
@@ -167,17 +186,20 @@ export interface Props {
   prettifyJSON?: boolean;
   setDisplayedFields?: (displayedFields: string[]) => void;
   showControls: boolean;
+  showLevel?: boolean;
   showLogAttributes?: boolean;
   showUniqueLabels?: boolean;
   showTime: boolean;
   sortOrder: LogsSortOrder;
   syntaxHighlighting?: boolean;
   timestampResolution?: LogLineTimestampResolution;
+  unwrappedColumns?: boolean;
   wrapLogMessage: boolean;
 }
 
 export const LogListContextProvider = ({
   app,
+  allowDownload,
   children,
   containerElement,
   logOptionsStorageKey,
@@ -185,6 +207,7 @@ export const LogListContextProvider = ({
   displayedFields,
   filterLevels,
   fontSize,
+  isCustomGrammar,
   isLabelFilterActive,
   getRowContextQuery,
   logs,
@@ -210,6 +233,7 @@ export const LogListContextProvider = ({
   prettifyJSON: prettifyJSONProp,
   setDisplayedFields,
   showControls,
+  showLevel: showLevelProp = logOptionsStorageKey ? store.getBool(`${logOptionsStorageKey}.showLevel`, true) : true,
   showLogAttributes,
   showTime,
   showUniqueLabels,
@@ -218,6 +242,7 @@ export const LogListContextProvider = ({
   timestampResolution = logOptionsStorageKey
     ? (store.get(`${logOptionsStorageKey}.timestampResolution`) ?? 'ms')
     : 'ms',
+  unwrappedColumns: unwrappedColumnsProp = false,
   wrapLogMessage: wrapLogMessageProp,
 }: Props) => {
   const [logListState, setLogListState] = useState<LogListState>({
@@ -236,16 +261,19 @@ export const LogListContextProvider = ({
   const { isAvailable: isAssistantAvailable, openAssistant } = useAssistant();
   const [prettifyJSON, setPrettifyJSONState] = useState(prettifyJSONProp);
   const [wrapLogMessage, setWrapLogMessageState] = useState(wrapLogMessageProp);
+  const [unwrappedColumns, setUnwrappedColumnsState] = useState(unwrappedColumnsProp);
+  const [showLevel, setShowLevelState] = useState(showLevelProp);
+  const otelLogsFormattingEnabled = useBooleanFlagValue('otelLogsFormatting', false);
 
   useEffect(() => {
     if (noInteractions) {
       return;
     }
-    reportInteractionOnce(`logs_log_list_${app}_logs_displayed`, {
+    collectInsights(logs, app, {
       dedupStrategy,
       fontSize,
       forceEscape: logListState.forceEscape,
-      fieldSelectorOpen: getSidebarState(logOptionsStorageKey),
+      fieldSelectorOpen: getFieldSelectorState(logOptionsStorageKey),
       showTime,
       showUniqueLabels,
       syntaxHighlighting,
@@ -263,18 +291,18 @@ export const LogListContextProvider = ({
   }, []);
 
   const otelDisplayedFields = useMemo(() => {
-    if (!config.featureToggles.otelLogsFormatting || !setDisplayedFields || showLogAttributes === false) {
+    if (!otelLogsFormattingEnabled || !setDisplayedFields || showLogAttributes === false) {
       return [];
     }
     return getDisplayedFieldsForLogs(logs);
-  }, [logs, setDisplayedFields, showLogAttributes]);
+  }, [logs, otelLogsFormattingEnabled, setDisplayedFields, showLogAttributes]);
 
   // OTel displayed fields
   useEffect(() => {
-    if (config.featureToggles.otelLogsFormatting && showLogAttributes !== false) {
+    if (otelLogsFormattingEnabled && showLogAttributes !== false) {
       onLogOptionsChange?.('defaultDisplayedFields', otelDisplayedFields);
     }
-  }, [onLogOptionsChange, otelDisplayedFields, showLogAttributes]);
+  }, [onLogOptionsChange, otelDisplayedFields, otelLogsFormattingEnabled, showLogAttributes]);
 
   useEffect(() => {
     if (displayedFields.length > 0 || !setDisplayedFields) {
@@ -336,10 +364,20 @@ export const LogListContextProvider = ({
     }
   }, [prettifyJSONProp]);
 
+  // Sync unwrappedColumns
+  useEffect(() => {
+    setUnwrappedColumnsState(unwrappedColumnsProp);
+  }, [unwrappedColumnsProp]);
+
   // Sync wrapLogMessage
   useEffect(() => {
     setWrapLogMessageState(wrapLogMessageProp);
   }, [wrapLogMessageProp]);
+
+  // Sync showLevel
+  useEffect(() => {
+    setShowLevelState(showLevelProp);
+  }, [showLevelProp]);
 
   // Sync timestamp resolution
   useEffect(() => {
@@ -350,11 +388,15 @@ export const LogListContextProvider = ({
   }, [timestampResolution]);
 
   // Sync showLogAttributes
+  const prevShowLogAttributes = usePrevious(showLogAttributes);
   useEffect(() => {
-    if (showLogAttributes === false && setDisplayedFields) {
+    if (prevShowLogAttributes === undefined) {
+      return;
+    }
+    if (prevShowLogAttributes === true && showLogAttributes === false && setDisplayedFields) {
       setDisplayedFields([]);
     }
-  }, [setDisplayedFields, showLogAttributes]);
+  }, [prevShowLogAttributes, setDisplayedFields, showLogAttributes]);
 
   const controlsExpandedFromStore = store.getBool(
     `${logOptionsStorageKey}.controlsExpanded`,
@@ -403,6 +445,16 @@ export const LogListContextProvider = ({
       onLogOptionsChange?.('pinnedLogs', pinnedLogs);
     },
     [logListState, onLogOptionsChange]
+  );
+
+  const setShowLevel = useCallback(
+    (newShowLevel: boolean) => {
+      setShowLevelState(newShowLevel);
+      if (logOptionsStorageKey) {
+        store.set(`${logOptionsStorageKey}.showLevel`, newShowLevel);
+      }
+    },
+    [logOptionsStorageKey]
   );
 
   const setShowTime = useCallback(
@@ -466,6 +518,16 @@ export const LogListContextProvider = ({
     [logListState, logOptionsStorageKey, onLogOptionsChange]
   );
 
+  const setUnwrappedColumns = useCallback(
+    (unwrappedColumns: boolean) => {
+      setUnwrappedColumnsState(unwrappedColumns);
+      if (logOptionsStorageKey) {
+        store.set(`${logOptionsStorageKey}.unwrappedColumns`, unwrappedColumns);
+      }
+    },
+    [logOptionsStorageKey]
+  );
+
   const setWrapLogMessage = useCallback(
     (wrapLogMessage: boolean) => {
       setWrapLogMessageState(wrapLogMessage);
@@ -515,10 +577,39 @@ export const LogListContextProvider = ({
   const hasSampledLogs = useMemo(() => logs.some((log) => !!checkLogsSampled(log)), [logs]);
   const hasUnescapedContent = useMemo(() => logs.some((r) => r.hasUnescapedContent), [logs]);
 
+  const onClickShowFieldWrapper = useCallback(
+    (key: string) => {
+      if (!onClickShowField) {
+        return;
+      }
+      onClickShowField(key);
+      reportInteraction('logs_log_list_context_show_field', {
+        key,
+      });
+    },
+    [onClickShowField]
+  );
+
+  const onClickHideFieldWrapper = useCallback(
+    (key: string) => {
+      if (!onClickHideField) {
+        return;
+      }
+      onClickHideField(key);
+      reportInteraction('logs_log_list_context_hide_field', {
+        key,
+      });
+    },
+    [onClickHideField]
+  );
+
+  const syntaxHighlightingUnavailable = useMemo(() => !logsSupportHighlighting(logs), [logs]);
+
   return (
     <LogListContext.Provider
       value={{
         app,
+        allowDownload,
         controlsExpanded,
         dedupStrategy: logListState.dedupStrategy,
         displayedFields,
@@ -529,6 +620,7 @@ export const LogListContextProvider = ({
         hasLogsWithErrors,
         hasSampledLogs,
         hasUnescapedContent,
+        isCustomGrammar,
         isLabelFilterActive,
         getRowContextQuery,
         logSupportsContext,
@@ -539,8 +631,8 @@ export const LogListContextProvider = ({
         onClickFilterOutLabel,
         onClickFilterString,
         onClickFilterOutString,
-        onClickShowField,
-        onClickHideField,
+        onClickShowField: onClickShowField ? onClickShowFieldWrapper : undefined,
+        onClickHideField: onClickHideField ? onClickHideFieldWrapper : undefined,
         onLogLineHover,
         onPermalinkClick,
         onPinLine,
@@ -559,17 +651,22 @@ export const LogListContextProvider = ({
         setLogListState,
         setPinnedLogs,
         setPrettifyJSON,
+        setShowLevel,
         setShowTime,
         setShowUniqueLabels,
         setSortOrder,
         setSyntaxHighlighting,
         setTimestampResolution,
+        setUnwrappedColumns,
         setWrapLogMessage,
+        showLevel: Boolean(showLevel),
         showTime: logListState.showTime,
         showUniqueLabels: logListState.showUniqueLabels,
         sortOrder: logListState.sortOrder,
-        syntaxHighlighting: logListState.syntaxHighlighting,
+        syntaxHighlighting: logListState.syntaxHighlighting && !syntaxHighlightingUnavailable,
+        syntaxHighlightingUnavailable: syntaxHighlightingUnavailable,
         timestampResolution: logListState.timestampResolution,
+        unwrappedColumns,
         wrapLogMessage,
         isAssistantAvailable,
         openAssistantByLog,
@@ -594,7 +691,7 @@ export function isDedupStrategy(value: unknown): value is LogsDedupStrategy {
 }
 
 async function handleOpenAssistant(openAssistant: (props: OpenAssistantProps) => void, log: LogListModel) {
-  const datasource = await getDataSourceSrv().get(log.datasourceUid);
+  const datasource = await getDataSourceInstance(log.datasourceUid);
   const context = [];
   if (datasource) {
     context.push(
@@ -627,5 +724,5 @@ ${log.entry.replaceAll('`', '\\`')}
 
 export function getDefaultControlsExpandedMode(container: HTMLDivElement | null): boolean {
   const width = container?.clientWidth ?? window.innerWidth;
-  return width > 1200;
+  return width >= 1920;
 }

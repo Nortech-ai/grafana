@@ -3,25 +3,80 @@ package resource
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
+	"iter"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/bwmarrin/snowflake"
+	badger "github.com/dgraph-io/badger/v4"
 	"github.com/stretchr/testify/require"
+
+	"github.com/grafana/grafana/pkg/infra/db"
+	"github.com/grafana/grafana/pkg/setting"
+	"github.com/grafana/grafana/pkg/storage/unified/resource/kv"
+	"github.com/grafana/grafana/pkg/storage/unified/sql/db/dbimpl"
+	"github.com/grafana/grafana/pkg/storage/unified/sql/rvmanager"
+	"github.com/grafana/grafana/pkg/util/testutil"
 )
 
 var node, _ = snowflake.NewNode(1)
 
+func setupTestBadgerDB(t *testing.T) *badger.DB {
+	// Create a temporary directory for the test database
+	opts := badger.DefaultOptions("").WithInMemory(true).WithLogger(nil)
+	db, err := badger.Open(opts)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		err := db.Close()
+		require.NoError(t, err)
+	})
+	return db
+}
+
+func setupBadgerKV(t *testing.T) KV {
+	db := setupTestBadgerDB(t)
+	t.Cleanup(func() {
+		err := db.Close()
+		require.NoError(t, err)
+	})
+	return NewBadgerKV(db)
+}
+
+func setupSqlKV(t *testing.T) kv.KV {
+	t.Helper()
+	store, _ := setupSqlKVWithDB(t)
+	return store
+}
+
+func setupSqlKVWithDB(t *testing.T) (kv.KV, *sql.DB) {
+	t.Helper()
+	dbstore := db.InitTestDB(t) //nolint:staticcheck // legacy shared-DB test setup; migrate to NewTestStore
+	eDB, err := dbimpl.ProvideResourceDB(dbstore, setting.NewCfg(), nil)
+	require.NoError(t, err)
+	dbConn, err := eDB.Init(context.Background())
+	require.NoError(t, err)
+	kv, err := kv.NewSQLKV(dbConn.SqlDB(), dbConn.DriverName())
+	require.NoError(t, err)
+	return kv, dbConn.SqlDB()
+}
+
 func setupTestDataStore(t *testing.T) *dataStore {
-	kv := setupTestKV(t)
-	return newDataStore(kv)
+	return newDataStore(setupBadgerKV(t), nil)
 }
 
 func TestNewDataStore(t *testing.T) {
 	ds := setupTestDataStore(t)
 	require.NotNil(t, ds)
+}
+
+func setupTestDataStoreSqlKv(t *testing.T) *dataStore {
+	return newDataStore(setupSqlKV(t), nil)
 }
 
 func TestDataKey_String(t *testing.T) {
@@ -223,7 +278,7 @@ func TestDataKey_Validate(t *testing.T) {
 		},
 		// Invalid cases - empty fields
 		{
-			name: "invalid - empty namespace",
+			name: "valid - empty namespace (cluster-scoped)",
 			key: DataKey{
 				Namespace:       "",
 				Group:           "test-group",
@@ -232,8 +287,7 @@ func TestDataKey_Validate(t *testing.T) {
 				ResourceVersion: rv,
 				Action:          DataActionCreated,
 			},
-			expectError: true,
-			errorMsg:    ErrNamespaceRequired,
+			expectError: false,
 		},
 		{
 			name: "invalid - empty group",
@@ -587,7 +641,7 @@ func TestDataKey_Validate(t *testing.T) {
 				Resource:        "test-resource",
 				Name:            "test-name",
 				ResourceVersion: rv,
-				Action:          DataAction("unknown"),
+				Action:          kv.DataAction("unknown"),
 			},
 			expectError: true,
 			errorMsg:    "action 'unknown' is invalid",
@@ -596,7 +650,7 @@ func TestDataKey_Validate(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := tt.key.Validate()
+			err := validateDataKey(tt.key)
 			if tt.expectError {
 				require.Error(t, err)
 				if tt.errorMsg != "" {
@@ -679,10 +733,21 @@ func TestParseKey(t *testing.T) {
 	}
 }
 
-func TestDataStore_Save_And_Get(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+func runDataStoreTestWith(t *testing.T, storeName string, newStoreFn func(*testing.T) *dataStore, testFn func(*testing.T, context.Context, *dataStore)) {
+	t.Run(storeName, func(t *testing.T) {
+		ctx := context.Background()
+		store := newStoreFn(t)
+		testFn(t, ctx, store)
+	})
+}
 
+func TestIntegrationDataStore_Save_And_Get(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreSaveAndGet)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreSaveAndGet)
+}
+
+func testDataStoreSaveAndGet(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	rv := node.Generate()
 
 	testKey := DataKey{
@@ -743,10 +808,13 @@ func TestDataStore_Save_And_Get(t *testing.T) {
 	})
 }
 
-func TestDataStore_Delete(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+func TestIntegrationDataStore_Delete(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreDelete)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreDelete)
+}
 
+func testDataStoreDelete(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	rv := node.Generate()
 
 	testKey := DataKey{
@@ -789,15 +857,17 @@ func TestDataStore_Delete(t *testing.T) {
 		}
 
 		err := ds.Delete(ctx, nonExistentKey)
-		require.Error(t, err)
-		require.Equal(t, ErrNotFound, err)
+		require.NoError(t, err)
 	})
 }
 
-func TestDataStore_List(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+func TestIntegrationDataStore_List(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreList)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreList)
+}
 
+func testDataStoreList(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	resourceKey := ListRequestKey{
 		Namespace: "test-namespace",
 		Group:     "test-group",
@@ -918,10 +988,13 @@ func TestDataStore_List(t *testing.T) {
 	})
 }
 
-func TestDataStore_Integration(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+func TestIntegrationDataStore_Integration(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreIntegration)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreIntegration)
+}
 
+func testDataStoreIntegration(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	t.Run("full lifecycle test", func(t *testing.T) {
 		resourceKey := ListRequestKey{
 			Namespace: "integration-ns",
@@ -1006,10 +1079,58 @@ func TestDataStore_Integration(t *testing.T) {
 	})
 }
 
-func TestDataStore_Keys(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+type noNULCursorKV struct{ kv.KV }
 
+func (s noNULCursorKV) Keys(ctx context.Context, section string, opt kv.ListOptions) iter.Seq2[string, error] {
+	if strings.ContainsRune(opt.StartKey, 0) || strings.ContainsRune(opt.EndKey, 0) {
+		return func(yield func(string, error) bool) {
+			yield("", fmt.Errorf("invalid byte sequence for encoding UTF8: 0x00"))
+		}
+	}
+	return s.KV.Keys(ctx, section, opt)
+}
+
+func TestPagedKeysNoNULCursor(t *testing.T) {
+	store := noNULCursorKV{setupBadgerKV(t)}
+	for _, key := range []string{"a", "a-long", "b"} {
+		w, err := store.Save(t.Context(), kv.EventsSection, key)
+		require.NoError(t, err)
+		_, err = w.Write([]byte("value"))
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+	}
+	var got []string
+	for key, err := range pagedKeys(t.Context(), store, kv.EventsSection, kv.ListOptions{}, 1) {
+		require.NoError(t, err)
+		got = append(got, key)
+	}
+	require.Equal(t, []string{"a", "a-long", "b"}, got)
+
+	got = nil
+	for key, err := range pagedKeys(t.Context(), store, kv.EventsSection, kv.ListOptions{StartKey: "a-long"}, 1) {
+		require.NoError(t, err)
+		got = append(got, key)
+	}
+	require.Equal(t, []string{"a-long", "b"}, got)
+
+	got = nil
+	for key, err := range pagedKeys(t.Context(), store, kv.EventsSection, kv.ListOptions{}, 1) {
+		require.NoError(t, err)
+		got = append(got, key)
+		if key == "a" {
+			require.NoError(t, store.Delete(t.Context(), kv.EventsSection, key))
+		}
+	}
+	require.Equal(t, []string{"a", "a-long", "b"}, got)
+}
+
+func TestIntegrationDataStore_Keys(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreKeys)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreKeys)
+}
+
+func testDataStoreKeys(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	resourceKey := ListRequestKey{
 		Namespace: "test-namespace",
 		Group:     "test-group",
@@ -1153,10 +1274,13 @@ func TestDataStore_Keys(t *testing.T) {
 	})
 }
 
-func TestDataStore_ValidationEnforced(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+func TestIntegrationDataStore_ValidationEnforced(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreValidationEnforced)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreValidationEnforced)
+}
 
+func testDataStoreValidationEnforced(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	// Create an invalid key
 	invalidKey := DataKey{
 		Namespace:       "Invalid-Namespace-$$$",
@@ -1196,8 +1320,8 @@ func TestDataStore_ValidationEnforced(t *testing.T) {
 		require.Equal(t, "namespace", validationErr.Field)
 	})
 
-	// Test another type of invalid key
-	emptyFieldKey := DataKey{
+	// Empty namespace is valid for cluster-scoped resources
+	clusterScopedKey := DataKey{
 		Namespace:       "",
 		Group:           "test-group",
 		Resource:        "test-resource",
@@ -1206,25 +1330,21 @@ func TestDataStore_ValidationEnforced(t *testing.T) {
 		Action:          DataActionCreated,
 	}
 
-	t.Run("Get with empty namespace returns validation error", func(t *testing.T) {
-		_, err := ds.Get(ctx, emptyFieldKey)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "invalid data key")
-		require.Contains(t, err.Error(), "namespace is required")
+	t.Run("Save with empty namespace succeeds (cluster-scoped)", func(t *testing.T) {
+		err := ds.Save(ctx, clusterScopedKey, testValue)
+		require.NoError(t, err)
 	})
 
-	t.Run("Save with empty namespace returns validation error", func(t *testing.T) {
-		err := ds.Save(ctx, emptyFieldKey, testValue)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "invalid data key")
-		require.Contains(t, err.Error(), "namespace is required")
+	t.Run("Get with empty namespace succeeds (cluster-scoped)", func(t *testing.T) {
+		reader, err := ds.Get(ctx, clusterScopedKey)
+		require.NoError(t, err)
+		require.NotNil(t, reader)
+		_ = reader.Close()
 	})
 
-	t.Run("Delete with empty namespace returns validation error", func(t *testing.T) {
-		err := ds.Delete(ctx, emptyFieldKey)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "invalid data key")
-		require.Contains(t, err.Error(), "namespace is required")
+	t.Run("Delete with empty namespace succeeds (cluster-scoped)", func(t *testing.T) {
+		err := ds.Delete(ctx, clusterScopedKey)
+		require.NoError(t, err)
 	})
 }
 
@@ -1358,14 +1478,13 @@ func TestListRequestKey_Validate(t *testing.T) {
 			errorField:  "resource",
 		},
 		{
-			name: "invalid - name without namespace",
+			name: "valid - name without namespace (cluster-scoped)",
 			key: ListRequestKey{
 				Name:     "test-name",
 				Resource: "test-resource",
 				Group:    "test-group",
 			},
-			expectError: true,
-			errorMsg:    ErrNameMustBeEmptyWhenNamespaceEmpty,
+			expectError: false,
 		},
 		{
 			name: "invalid - name without group and resource",
@@ -1482,10 +1601,13 @@ func TestListRequestKey_Prefix(t *testing.T) {
 	}
 }
 
-func TestDataStore_LastResourceVersion(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+func TestIntegrationDataStore_LastResourceVersion(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreLastResourceVersion)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreLastResourceVersion)
+}
 
+func testDataStoreLastResourceVersion(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	t.Run("returns last resource version for existing data", func(t *testing.T) {
 		resourceKey := ListRequestKey{
 			Namespace: "test-namespace",
@@ -1516,7 +1638,7 @@ func TestDataStore_LastResourceVersion(t *testing.T) {
 				Action:          DataActionCreated,
 			}
 
-			err := ds.Save(ctx, dataKey, bytes.NewReader([]byte(fmt.Sprintf("version-%d", version))))
+			err := ds.Save(ctx, dataKey, bytes.NewReader(fmt.Appendf(nil, "version-%d", version)))
 			require.NoError(t, err)
 		}
 
@@ -1549,12 +1671,6 @@ func TestDataStore_LastResourceVersion(t *testing.T) {
 
 	t.Run("returns error for empty required fields", func(t *testing.T) {
 		testCases := map[string]ListRequestKey{
-			"empty namespace": {
-				Namespace: "",
-				Group:     "test-group",
-				Resource:  "test-resource",
-				Name:      "test-name",
-			},
 			"empty group": {
 				Namespace: "test-namespace",
 				Group:     "",
@@ -1584,10 +1700,28 @@ func TestDataStore_LastResourceVersion(t *testing.T) {
 	})
 }
 
-func TestDataStore_GetLatestResourceKey(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+// runLatestKeyLookupTest runs testFn on both KV engines, with the fast
+// latest-key lookup off and on.
+func runLatestKeyLookupTest(t *testing.T, testFn func(*testing.T, context.Context, *dataStore)) {
+	for _, fast := range []bool{false, true} {
+		withFast := func(newStore func(*testing.T) *dataStore) func(*testing.T) *dataStore {
+			return func(t *testing.T) *dataStore {
+				ds := newStore(t)
+				ds.fastLatestKeyLookup = fast
+				return ds
+			}
+		}
+		runDataStoreTestWith(t, fmt.Sprintf("badger/fast=%t", fast), withFast(setupTestDataStore), testFn)
+		runDataStoreTestWith(t, fmt.Sprintf("sqlkv/fast=%t", fast), withFast(setupTestDataStoreSqlKv), testFn)
+	}
+}
 
+func TestIntegrationDataStore_GetLatestResourceKey(t *testing.T) {
+	runLatestKeyLookupTest(t, testDataStoreGetLatestResourceKey)
+}
+
+func testDataStoreGetLatestResourceKey(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	key := GetRequestKey{
 		Group:     "apps",
 		Resource:  "resources",
@@ -1647,10 +1781,12 @@ func TestDataStore_GetLatestResourceKey(t *testing.T) {
 	require.Equal(t, DataActionUpdated, latestKey.Action)
 }
 
-func TestDataStore_GetLatestResourceKey_Deleted(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+func TestIntegrationDataStore_GetLatestResourceKey_Deleted(t *testing.T) {
+	runLatestKeyLookupTest(t, testDataStoreGetLatestResourceKeyDeleted)
+}
 
+func testDataStoreGetLatestResourceKeyDeleted(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	key := GetRequestKey{
 		Group:     "apps",
 		Resource:  "resources",
@@ -1673,12 +1809,18 @@ func TestDataStore_GetLatestResourceKey_Deleted(t *testing.T) {
 
 	_, err = ds.GetLatestResourceKey(ctx, key)
 	require.Equal(t, ErrNotFound, err)
+
+	tombstone, err := ds.GetResourceKeyAtRevision(ctx, key, 0, true)
+	require.NoError(t, err)
+	require.Equal(t, dataKey, tombstone)
 }
 
-func TestDataStore_GetLatestResourceKey_NotFound(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+func TestIntegrationDataStore_GetLatestResourceKey_NotFound(t *testing.T) {
+	runLatestKeyLookupTest(t, testDataStoreGetLatestResourceKeyNotFound)
+}
 
+func testDataStoreGetLatestResourceKeyNotFound(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	key := GetRequestKey{
 		Group:     "apps",
 		Resource:  "resources",
@@ -1690,10 +1832,12 @@ func TestDataStore_GetLatestResourceKey_NotFound(t *testing.T) {
 	require.Equal(t, ErrNotFound, err)
 }
 
-func TestDataStore_GetResourceKeyAtRevision(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+func TestIntegrationDataStore_GetResourceKeyAtRevision(t *testing.T) {
+	runLatestKeyLookupTest(t, testDataStoreGetResourceKeyAtRevision)
+}
 
+func testDataStoreGetResourceKeyAtRevision(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	key := GetRequestKey{
 		Group:     "apps",
 		Resource:  "resources",
@@ -1744,31 +1888,89 @@ func TestDataStore_GetResourceKeyAtRevision(t *testing.T) {
 	require.NoError(t, err)
 
 	// Get key at rv2 should return rv2
-	dataKey, err := ds.GetResourceKeyAtRevision(ctx, key, rv2)
+	dataKey, err := ds.GetResourceKeyAtRevision(ctx, key, rv2, false)
 	require.NoError(t, err)
 
 	require.Equal(t, rv2, dataKey.ResourceVersion)
 	require.Equal(t, DataActionUpdated, dataKey.Action)
 
 	// Get key at rv1 should return rv1
-	dataKey, err = ds.GetResourceKeyAtRevision(ctx, key, rv1)
+	dataKey, err = ds.GetResourceKeyAtRevision(ctx, key, rv1, false)
 	require.NoError(t, err)
 
 	require.Equal(t, rv1, dataKey.ResourceVersion)
 	require.Equal(t, DataActionCreated, dataKey.Action)
 
 	// Get key at revision 0 should return latest (rv3)
-	dataKey, err = ds.GetResourceKeyAtRevision(ctx, key, 0)
+	dataKey, err = ds.GetResourceKeyAtRevision(ctx, key, 0, false)
 	require.NoError(t, err)
 
 	require.Equal(t, rv3, dataKey.ResourceVersion)
 	require.Equal(t, DataActionUpdated, dataKey.Action)
 }
 
-func TestDataStore_ListLatestResourceKeys(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+// keysRecordingKV records the options of every Keys call.
+type keysRecordingKV struct {
+	KV
+	calls []ListOptions
+}
 
+func (k *keysRecordingKV) Keys(ctx context.Context, section string, opt ListOptions) iter.Seq2[string, error] {
+	k.calls = append(k.calls, opt)
+	return k.KV.Keys(ctx, section, opt)
+}
+
+func TestDataStore_GetLatestResourceKey_FastLookupOption(t *testing.T) {
+	ctx := context.Background()
+	recorder := &keysRecordingKV{KV: setupBadgerKV(t)}
+	ds := newDataStore(recorder, nil)
+	require.False(t, ds.fastLatestKeyLookup, "fast latest-key lookup must be off by default")
+
+	key := GetRequestKey{Group: "apps", Resource: "resources", Namespace: "default", Name: "test-resource"}
+	var latest DataKey
+	for i := range 3 {
+		action := DataActionUpdated
+		if i == 0 {
+			action = DataActionCreated
+		}
+		latest = DataKey{
+			Group: key.Group, Resource: key.Resource, Namespace: key.Namespace, Name: key.Name,
+			ResourceVersion: node.Generate().Int64(), Action: action, Folder: "f",
+		}
+		require.NoError(t, ds.Save(ctx, latest, bytes.NewReader([]byte("v"))))
+	}
+
+	t.Run("disabled scans the history in ascending order", func(t *testing.T) {
+		ds.fastLatestKeyLookup = false
+		recorder.calls = nil
+		got, err := ds.GetResourceKeyAtRevision(ctx, key, 0, false)
+		require.NoError(t, err)
+		require.Equal(t, latest, got)
+
+		require.Len(t, recorder.calls, 1)
+		require.Equal(t, SortOrderAsc, recorder.calls[0].Sort)
+	})
+
+	t.Run("enabled reads only the newest key", func(t *testing.T) {
+		ds.fastLatestKeyLookup = true
+		recorder.calls = nil
+		got, err := ds.GetResourceKeyAtRevision(ctx, key, 0, false)
+		require.NoError(t, err)
+		require.Equal(t, latest, got)
+
+		require.Len(t, recorder.calls, 1)
+		require.Equal(t, SortOrderDesc, recorder.calls[0].Sort)
+		require.Equal(t, int64(1), recorder.calls[0].Limit)
+	})
+}
+
+func TestIntegrationDataStore_ListLatestResourceKeys(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreListLatestResourceKeys)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreListLatestResourceKeys)
+}
+
+func testDataStoreListLatestResourceKeys(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	listKey := ListRequestKey{
 		Group:     "apps",
 		Resource:  "resources",
@@ -1818,10 +2020,13 @@ func TestDataStore_ListLatestResourceKeys(t *testing.T) {
 	require.Equal(t, DataActionUpdated, resultKeys[0].Action)
 }
 
-func TestDataStore_ListLatestResourceKeys_Deleted(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+func TestIntegrationDataStore_ListLatestResourceKeys_Deleted(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreListLatestResourceKeysDeleted)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreListLatestResourceKeysDeleted)
+}
 
+func testDataStoreListLatestResourceKeysDeleted(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	listKey := ListRequestKey{
 		Group:     "apps",
 		Resource:  "resources",
@@ -1868,10 +2073,13 @@ func TestDataStore_ListLatestResourceKeys_Deleted(t *testing.T) {
 	require.Len(t, resultKeys, 0) // Should be empty because resource was deleted
 }
 
-func TestDataStore_ListLatestResourceKeys_Multiple(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+func TestIntegrationDataStore_ListLatestResourceKeys_Multiple(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreListLatestResourceKeysMultiple)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreListLatestResourceKeysMultiple)
+}
 
+func testDataStoreListLatestResourceKeysMultiple(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	listKey := ListRequestKey{
 		Group:     "apps",
 		Resource:  "resources",
@@ -1939,10 +2147,13 @@ func TestDataStore_ListLatestResourceKeys_Multiple(t *testing.T) {
 	require.Equal(t, rv2, names["resource-2"])
 }
 
-func TestDataStore_ListResourceKeysAtRevision(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+func TestIntegrationDataStore_ListResourceKeysAtRevision(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreListResourceKeysAtRevision)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreListResourceKeysAtRevision)
+}
 
+func testDataStoreListResourceKeysAtRevision(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	// Create multiple resources with different versions
 	rv1 := node.Generate().Int64()
 	rv2 := node.Generate().Int64()
@@ -2060,7 +2271,7 @@ func TestDataStore_ListResourceKeysAtRevision(t *testing.T) {
 
 		require.Len(t, resultKeys, 3) // resource1 (updated), resource2, resource4
 		names := make(map[string]int64)
-		actions := make(map[string]DataAction)
+		actions := make(map[string]kv.DataAction)
 		for _, result := range resultKeys {
 			names[result.Name] = result.ResourceVersion
 			actions[result.Name] = result.Action
@@ -2151,10 +2362,13 @@ func TestDataStore_ListResourceKeysAtRevision(t *testing.T) {
 	})
 }
 
-func TestDataStore_ListResourceKeysAtRevision_ValidationErrors(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+func TestIntegrationDataStore_ListResourceKeysAtRevision_ValidationErrors(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreListResourceKeysAtRevisionValidationErrors)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreListResourceKeysAtRevisionValidationErrors)
+}
 
+func testDataStoreListResourceKeysAtRevisionValidationErrors(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	tests := []struct {
 		name string
 		key  ListRequestKey
@@ -2193,10 +2407,13 @@ func TestDataStore_ListResourceKeysAtRevision_ValidationErrors(t *testing.T) {
 	}
 }
 
-func TestDataStore_ListResourceKeysAtRevision_EmptyResults(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+func TestIntegrationDataStore_ListResourceKeysAtRevision_EmptyResults(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreListResourceKeysAtRevisionEmptyResults)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreListResourceKeysAtRevisionEmptyResults)
+}
 
+func testDataStoreListResourceKeysAtRevisionEmptyResults(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	listKey := ListRequestKey{
 		Group:     "apps",
 		Resource:  "resources",
@@ -2212,10 +2429,13 @@ func TestDataStore_ListResourceKeysAtRevision_EmptyResults(t *testing.T) {
 	require.Len(t, resultKeys, 0)
 }
 
-func TestDataStore_ListResourceKeysAtRevision_ResourcesNewerThanRevision(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+func TestIntegrationDataStore_ListResourceKeysAtRevision_ResourcesNewerThanRevision(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreListResourceKeysAtRevisionResourcesNewerThanRevision)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreListResourceKeysAtRevisionResourcesNewerThanRevision)
+}
 
+func testDataStoreListResourceKeysAtRevisionResourcesNewerThanRevision(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	// Create a resource with a high resource version
 	rv := node.Generate().Int64()
 	key := DataKey{
@@ -2572,14 +2792,13 @@ func TestGetRequestKey_Validate(t *testing.T) {
 			errorField: "resource",
 		},
 		{
-			name: "missing namespace",
+			name: "valid - missing namespace (cluster-scoped)",
 			key: GetRequestKey{
 				Group:    "apps",
 				Resource: "resources",
 				Name:     "test-resource",
 			},
-			expectErr:  true,
-			errorField: "namespace",
+			expectErr: false,
 		},
 		{
 			name: "missing name",
@@ -2680,10 +2899,13 @@ func TestGetRequestKey_Prefix(t *testing.T) {
 	}
 }
 
-func TestDataStore_GetResourceStats_Comprehensive(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+func TestIntegrationDataStore_GetResourceStats_Comprehensive(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreGetResourceStatsComprehensive)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreGetResourceStatsComprehensive)
+}
 
+func testDataStoreGetResourceStatsComprehensive(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	// Test setup: 3 namespaces × 3 groups × 3 resources × 3 names × 3 versions = 243 total entries
 	// But each name will have only 1 latest version that counts, so 3 × 3 × 3 × 3 = 81 non-deleted resources
 	namespaces := []string{"ns1", "ns2", "ns3"}
@@ -2701,7 +2923,7 @@ func TestDataStore_GetResourceStats_Comprehensive(t *testing.T) {
 					for version := 1; version <= 3; version++ {
 						rv := node.Generate().Int64()
 
-						var action DataAction
+						var action kv.DataAction
 						switch version {
 						case 1:
 							action = DataActionCreated
@@ -2733,7 +2955,7 @@ func TestDataStore_GetResourceStats_Comprehensive(t *testing.T) {
 	require.Equal(t, 243, totalEntries) // 3×3×3×3×3 = 243 total entries
 
 	t.Run("get stats for all namespaces", func(t *testing.T) {
-		stats, err := ds.GetResourceStats(ctx, "", 0)
+		stats, err := ds.GetResourceStats(ctx, NamespacedResource{}, 0)
 		require.NoError(t, err)
 
 		// Should have 27 resource types (3 namespaces × 3 groups × 3 resources)
@@ -2767,7 +2989,7 @@ func TestDataStore_GetResourceStats_Comprehensive(t *testing.T) {
 	})
 
 	t.Run("get stats for specific namespace ns1", func(t *testing.T) {
-		stats, err := ds.GetResourceStats(ctx, "ns1", 0)
+		stats, err := ds.GetResourceStats(ctx, NamespacedResource{Namespace: "ns1"}, 0)
 		require.NoError(t, err)
 
 		// Should have 9 resource types (3 groups × 3 resources for ns1)
@@ -2791,7 +3013,7 @@ func TestDataStore_GetResourceStats_Comprehensive(t *testing.T) {
 	})
 
 	t.Run("get stats for specific namespace ns2", func(t *testing.T) {
-		stats, err := ds.GetResourceStats(ctx, "ns2", 0)
+		stats, err := ds.GetResourceStats(ctx, NamespacedResource{Namespace: "ns2"}, 0)
 		require.NoError(t, err)
 
 		// Should have 9 resource types (3 groups × 3 resources for ns2)
@@ -2806,28 +3028,78 @@ func TestDataStore_GetResourceStats_Comprehensive(t *testing.T) {
 
 	t.Run("get stats with minCount filter", func(t *testing.T) {
 		// With minCount=0, all resources should be included (each has 3 items > 0)
-		stats, err := ds.GetResourceStats(ctx, "", 0)
+		stats, err := ds.GetResourceStats(ctx, NamespacedResource{}, 0)
 		require.NoError(t, err)
 		require.Len(t, stats, 27) // All 27 resource types should be included
 
 		// With minCount=2, all resources should still be included (each has 3 items > 2)
-		stats, err = ds.GetResourceStats(ctx, "", 2)
+		stats, err = ds.GetResourceStats(ctx, NamespacedResource{}, 2)
 		require.NoError(t, err)
 		require.Len(t, stats, 27) // All 27 resource types should still be included
 
 		// With minCount=3, no resources should be included (each has exactly 3 items, not > 3)
-		stats, err = ds.GetResourceStats(ctx, "", 3)
+		stats, err = ds.GetResourceStats(ctx, NamespacedResource{}, 3)
 		require.NoError(t, err)
 		require.Len(t, stats, 0)
 
 		// With minCount=4, no resources should be included (each has only 3 items < 4)
-		stats, err = ds.GetResourceStats(ctx, "", 4)
+		stats, err = ds.GetResourceStats(ctx, NamespacedResource{}, 4)
 		require.NoError(t, err)
 		require.Len(t, stats, 0)
 	})
 
 	t.Run("get stats for non-existent namespace", func(t *testing.T) {
-		stats, err := ds.GetResourceStats(ctx, "non-existent", 0)
+		stats, err := ds.GetResourceStats(ctx, NamespacedResource{Namespace: "non-existent"}, 0)
+		require.NoError(t, err)
+		require.Len(t, stats, 0)
+	})
+
+	t.Run("filter by group only", func(t *testing.T) {
+		stats, err := ds.GetResourceStats(ctx, NamespacedResource{Group: "apps"}, 0)
+		require.NoError(t, err)
+		// 3 namespaces × 3 resources for the "apps" group
+		require.Len(t, stats, 9)
+		for _, stat := range stats {
+			require.Equal(t, "apps", stat.Group)
+			require.Equal(t, int64(3), stat.Count)
+		}
+	})
+
+	t.Run("filter by resource only", func(t *testing.T) {
+		stats, err := ds.GetResourceStats(ctx, NamespacedResource{Resource: "deployments"}, 0)
+		require.NoError(t, err)
+		// 3 namespaces × 3 groups for the "deployments" resource
+		require.Len(t, stats, 9)
+		for _, stat := range stats {
+			require.Equal(t, "deployments", stat.Resource)
+			require.Equal(t, int64(3), stat.Count)
+		}
+	})
+
+	t.Run("filter by group and resource", func(t *testing.T) {
+		stats, err := ds.GetResourceStats(ctx, NamespacedResource{Group: "apps", Resource: "deployments"}, 0)
+		require.NoError(t, err)
+		// 3 namespaces for apps/deployments
+		require.Len(t, stats, 3)
+		for _, stat := range stats {
+			require.Equal(t, "apps", stat.Group)
+			require.Equal(t, "deployments", stat.Resource)
+			require.Equal(t, int64(3), stat.Count)
+		}
+	})
+
+	t.Run("filter by namespace group and resource", func(t *testing.T) {
+		stats, err := ds.GetResourceStats(ctx, NamespacedResource{Namespace: "ns1", Group: "apps", Resource: "deployments"}, 0)
+		require.NoError(t, err)
+		require.Len(t, stats, 1)
+		require.Equal(t, "ns1", stats[0].Namespace)
+		require.Equal(t, "apps", stats[0].Group)
+		require.Equal(t, "deployments", stats[0].Resource)
+		require.Equal(t, int64(3), stats[0].Count)
+	})
+
+	t.Run("filter by non-existent group", func(t *testing.T) {
+		stats, err := ds.GetResourceStats(ctx, NamespacedResource{Group: "non-existent"}, 0)
 		require.NoError(t, err)
 		require.Len(t, stats, 0)
 	})
@@ -2849,7 +3121,7 @@ func TestDataStore_GetResourceStats_Comprehensive(t *testing.T) {
 		require.NoError(t, err)
 
 		// Get stats for ns1 - apps/deployments should now have 2 items instead of 3
-		stats, err := ds.GetResourceStats(ctx, "ns1", 0)
+		stats, err := ds.GetResourceStats(ctx, NamespacedResource{Namespace: "ns1"}, 0)
 		require.NoError(t, err)
 
 		// Find the apps/deployments stat
@@ -2875,7 +3147,7 @@ func TestDataStore_GetResourceStats_Comprehensive(t *testing.T) {
 	})
 
 	t.Run("verify resource versions are meaningful", func(t *testing.T) {
-		stats, err := ds.GetResourceStats(ctx, "ns1", 0)
+		stats, err := ds.GetResourceStats(ctx, NamespacedResource{Namespace: "ns1"}, 0)
 		require.NoError(t, err)
 
 		// All ResourceVersions should be positive and reasonable
@@ -2887,10 +3159,13 @@ func TestDataStore_GetResourceStats_Comprehensive(t *testing.T) {
 	})
 }
 
-func TestDataStore_getGroupResources(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+func TestIntegrationDataStore_getGroupResources(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreGetGroupResources)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreGetGroupResources)
+}
 
+func testDataStoreGetGroupResources(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	// Create test data with multiple group/resource combinations
 	testData := []struct {
 		group     string
@@ -2919,7 +3194,7 @@ func TestDataStore_getGroupResources(t *testing.T) {
 			Folder:          "test-folder",
 		}
 
-		err := ds.Save(ctx, dataKey, bytes.NewReader([]byte(fmt.Sprintf("content-%d", i))))
+		err := ds.Save(ctx, dataKey, bytes.NewReader(fmt.Appendf(nil, "content-%d", i)))
 		require.NoError(t, err)
 	}
 
@@ -2950,12 +3225,147 @@ func TestDataStore_getGroupResources(t *testing.T) {
 	}
 }
 
-func TestDataStore_BatchDelete(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+func TestIntegrationDataStore_GetResourceStatsWithLimit(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreGetResourceStatsWithLimit)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreGetResourceStatsWithLimit)
+}
 
+func testDataStoreGetResourceStatsWithLimit(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
+
+	save := func(ns, name string, action kv.DataAction) {
+		rv := node.Generate().Int64()
+		err := ds.Save(ctx, DataKey{
+			Namespace:       ns,
+			Group:           "apps",
+			Resource:        "deployments",
+			Name:            name,
+			ResourceVersion: rv,
+			Action:          action,
+			Folder:          "f",
+		}, bytes.NewReader([]byte("content")))
+		require.NoError(t, err)
+	}
+
+	// ns-big has 8 live resources; ns-small has 3 live plus one that was deleted.
+	// ns-big sorts before ns-small, so the scan hits the big namespace first.
+	for i := range 8 {
+		save("ns-big", fmt.Sprintf("name-%02d", i), DataActionCreated)
+	}
+	for i := range 3 {
+		save("ns-small", fmt.Sprintf("name-%02d", i), DataActionCreated)
+	}
+	save("ns-small", "gone", DataActionCreated)
+	save("ns-small", "gone", DataActionDeleted)
+	// Recreated resource: latest event is a create, so it counts as live.
+	save("ns-small", "back", DataActionCreated)
+	save("ns-small", "back", DataActionDeleted)
+	save("ns-small", "back", DataActionCreated)
+
+	byNamespace := func(stats []ResourceStats) map[string]int64 {
+		out := map[string]int64{}
+		for _, s := range stats {
+			require.Equal(t, "apps", s.Group)
+			require.Equal(t, "deployments", s.Resource)
+			out[s.Namespace] = s.Count
+		}
+		return out
+	}
+
+	// Exact counts (no limit): deleted resource is excluded.
+	exact, err := ds.GetResourceStats(ctx, NamespacedResource{}, 0)
+	require.NoError(t, err)
+	// ns-small: 3 singles + "gone" (deleted, excluded) + "back" (recreated, live) = 4.
+	require.Equal(t, map[string]int64{"ns-big": 8, "ns-small": 4}, byNamespace(exact))
+
+	// With a limit of 5: ns-big is capped (counted early-exit, not the full 8),
+	// ns-small stays exact because it is below the limit.
+	const countLimit = 5
+	capped, err := ds.GetResourceStatsWithLimit(ctx, NamespacedResource{}, 0, countLimit)
+	require.NoError(t, err)
+	got := byNamespace(capped)
+	require.Contains(t, got, "ns-big")
+	require.Contains(t, got, "ns-small")
+	require.GreaterOrEqual(t, got["ns-big"], int64(countLimit))
+	require.Less(t, got["ns-big"], int64(8), "large namespace should be capped, not fully counted")
+	require.Equal(t, int64(4), got["ns-small"], "namespace below the limit should be exact")
+
+	// minCount still excludes small namespaces when a valid countLimit (> minCount)
+	// caps a large one: ns-big (8 live) is capped and passes, ns-small (4 live) is
+	// excluded.
+	filtered, err := ds.GetResourceStatsWithLimit(ctx, NamespacedResource{}, 4, 6)
+	require.NoError(t, err)
+	gotFiltered := byNamespace(filtered)
+	require.GreaterOrEqual(t, gotFiltered["ns-big"], int64(6))
+	require.Less(t, gotFiltered["ns-big"], int64(8), "large namespace should be capped")
+	require.NotContains(t, gotFiltered, "ns-small", "namespace at or below minCount must be excluded")
+
+	// countLimit <= 0 behaves like the exact path.
+	unlimited, err := ds.GetResourceStatsWithLimit(ctx, NamespacedResource{}, 0, 0)
+	require.NoError(t, err)
+	require.Equal(t, map[string]int64{"ns-big": 8, "ns-small": 4}, byNamespace(unlimited))
+}
+
+func TestIntegrationDataStore_GetResourceStatsWithLimitClusterScoped(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreGetResourceStatsWithLimitClusterScoped)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreGetResourceStatsWithLimitClusterScoped)
+}
+
+// Cluster-scoped resources have keys with no namespace segment (Namespace == "").
+// They must be counted by the exact path, and the limited path must cap them and
+// terminate rather than re-scanning the same keys forever.
+func testDataStoreGetResourceStatsWithLimitClusterScoped(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
+
+	save := func(name string) {
+		rv := node.Generate().Int64()
+		err := ds.Save(ctx, DataKey{
+			Group:           "apps",
+			Resource:        "deployments",
+			Name:            name,
+			ResourceVersion: rv,
+			Action:          DataActionCreated,
+			Folder:          "f",
+		}, bytes.NewReader([]byte("content")))
+		require.NoError(t, err)
+	}
+	for i := range 8 {
+		save(fmt.Sprintf("item-%02d", i))
+	}
+
+	find := func(stats []ResourceStats) *ResourceStats {
+		for i := range stats {
+			if stats[i].Resource == "deployments" {
+				require.Equal(t, "", stats[i].Namespace, "cluster-scoped stats have empty namespace")
+				return &stats[i]
+			}
+		}
+		return nil
+	}
+
+	exact, err := ds.GetResourceStats(ctx, NamespacedResource{}, 0)
+	require.NoError(t, err)
+	cs := find(exact)
+	require.NotNil(t, cs, "cluster-scoped resource must appear in exact stats")
+	require.Equal(t, int64(8), cs.Count)
+
+	capped, err := ds.GetResourceStatsWithLimit(ctx, NamespacedResource{}, 0, 5)
+	require.NoError(t, err)
+	cs = find(capped)
+	require.NotNil(t, cs, "cluster-scoped resource must appear in limited stats")
+	require.GreaterOrEqual(t, cs.Count, int64(5))
+	require.Less(t, cs.Count, int64(8), "cluster-scoped count should be capped")
+}
+
+func TestIntegrationDataStore_BatchDelete(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreBatchDelete)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreBatchDelete)
+}
+
+func testDataStoreBatchDelete(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	keys := make([]DataKey, 95)
-	for i := 0; i < 95; i++ {
+	for i := range 95 {
 		rv := node.Generate().Int64()
 		keys[i] = DataKey{
 			Namespace:       "test-namespace",
@@ -2971,11 +3381,11 @@ func TestDataStore_BatchDelete(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	err := ds.batchDelete(ctx, keys)
+	err := ds.BatchDelete(ctx, keys)
 	require.NoError(t, err)
 
 	// Verify all events were deleted
-	for i := 0; i < 95; i++ {
+	for i := range 95 {
 		_, err := ds.Get(ctx, DataKey{
 			Namespace: "test-namespace",
 			Group:     "test-group",
@@ -2986,16 +3396,19 @@ func TestDataStore_BatchDelete(t *testing.T) {
 	}
 }
 
-func TestDataStore_BatchGet(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+func TestIntegrationDataStore_BatchGet(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreBatchGet)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreBatchGet)
+}
 
+func testDataStoreBatchGet(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 	t.Run("batch get multiple existing keys", func(t *testing.T) {
 		// Create test data
 		keys := make([]DataKey, 5)
 		expectedContent := make(map[string]string)
 
-		for i := 0; i < 5; i++ {
+		for i := range 5 {
 			rv := node.Generate().Int64()
 			keys[i] = DataKey{
 				Namespace:       "test-namespace",
@@ -3034,8 +3447,8 @@ func TestDataStore_BatchGet(t *testing.T) {
 
 	t.Run("batch get with some non-existent keys", func(t *testing.T) {
 		// Create 3 existing keys
-		existingKeys := make([]DataKey, 3)
-		for i := 0; i < 3; i++ {
+		existingKeys := make([]DataKey, 3) //nolint:prealloc
+		for i := range 3 {
 			rv := node.Generate().Int64()
 			existingKeys[i] = DataKey{
 				Namespace:       "test-namespace",
@@ -3046,13 +3459,13 @@ func TestDataStore_BatchGet(t *testing.T) {
 				Action:          DataActionCreated,
 				Folder:          "test-folder",
 			}
-			err := ds.Save(ctx, existingKeys[i], bytes.NewReader([]byte(fmt.Sprintf("value-%d", i))))
+			err := ds.Save(ctx, existingKeys[i], bytes.NewReader(fmt.Appendf(nil, "value-%d", i)))
 			require.NoError(t, err)
 		}
 
 		// Create 2 non-existent keys (not saved to datastore)
 		nonExistentKeys := make([]DataKey, 2)
-		for i := 0; i < 2; i++ {
+		for i := range 2 {
 			rv := node.Generate().Int64()
 			nonExistentKeys[i] = DataKey{
 				Namespace:       "test-namespace",
@@ -3093,7 +3506,7 @@ func TestDataStore_BatchGet(t *testing.T) {
 		keys := make([]DataKey, numKeys)
 		expectedContent := make(map[string]string)
 
-		for i := 0; i < numKeys; i++ {
+		for i := range numKeys {
 			rv := node.Generate().Int64()
 			keys[i] = DataKey{
 				Namespace:       "batch-test",
@@ -3131,109 +3544,120 @@ func TestDataStore_BatchGet(t *testing.T) {
 	})
 }
 
-func TestDataStore_GetLatestAndPredecessor(t *testing.T) {
-	ds := setupTestDataStore(t)
-	ctx := context.Background()
+func TestIsSnowflake(t *testing.T) {
+	created2017 := time.Date(2017, 3, 26, 17, 3, 40, 0, time.UTC)
+	micro2017 := created2017.UnixMicro()
+	snowflake2017 := rvmanager.SnowflakeFromRV(micro2017)
 
-	resourceKey := ListRequestKey{
-		Namespace: "test-namespace",
-		Group:     "test-group",
-		Resource:  "test-resource",
-		Name:      "test-name",
+	require.Less(t, snowflake2017, int64(1e18),
+		"sanity: a pre-2018 snowflake must fall below the old 1e18 threshold")
+	require.Equal(t, micro2017, rvmanager.RVFromSnowflake(snowflake2017),
+		"sanity: the micro-RV and key_path snowflake must round-trip")
+
+	tests := []struct {
+		name string
+		rv   int64
+		want bool
+	}{
+		{"zero", 0, false},
+		{"legacy micro-RV from 2017", micro2017, false},
+		{"recent legacy micro-RV", time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC).UnixMicro(), false},
+		{"far-future legacy micro-RV (year 2200)", time.Date(2200, 1, 1, 0, 0, 0, 0, time.UTC).UnixMicro(), false},
+		// Regression: a snowflake from a pre-2018 timestamp is < 1e18 and was
+		// previously misclassified as a legacy micro-RV.
+		{"snowflake from 2017 timestamp", snowflake2017, true},
+		{"snowflake from 2013 timestamp", rvmanager.SnowflakeFromRV(time.Date(2013, 1, 1, 0, 0, 0, 0, time.UTC).UnixMicro()), true},
+		{"modern snowflake from 2025 timestamp", rvmanager.SnowflakeFromRV(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC).UnixMicro()), true},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, IsSnowflake(tt.rv))
+		})
+	}
+}
 
-	t.Run("returns latest and predecessor when multiple versions exist", func(t *testing.T) {
-		// Create test data with multiple versions
-		rv1 := node.Generate().Int64()
-		rv2 := node.Generate().Int64()
-		rv3 := node.Generate().Int64()
+// TestToSnowflakeRVIdempotent verifies that a value that is already a snowflake
+// must pass through toSnowflakeRV unchanged, including when it derives from an
+// old (pre-2018) timestamp and is therefore numerically below 1e18.
+func TestToSnowflakeRVIdempotent(t *testing.T) {
+	cases := []struct {
+		name      string
+		snowflake int64
+	}{
+		{"snowflake from 2017 timestamp", rvmanager.SnowflakeFromRV(time.Date(2017, 3, 26, 17, 3, 40, 0, time.UTC).UnixMicro())},
+		{"snowflake from 2014 timestamp", rvmanager.SnowflakeFromRV(time.Date(2014, 6, 1, 0, 0, 0, 0, time.UTC).UnixMicro())},
+		{"snowflake from 2025 timestamp", rvmanager.SnowflakeFromRV(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC).UnixMicro())},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.snowflake, ToSnowflakeRV(tt.snowflake),
+				"toSnowflakeRV must not re-encode a value that is already a snowflake")
+		})
+	}
+}
 
-		versions := []int64{rv1, rv2, rv3}
+func TestIntegrationDataStore_ListStoredResources(t *testing.T) {
+	runDataStoreTestWith(t, "badger", setupTestDataStore, testDataStoreListStoredResources)
+	runDataStoreTestWith(t, "sqlkv", setupTestDataStoreSqlKv, testDataStoreListStoredResources)
+}
 
-		// Save all versions
-		for _, version := range versions {
-			dataKey := DataKey{
-				Namespace:       resourceKey.Namespace,
-				Group:           resourceKey.Group,
-				Resource:        resourceKey.Resource,
-				Name:            resourceKey.Name,
-				ResourceVersion: version,
-				Action:          DataActionCreated,
-			}
+func testDataStoreListStoredResources(t *testing.T, ctx context.Context, ds *dataStore) {
+	testutil.SkipIntegrationTestInShortMode(t)
 
-			err := ds.Save(ctx, dataKey, bytes.NewReader([]byte(fmt.Sprintf("version-%d", version))))
-			require.NoError(t, err)
-		}
-
-		// Get latest and predecessor
-		latest, predecessor, err := ds.GetLatestAndPredecessor(ctx, resourceKey)
-		require.NoError(t, err)
-
-		// Verify latest is rv3 (highest)
-		require.Equal(t, rv3, latest.ResourceVersion)
-		require.Equal(t, resourceKey.Namespace, latest.Namespace)
-		require.Equal(t, resourceKey.Group, latest.Group)
-		require.Equal(t, resourceKey.Resource, latest.Resource)
-		require.Equal(t, resourceKey.Name, latest.Name)
-
-		// Verify predecessor is rv2 (second highest)
-		require.Equal(t, rv2, predecessor.ResourceVersion)
-		require.Equal(t, resourceKey.Namespace, predecessor.Namespace)
-		require.Equal(t, resourceKey.Group, predecessor.Group)
-		require.Equal(t, resourceKey.Resource, predecessor.Resource)
-		require.Equal(t, resourceKey.Name, predecessor.Name)
-	})
-
-	t.Run("returns latest with empty predecessor when only one version exists", func(t *testing.T) {
-		singleResourceKey := ListRequestKey{
-			Namespace: "single-namespace",
-			Group:     "single-group",
-			Resource:  "single-resource",
-			Name:      "single-name",
-		}
-
-		rv := node.Generate().Int64()
-		dataKey := DataKey{
-			Namespace:       singleResourceKey.Namespace,
-			Group:           singleResourceKey.Group,
-			Resource:        singleResourceKey.Resource,
-			Name:            singleResourceKey.Name,
-			ResourceVersion: rv,
+	save := func(ns, group, resource, name string) {
+		key := DataKey{
+			Namespace:       ns,
+			Group:           group,
+			Resource:        resource,
+			Name:            name,
+			ResourceVersion: node.Generate().Int64(),
 			Action:          DataActionCreated,
 		}
+		require.NoError(t, ds.Save(ctx, key, bytes.NewReader([]byte("v"))))
+	}
 
-		err := ds.Save(ctx, dataKey, bytes.NewReader([]byte("single-version")))
+	sortFunc := func(a, b NamespacedResource) int {
+		if a.Namespace != b.Namespace {
+			return strings.Compare(a.Namespace, b.Namespace)
+		}
+		if a.Group != b.Group {
+			return strings.Compare(a.Group, b.Group)
+		}
+		return strings.Compare(a.Resource, b.Resource)
+	}
+
+	// Two objects of the same group/resource in ns1 must be reported once.
+	save("ns1", "apps", "deployments", "d1")
+	save("ns1", "apps", "deployments", "d2")
+	save("ns1", "apps", "services", "s1")
+	save("ns2", "apps", "deployments", "d1")
+
+	t.Run("namespace filter returns distinct identities", func(t *testing.T) {
+		got, err := ds.ListStoredResources(ctx, NamespacedResource{Namespace: "ns1"})
 		require.NoError(t, err)
-
-		// Get latest and predecessor
-		latest, predecessor, err := ds.GetLatestAndPredecessor(ctx, singleResourceKey)
-		require.NoError(t, err)
-
-		// Verify latest is correct
-		require.Equal(t, rv, latest.ResourceVersion)
-		require.Equal(t, singleResourceKey.Namespace, latest.Namespace)
-		require.Equal(t, singleResourceKey.Group, latest.Group)
-		require.Equal(t, singleResourceKey.Resource, latest.Resource)
-		require.Equal(t, singleResourceKey.Name, latest.Name)
-
-		// Verify predecessor is empty (ResourceVersion == 0)
-		require.Equal(t, int64(0), predecessor.ResourceVersion)
-		require.Empty(t, predecessor.Namespace)
-		require.Empty(t, predecessor.Group)
-		require.Empty(t, predecessor.Resource)
-		require.Empty(t, predecessor.Name)
+		slices.SortFunc(got, sortFunc)
+		require.Equal(t, []NamespacedResource{
+			{Namespace: "ns1", Group: "apps", Resource: "deployments"},
+			{Namespace: "ns1", Group: "apps", Resource: "services"},
+		}, got)
 	})
 
-	t.Run("returns error for non-existent resource", func(t *testing.T) {
-		nonExistentKey := ListRequestKey{
-			Namespace: "non-existent-namespace",
-			Group:     "non-existent-group",
-			Resource:  "non-existent-resource",
-			Name:      "non-existent-name",
-		}
+	t.Run("resource filter is scoped to the namespace", func(t *testing.T) {
+		got, err := ds.ListStoredResources(ctx, NamespacedResource{Namespace: "ns1", Resource: "services"})
+		require.NoError(t, err)
+		require.Equal(t, []NamespacedResource{
+			{Namespace: "ns1", Group: "apps", Resource: "services"},
+		}, got)
+	})
 
-		_, _, err := ds.GetLatestAndPredecessor(ctx, nonExistentKey)
+	t.Run("non-existent namespace is empty", func(t *testing.T) {
+		got, err := ds.ListStoredResources(ctx, NamespacedResource{Namespace: "missing"})
+		require.NoError(t, err)
+		require.Empty(t, got)
+	})
+
+	t.Run("empty namespace is rejected", func(t *testing.T) {
+		_, err := ds.ListStoredResources(ctx, NamespacedResource{})
 		require.Error(t, err)
-		require.Equal(t, ErrNotFound, err)
 	})
 }

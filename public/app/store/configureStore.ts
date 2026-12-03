@@ -1,13 +1,20 @@
-import { configureStore as reduxConfigureStore, createListenerMiddleware } from '@reduxjs/toolkit';
+import {
+  configureStore as reduxConfigureStore,
+  createListenerMiddleware,
+  type ReducersMapObject,
+} from '@reduxjs/toolkit';
 import { setupListeners } from '@reduxjs/toolkit/query';
-import { Middleware } from 'redux';
+import { type Middleware } from 'redux';
 
-import { notificationsAPIv0alpha1, rulesAPIv0alpha1 } from '@grafana/alerting/unstable';
+import { generatedAPI as migrateToCloudAPI } from '@grafana/api-clients/internal/rtkq/legacy/migrate-to-cloud';
+import { generatedAPI as preferencesUserAPI } from '@grafana/api-clients/internal/rtkq/legacy/preferences/user';
 import { allMiddleware as allApiClientMiddleware } from '@grafana/api-clients/rtkq';
+import { generatedAPI as preferencesAPI, type Preferences } from '@grafana/api-clients/rtkq/preferences/v1';
 import { legacyAPI } from 'app/api/clients/legacy';
+import { scopeAPIv0alpha1 } from 'app/api/clients/scope/v0alpha1';
 import { browseDashboardsAPI } from 'app/features/browse-dashboards/api/browseDashboardsAPI';
 import { publicDashboardApi } from 'app/features/dashboard/api/publicDashboardApi';
-import { StoreState } from 'app/types/store';
+import { type StoreState } from 'app/types/store';
 
 import { buildInitialState } from '../core/reducers/navModel';
 import { addReducer, createRootReducer } from '../core/reducers/root';
@@ -15,7 +22,7 @@ import { alertingApi } from '../features/alerting/unified/api/alertingApi';
 
 import { setStore } from './store';
 
-export function addRootReducer(reducers: any) {
+export function addRootReducer(reducers: ReducersMapObject) {
   // this is ok now because we add reducers before configureStore is called
   // in the future if we want to add reducers during runtime
   // we'll have to solve this in a more dynamic way
@@ -29,22 +36,41 @@ export function addExtraMiddleware(middleware: Middleware) {
   extraMiddleware.push(middleware);
 }
 
-export function configureStore(initialState?: Partial<StoreState>) {
+export interface ConfigureStoreOptions {
+  // Preferences fetched during boot (see initPreferences). Seeded into the RTK
+  // Query cache so useMergedPreferencesQuery serves the cached entry instead of
+  // issuing a duplicate preferences/merged request.
+  mergedPreferences?: Preferences;
+}
+
+export function configureStore(initialState?: Partial<StoreState>, options?: ConfigureStoreOptions) {
   const store = reduxConfigureStore({
     reducer: createRootReducer(),
     middleware: (getDefaultMiddleware) =>
       getDefaultMiddleware({ thunk: true, serializableCheck: false, immutableCheck: false }).concat(
         listenerMiddleware.middleware,
+
         // older internal alerting API client
         alertingApi.middleware,
-        // @grafana/alerting clients for managing (Alertmanager) notification entities and rules
-        notificationsAPIv0alpha1.middleware,
-        rulesAPIv0alpha1.middleware,
-        // other Grafana core APIs
+
+        // API clients that are not in the api-clients package
+        // Anything here is likely to be deprecated
         publicDashboardApi.middleware,
         browseDashboardsAPI.middleware,
+
+        // Legacy API clients that come from the api-clients package
+        // (these are not exported in the same way as we avoid including them in the published package)
         legacyAPI.middleware,
+        migrateToCloudAPI.middleware,
+        preferencesUserAPI.middleware,
+
+        // Enterprise API clients from the api-clients package
+        scopeAPIv0alpha1.middleware,
+
+        // All api-clients from the api-clients package
         ...allApiClientMiddleware,
+
+        // Any additional other middleware, configured from enterprise
         ...extraMiddleware
       ),
     devTools: process.env.NODE_ENV !== 'production',
@@ -56,6 +82,10 @@ export function configureStore(initialState?: Partial<StoreState>) {
 
   // this enables "refetchOnFocus" and "refetchOnReconnect" for RTK Query
   setupListeners(store.dispatch);
+
+  if (options?.mergedPreferences) {
+    store.dispatch(preferencesAPI.util.upsertQueryData('mergedPreferences', undefined, options.mergedPreferences));
+  }
 
   setStore(store);
   return store;

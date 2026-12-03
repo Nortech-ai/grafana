@@ -1,78 +1,79 @@
-import { css } from '@emotion/css';
-import { debounce, isEqual } from 'lodash';
-import { useCallback, useEffect, useRef } from 'react';
+import { css, cx } from '@emotion/css';
+import { compact, isEqual } from 'lodash';
+import { useCallback, useEffect, useMemo } from 'react';
+import { useDebounce } from 'react-use';
 
-import { ContactPointSelector as GrafanaManagedContactPointSelector } from '@grafana/alerting/unstable';
+import {
+  ContactPointSelector as GrafanaManagedContactPointSelector,
+  RoutingTreeSelector,
+} from '@grafana/alerting/unstable';
+import { type RoutingTree } from '@grafana/api-clients/rtkq/notifications.alerting/v1beta1';
+import { type GrafanaTheme2 } from '@grafana/data';
+import { selectors } from '@grafana/e2e-selectors';
 import { Trans, t } from '@grafana/i18n';
-import { Button, Field, Icon, Input, Label, Stack, Text, Tooltip, useStyles2 } from '@grafana/ui';
-import { AlertmanagerAction, useAlertmanagerAbility } from 'app/features/alerting/unified/hooks/useAbilities';
-import { ObjectMatcher, RouteWithID } from 'app/plugins/datasource/alertmanager/types';
+import { Button, Field, Icon, Input, Label, Stack, Tooltip, useStyles2 } from '@grafana/ui';
+import { ContactPointAction } from 'app/features/alerting/unified/hooks/abilities/types';
+import { type ObjectMatcher, type RouteWithID } from 'app/plugins/datasource/alertmanager/types';
 
+import { useContactPointAbility } from '../../hooks/abilities/alertmanager/useContactPointAbility';
 import { useURLSearchParams } from '../../hooks/useURLSearchParams';
 import { useAlertmanager } from '../../state/AlertmanagerContext';
 import { matcherToObjectMatcher } from '../../utils/alertmanager';
-import {
-  normalizeMatchers,
-  parsePromQLStyleMatcherLoose,
-  parsePromQLStyleMatcherLooseSafe,
-  unquoteIfRequired,
-} from '../../utils/matchers';
+import { normalizeMatchers, parsePromQLStyleMatcherLoose, unquoteIfRequired } from '../../utils/matchers';
 
 import { ExternalAlertmanagerContactPointSelector } from './ContactPointSelector';
 
 interface NotificationPoliciesFilterProps {
   onChangeMatchers: (labels: ObjectMatcher[]) => void;
   onChangeReceiver: (receiver: string | undefined) => void;
-  matchingCount: number;
 }
 
-const NotificationPoliciesFilter = ({
-  onChangeReceiver,
-  onChangeMatchers,
-  matchingCount,
-}: NotificationPoliciesFilterProps) => {
-  const [contactPointsSupported, canSeeContactPoints] = useAlertmanagerAbility(AlertmanagerAction.ViewContactPoint);
+const NotificationPoliciesFilter = ({ onChangeReceiver, onChangeMatchers }: NotificationPoliciesFilterProps) => {
+  const { granted: canSeeContactPoints } = useContactPointAbility({ action: ContactPointAction.View });
   const { isGrafanaAlertmanager } = useAlertmanager();
   const [searchParams, setSearchParams] = useURLSearchParams();
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const { queryString, contactPoint } = getNotificationPoliciesFilters(searchParams);
+  const { hasFilters, clearFilters, selectedPolicyTreeNames } = useNotificationPoliciesFilters();
   const styles = useStyles2(getStyles);
 
-  const handleChangeLabels = useCallback(() => debounce(onChangeMatchers, 500), [onChangeMatchers]);
+  const matchers = useMemo(() => parseNotificationPolicyMatchers(queryString ?? ''), [queryString]);
+
+  useDebounce(
+    () => {
+      onChangeMatchers(matchers);
+    },
+    500,
+    [matchers, onChangeMatchers]
+  );
 
   useEffect(() => {
     onChangeReceiver(contactPoint);
   }, [contactPoint, onChangeReceiver]);
 
-  useEffect(() => {
-    const matchers = parsePromQLStyleMatcherLooseSafe(queryString ?? '').map(matcherToObjectMatcher);
-    handleChangeLabels()(matchers);
-  }, [handleChangeLabels, queryString]);
-
-  const clearFilters = useCallback(() => {
-    if (searchInputRef.current) {
-      searchInputRef.current.value = '';
-    }
-    setSearchParams({ contactPoint: '', queryString: undefined });
-  }, [setSearchParams]);
-
-  const hasFilters = queryString || contactPoint;
+  const handlePolicyTreeFilterChange = useCallback(
+    (trees: RoutingTree[]) => {
+      const names = compact(trees.map((tree) => tree.metadata.name));
+      setSearchParams({ includeTree: names.length > 0 ? names : undefined });
+    },
+    [setSearchParams]
+  );
 
   let inputValid = Boolean(queryString && queryString.length > 3);
   try {
     if (!queryString) {
       inputValid = true;
     } else {
-      parsePromQLStyleMatcherLoose(queryString);
+      parsePromQLStyleMatcherLoose(queryString, { trimValue: true });
     }
   } catch (err) {
     inputValid = false;
   }
 
   return (
-    <Stack direction="row" alignItems="flex-end" gap={1}>
+    <Stack direction="row" alignItems="flex-end" gap={1} grow={1}>
       <Field
-        className={styles.noBottom}
+        noMargin
+        className={styles.formField}
         label={
           <Label>
             <Stack gap={0.5}>
@@ -80,7 +81,7 @@ const NotificationPoliciesFilter = ({
               <Tooltip
                 content={
                   <Trans i18nKey="alerting.policies.filter-description">
-                    Filter notification policies by using a comma separated list of matchers, e.g.:
+                    Filter routes by using a comma separated list of matchers, e.g.:
                     <pre>severity=critical, region=EMEA</pre>
                   </Trans>
                 }
@@ -94,21 +95,20 @@ const NotificationPoliciesFilter = ({
         error={!inputValid ? 'Query must use valid matcher syntax' : null}
       >
         <Input
-          ref={searchInputRef}
-          data-testid="search-query-input"
+          data-testid={selectors.pages.Alerting.searchInput}
           placeholder={t('alerting.notification-policies-filter.search-query-input-placeholder-search', 'Search')}
-          width={46}
           prefix={<Icon name="search" />}
           onChange={(event) => {
             setSearchParams({ queryString: event.currentTarget.value });
           }}
-          defaultValue={queryString}
+          value={queryString ?? ''}
         />
       </Field>
-      {contactPointsSupported && canSeeContactPoints && (
+      {canSeeContactPoints && (
         <Field
-          label={t('alerting.notification-policies-filter.label-search-by-contact-point', 'Search by contact point')}
-          style={{ marginBottom: 0 }}
+          label={t('alerting.notification-policies-filter.label-search-by-contact-point', 'Contact point')}
+          className={cx(styles.formField, styles.contactPointField)}
+          noMargin
         >
           {isGrafanaAlertmanager ? (
             <GrafanaManagedContactPointSelector
@@ -125,7 +125,6 @@ const NotificationPoliciesFilter = ({
                   setSearchParams({ contactPoint: contactPoint.spec.title });
                 }
               }}
-              width={28}
               isClearable
               value={searchParams.get('contactPoint') ?? undefined}
             />
@@ -137,7 +136,7 @@ const NotificationPoliciesFilter = ({
                 onChange: (option) => {
                   setSearchParams({ contactPoint: option?.value?.name });
                 },
-                width: 28,
+                width: 'auto',
                 isClearable: true,
                 placeholder: t(
                   'alerting.notification-policies-filter.placeholder-search-by-contact-point',
@@ -149,21 +148,42 @@ const NotificationPoliciesFilter = ({
           )}
         </Field>
       )}
+      {isGrafanaAlertmanager && (
+        <Field
+          label={t('alerting.multiple-policies-view.policy-tree-filter-label', 'Policy')}
+          noMargin
+          className={styles.formField}
+        >
+          <RoutingTreeSelector
+            multi
+            value={selectedPolicyTreeNames}
+            onChange={handlePolicyTreeFilterChange}
+            placeholder={t('alerting.multiple-policies-view.policy-tree-filter-placeholder', 'Select policy trees')}
+            minWidth={20}
+          />
+        </Field>
+      )}
       {hasFilters && (
-        <Stack alignItems="center">
-          <Button variant="secondary" icon="times" onClick={clearFilters}>
-            <Trans i18nKey="alerting.common.clear-filters">Clear filters</Trans>
-          </Button>
-          <Text variant="bodySmall" color="secondary">
-            {matchingCount === 0 && 'No policies matching filters.'}
-            {matchingCount === 1 && `${matchingCount} policy matches the filters.`}
-            {matchingCount > 1 && `${matchingCount} policies match the filters.`}
-          </Text>
-        </Stack>
+        <Button variant="secondary" icon="times" onClick={clearFilters}>
+          <Trans i18nKey="alerting.common.clear-filters">Clear filters</Trans>
+        </Button>
       )}
     </Stack>
   );
 };
+
+function getStyles(theme: GrafanaTheme2) {
+  return {
+    formField: css({
+      flexGrow: 1,
+    }),
+    // The single-select Combobox only applies minWidth when it's auto sizing, so keep the
+    // floor here instead of passing it as a prop.
+    contactPointField: css({
+      minWidth: theme.spacing(15),
+    }),
+  };
+}
 
 /**
  * Find a list of route IDs that match given input filters
@@ -206,6 +226,14 @@ export function findRoutesMatchingPredicate(
   return matchingRouteIdsWithPath;
 }
 
+function parseNotificationPolicyMatchers(query: string): ObjectMatcher[] {
+  try {
+    return parsePromQLStyleMatcherLoose(query, { trimValue: true }).map(matcherToObjectMatcher);
+  } catch {
+    return [];
+  }
+}
+
 export function findRoutesByMatchers(route: RouteWithID, labelMatchersFilter: ObjectMatcher[]): boolean {
   const filters = labelMatchersFilter.map(unquoteMatchersIfRequired);
   const routeMatchers = normalizeMatchers(route).map(unquoteMatchersIfRequired);
@@ -226,10 +254,21 @@ const getNotificationPoliciesFilters = (searchParams: URLSearchParams) => ({
   contactPoint: searchParams.get('contactPoint') ?? undefined,
 });
 
-const getStyles = () => ({
-  noBottom: css({
-    marginBottom: 0,
-  }),
-});
+export function useNotificationPoliciesFilters() {
+  const [searchParams, setSearchParams] = useURLSearchParams();
+  const { queryString, contactPoint } = getNotificationPoliciesFilters(searchParams);
+
+  const selectedPolicyTreeNames = useMemo(() => searchParams.getAll('includeTree').filter(Boolean), [searchParams]);
+
+  const labelMatchers = useMemo(() => parseNotificationPolicyMatchers(queryString ?? ''), [queryString]);
+
+  const hasFilters = Boolean(queryString || contactPoint || selectedPolicyTreeNames.length > 0);
+
+  const clearFilters = useCallback(() => {
+    setSearchParams({ contactPoint: undefined, queryString: undefined, includeTree: undefined });
+  }, [setSearchParams]);
+
+  return { hasFilters, clearFilters, selectedPolicyTreeNames, contactPoint, labelMatchers };
+}
 
 export { NotificationPoliciesFilter };

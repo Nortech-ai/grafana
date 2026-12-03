@@ -1,6 +1,6 @@
-import { WithAccessControlMetadata } from '@grafana/data';
+import { type WithAccessControlMetadata } from '@grafana/data';
 
-import { ManagerKind } from '../features/apiserver/types';
+import { type ManagerKind } from '../features/apiserver/types';
 
 export interface FolderListItemDTO {
   uid: string;
@@ -22,6 +22,8 @@ export interface FolderDTO extends WithAccessControlMetadata {
   id: number;
   parentUid?: string;
   managedBy?: ManagerKind;
+  /** Identity of the managing system (`grafana.app/managerId`), e.g. the repository name. Only set by the app platform API. */
+  managerId?: string;
 
   // The API does actually return a full FolderDTO here, but we want to restrict it to just a few properties
   parents?: FolderParent[];
@@ -36,39 +38,30 @@ export interface FolderDTO extends WithAccessControlMetadata {
 /** Minimal data required to create a new folder */
 export type NewFolder = Pick<FolderDTO, 'title' | 'parentUid'>;
 
-export interface FolderState {
-  id: number;
-  uid: string;
-  title: string;
-  url: string;
-  canSave: boolean;
-  canDelete: boolean;
-  hasChanged: boolean;
-  version: number;
-}
-
 /**
  * API response from `/api/folders/${folderUID}/counts`
- * @deprecated The properties here are inconsistently named with App Platform API responses.
- * Avoid using this type as it will be removed after app platform folder migration is complete
+ * Supports both the current resource-style keys and older legacy aliases, which depends on whether the unified storage
+ * is used or not. Also, the API does not exactly guarantee the shape or keys as it does it dynamically based on
+ * existing resource types.
  */
 export interface DescendantCountDTO {
-  folder: number;
-  dashboard: number;
-  librarypanel: number;
-  alertrule: number;
+  folders?: number;
+  dashboards?: number;
+  alertrules?: number;
+  recordingrules?: number;
+  variables?: number;
+  // There is this weird thing where legacy/sql-fallback values have different resource name for the panels. As the old
+  // API uses the same backend as new and just reshapes it, this will leak here.
+  library_elements?: number;
+  librarypanels?: number;
+
+  // Legacy keys that should not be actually returned anymore when unified storage is enabled but we keep it for now.
+  folder?: number;
+  dashboard?: number;
+  alertrule?: number;
+  librarypanel?: number;
 }
 
-type DescendantResource = 'folders' | 'dashboards' | 'library_elements' | 'alertrules';
+type DescendantResource = 'folders' | 'dashboards' | 'librarypanels' | 'alertrules' | 'recordingrules' | 'variables';
 /** Summary of descendant counts by resource type, with keys matching the App Platform API response */
 export interface DescendantCount extends Record<DescendantResource, number> {}
-
-export interface FolderInfo {
-  /**
-   * @deprecated use uid instead.
-   */
-  id?: number; // can't be totally removed as search and alerts api aren't supporting folderUids yet. It will break DashList and AlertList panel
-  uid?: string;
-  title?: string;
-  url?: string;
-}

@@ -1,4 +1,4 @@
-import { Field, FieldType, createDataFrame } from '@grafana/data';
+import { type Field, FieldType, createDataFrame } from '@grafana/data';
 
 import { getDiffTooltipData, getTooltipData } from './FlameGraphTooltip';
 import { FlameGraphDataContainer } from './dataTransform';
@@ -185,6 +185,21 @@ describe('getDiffTooltipData', () => {
         diff: '99',
       },
     ]);
+  });
+
+  it('does not render NaN/undefined when valueRight is missing (e.g. a merged sandwich-view node)', () => {
+    const tooltipData = getDiffTooltipData(
+      setupDiffData(),
+      // No valueRight here - this is what mergeSubtrees/mergeParentSubtrees used to produce for sandwich view nodes.
+      { start: 0, itemIndexes: [1], value: 90, children: [], level: 0 },
+      200
+    );
+    for (const row of tooltipData) {
+      expect(String(row.baseline)).not.toMatch(/NaN|undefined/);
+      expect(String(row.comparison)).not.toMatch(/NaN|undefined/);
+      expect(String(row.diff)).not.toMatch(/NaN|undefined/);
+    }
+    expect(tooltipData[0].comparison).toBe('0%');
   });
 });
 

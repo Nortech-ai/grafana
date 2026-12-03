@@ -1,76 +1,13 @@
 /* eslint-disable id-blacklist, no-restricted-imports */
-import moment, { Moment } from 'moment-timezone';
 
-import { formatDate } from '@grafana/i18n';
+import { formatRelativeTime } from '@grafana/i18n';
 
-import { TimeZone } from '../types/time';
-import { getFeatureToggle } from '../utils/featureToggles';
+import { type TimeZone } from '../types/time';
 
-import { DateTimeOptions, getTimeZone } from './common';
+import { type DateTimeOptions, getTimeZone } from './common';
 import { systemDateFormats } from './formats';
-import { DateTimeInput, toUtc, dateTimeAsMoment } from './moment_wrapper';
-
-/**
- * Converts a Grafana DateTimeInput to a plain Javascript Date object.
- */
-function toDate(dateInUtc: DateTimeInput): Date {
-  if (dateInUtc instanceof Date) {
-    return dateInUtc;
-  }
-
-  if (typeof dateInUtc === 'string' || typeof dateInUtc === 'number') {
-    return new Date(dateInUtc);
-  }
-
-  return dateTimeAsMoment(dateInUtc).toDate();
-}
-
-/**
- * Converts a Grafana timezone string to an IANA timezone string.
- */
-export function toIANATimezone(grafanaTimezone: string) {
-  // Intl APIs will use the browser's timezone by default (if tz is undefined)
-  if (grafanaTimezone === 'browser') {
-    return undefined;
-  }
-
-  const zone = moment.tz.zone(grafanaTimezone);
-  if (!zone) {
-    // If the timezone is invalid, we default to the browser's timezone
-    return undefined;
-  }
-
-  return grafanaTimezone;
-}
-
-function getIntlOptions(
-  date: Date,
-  options?: DateTimeOptionsWithFormat
-): Intl.DateTimeFormatOptions & { timeZone?: string } {
-  const timeZone = getTimeZone(options);
-
-  const intlOptions: Intl.DateTimeFormatOptions = {
-    year: 'numeric', // ↔ dateStyle: 'short'
-    month: 'numeric',
-    day: 'numeric',
-    hour: 'numeric', // ↔ timeStyle: 'short'
-    minute: 'numeric',
-    timeZone: toIANATimezone(timeZone),
-  };
-
-  // If the time has seconds, ensure they're included in the format
-  const hasSeconds = date.getSeconds() !== 0;
-  if (hasSeconds) {
-    intlOptions.second = 'numeric';
-  }
-
-  if (options?.defaultWithMS) {
-    intlOptions.second = 'numeric';
-    intlOptions.fractionalSecondDigits = 3; // Include milliseconds
-  }
-
-  return intlOptions;
-}
+import moment from './moment_implementation';
+import { type DateTimeInput, type Moment, toMomentInput } from './moment_wrapper';
 
 /**
  * The type describing the options that can be passed to the {@link dateTimeFormat}
@@ -86,7 +23,24 @@ export interface DateTimeOptionsWithFormat extends DateTimeOptions {
   defaultWithMS?: boolean;
 }
 
+export interface DateTimeOptionsWithTimeAgo extends DateTimeOptions {
+  now?: DateTimeInput;
+}
+
 type DateTimeFormatter<T extends DateTimeOptions = DateTimeOptions> = (dateInUtc: DateTimeInput, options?: T) => string;
+
+const YEAR_MS = 365 * 24 * 60 * 60 * 1000;
+/**
+ * Smallest first, each with the rounded count at which the next unit takes over, so 30 minutes reads
+ * as 30m while 59.6 minutes rounds to 60 and rolls over to 1h. Years have no next unit.
+ */
+const TIME_AGO_UNITS: Array<[Intl.RelativeTimeFormatUnit, number, number]> = [
+  ['second', 1000, 60],
+  ['minute', 60 * 1000, 60],
+  ['hour', 60 * 60 * 1000, 24],
+  ['day', 24 * 60 * 60 * 1000, 30],
+  ['month', 30 * 24 * 60 * 60 * 1000, 12],
+];
 
 // NOTE:
 // These date formatting functions now just wrap the @grafana/i18n formatting functions
@@ -94,24 +48,16 @@ type DateTimeFormatter<T extends DateTimeOptions = DateTimeOptions> = (dateInUtc
 // in favor of using @grafana/i18n directly.
 
 /**
- * Helper function to format date and time according to the specified options.
- * If no options are supplied, then the date is formatting according to the user's locale preference.
+ * Helper function to format date and time according to the specified options. If no options
+ * are supplied, then default values are used. For more details, see {@link DateTimeOptionsWithFormat}.
  *
  * @param dateInUtc - date in UTC format, e.g. string formatted with UTC offset, UNIX epoch in seconds etc.
  * @param options
  *
  * @public
  */
-export const dateTimeFormat: DateTimeFormatter<DateTimeOptionsWithFormat> = (dateInUtc, options?) => {
-  // If a custom format is provided (or the toggle isn't enabled), use the previous implementation
-  if (!getFeatureToggle('localeFormatPreference') || options?.format) {
-    return toTz(dateInUtc, getTimeZone(options)).format(getFormat(options));
-  }
-
-  const dateAsDate = toDate(dateInUtc);
-  const intlOptions = getIntlOptions(dateAsDate, options); // TODO - if invalid timezone, use browser timezone
-  return formatDate(dateAsDate, intlOptions);
-};
+export const dateTimeFormat: DateTimeFormatter<DateTimeOptionsWithFormat> = (dateInUtc, options?) =>
+  toTz(dateInUtc, getTimeZone(options)).format(getFormat(options));
 
 /**
  * Helper function to format date and time according to the standard ISO format e.g. 2013-02-04T22:44:30.652Z.
@@ -135,8 +81,45 @@ export const dateTimeFormatISO: DateTimeFormatter = (dateInUtc, options?) =>
  *
  * @public
  */
-export const dateTimeFormatTimeAgo: DateTimeFormatter = (dateInUtc, options?) =>
-  toTz(dateInUtc, getTimeZone(options)).fromNow();
+export const dateTimeFormatTimeAgo: DateTimeFormatter<DateTimeOptionsWithTimeAgo> = (dateInUtc, options?) => {
+  const timeZone = getTimeZone(options);
+  const date = toTz(dateInUtc, timeZone);
+
+  return options?.now == null ? date.fromNow() : date.from(toTz(options.now, timeZone));
+};
+
+/**
+ * Compact form of {@link dateTimeFormatTimeAgo} for dense lists: `11m ago`, `2h ago`, `3d ago`, `in 5m`.
+ * Uses the browser's narrow relative-time style in the current language. A difference between two
+ * instants is the same in every time zone, so none is taken.
+ *
+ * @param dateInUtc - date in UTC format, e.g. string formatted with UTC offset, UNIX epoch in seconds etc.
+ * @param options.now - reference instant; defaults to the current time
+ *
+ * @internal
+ */
+export function dateTimeFormatTimeAgoShort(dateInUtc: DateTimeInput, options?: { now?: DateTimeInput }): string {
+  const date = moment.utc(toMomentInput(dateInUtc));
+  if (!date.isValid()) {
+    return 'Invalid date';
+  }
+
+  const now = options?.now == null ? Date.now() : moment.utc(toMomentInput(options.now)).valueOf();
+  const diff = date.valueOf() - now;
+  // Rounds the magnitude (Math.round(-1.5) is -1, which would make 45 days "1mo ago"); `|| -0` keeps
+  // the past-tense form for a zero count ("0s ago", not "in 0s").
+  const countIn = (size: number) => Math.sign(diff) * Math.round(Math.abs(diff) / size) || -0;
+  const format = (count: number, unit: Intl.RelativeTimeFormatUnit) =>
+    formatRelativeTime(count, unit, { style: 'narrow', numeric: 'always' });
+
+  for (const [unit, size, limit] of TIME_AGO_UNITS) {
+    const count = countIn(size);
+    if (Math.abs(count) < limit) {
+      return format(count, unit);
+    }
+  }
+  return format(countIn(YEAR_MS), 'year');
+}
 
 /**
  * Helper function to format date and time according to the Grafana default formatting, but it
@@ -148,18 +131,8 @@ export const dateTimeFormatTimeAgo: DateTimeFormatter = (dateInUtc, options?) =>
  *
  * @public
  */
-export const dateTimeFormatWithAbbrevation: DateTimeFormatter = (dateInUtc, options?) => {
-  // If a custom format is provided (or the toggle isn't enabled), use the previous implementation
-  if (!getFeatureToggle('localeFormatPreference') || options?.format) {
-    return toTz(dateInUtc, getTimeZone(options)).format(`${systemDateFormats.fullDate} z`);
-  }
-
-  const dateAsDate = toDate(dateInUtc);
-  const intlOptions = getIntlOptions(dateAsDate, options);
-  intlOptions.timeZoneName = 'short';
-
-  return formatDate(dateAsDate, intlOptions);
-};
+export const dateTimeFormatWithAbbrevation: DateTimeFormatter = (dateInUtc, options?) =>
+  toTz(dateInUtc, getTimeZone(options)).format(`${systemDateFormats.fullDate} z`);
 
 /**
  * Helper function to return only the time zone abbreviation for a given date and time value. If no options
@@ -180,18 +153,21 @@ const getFormat = <T extends DateTimeOptionsWithFormat>(options?: T): string => 
   return options?.format ?? systemDateFormats.fullDate;
 };
 
+// like moment's toUtc-then-convert pattern: the input is parsed in utc (zoneless strings are
+// interpreted as UTC per this module's contract) and the instant is then converted to the target
+// zone. Built as a single shim instance; the zone mutations don't reallocate.
 const toTz = (dateInUtc: DateTimeInput, timeZone: TimeZone): Moment => {
-  const date = dateInUtc;
+  const inUtc = moment.utc(toMomentInput(dateInUtc));
   const zone = moment.tz.zone(timeZone);
 
-  if (zone && zone.name) {
-    return dateTimeAsMoment(toUtc(date)).tz(zone.name);
+  if (zone) {
+    return inUtc.tz(zone.name);
   }
 
   switch (timeZone) {
     case 'utc':
-      return dateTimeAsMoment(toUtc(date));
+      return inUtc;
     default:
-      return dateTimeAsMoment(toUtc(date)).local();
+      return inUtc.local();
   }
 };

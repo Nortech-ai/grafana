@@ -1,5 +1,8 @@
-import { Route as AlertingRoute, RouteWithID as AlertingRouteWithID } from '@grafana/alerting';
-import { type LabelMatcher } from '@grafana/alerting/unstable';
+import {
+  type Route as AlertingRoute,
+  type RouteWithID as AlertingRouteWithID,
+  type LabelMatcher,
+} from '@grafana/alerting';
 import {
   MatcherOperator,
   type ObjectMatcher,
@@ -143,8 +146,7 @@ function convertToMatcherOperator(type: LabelMatcher['type']): MatcherOperator {
     case '!~':
       return MatcherOperator.notRegex;
     default:
-      const exhaustiveCheck: never = type;
-      throw new Error(`Unknown matcher type: ${exhaustiveCheck}`);
+      throw new Error(`Unknown matcher type: ${type}`);
   }
 }
 

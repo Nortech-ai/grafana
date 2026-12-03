@@ -13,9 +13,6 @@ import (
 var (
 	// ErrNoAlertmanagerConfiguration is an error for when no alertmanager configuration is found.
 	ErrNoAlertmanagerConfiguration = fmt.Errorf("could not find an Alertmanager configuration")
-	// ErrVersionLockedObjectNotFound is returned when an object is not
-	// found using the current hash.
-	ErrVersionLockedObjectNotFound = fmt.Errorf("could not find object using provided id and hash")
 	// ConfigRecordsLimit defines the limit of how many alertmanager configuration versions
 	// should be stored in the database for each organization including the current one.
 	// Has to be > 0
@@ -60,10 +57,10 @@ func (st *DBstore) GetAllLatestAlertmanagerConfiguration(ctx context.Context) ([
 
 // SaveAlertmanagerConfiguration creates an alertmanager configuration.
 func (st DBstore) SaveAlertmanagerConfiguration(ctx context.Context, cmd *models.SaveAlertmanagerConfigurationCmd) error {
-	return st.SaveAlertmanagerConfigurationWithCallback(ctx, cmd, func() error { return nil })
+	return st.SaveAlertmanagerConfigurationWithCallback(ctx, cmd, func(models.AlertConfiguration) error { return nil })
 }
 
-type SaveCallback func() error
+type SaveCallback func(models.AlertConfiguration) error
 
 // SaveAlertmanagerConfigurationWithCallback creates an alertmanager configuration version and then executes a callback.
 // If the callback results in error it rolls back the transaction.
@@ -99,7 +96,7 @@ func (st DBstore) SaveAlertmanagerConfigurationWithCallback(ctx context.Context,
 			st.Logger.Warn("Failed to delete old am configs", "org", cmd.OrgID, "error", err)
 		}
 
-		if err := callback(); err != nil {
+		if err := callback(config); err != nil {
 			return err
 		}
 
@@ -121,7 +118,7 @@ func (st *DBstore) UpdateAlertmanagerConfiguration(ctx context.Context, cmd *mod
 				return err
 			}
 			if !ok {
-				return ErrVersionLockedObjectNotFound
+				return models.ErrVersionLockedObjectNotFound.Errorf("could not find object using provided id and hash")
 			}
 			return nil
 		}
@@ -140,7 +137,7 @@ func (st *DBstore) UpdateAlertmanagerConfiguration(ctx context.Context, cmd *mod
 			return err
 		}
 		if rows == 0 {
-			return ErrVersionLockedObjectNotFound
+			return models.ErrVersionLockedObjectNotFound.Errorf("could not find object using provided id and hash")
 		}
 
 		historicConfig := models.HistoricConfigFromAlertConfig(config)

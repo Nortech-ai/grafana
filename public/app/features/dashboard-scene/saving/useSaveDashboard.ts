@@ -3,23 +3,27 @@ import { useAsyncFn } from 'react-use';
 import { locationUtil } from '@grafana/data';
 import { t } from '@grafana/i18n';
 import { locationService } from '@grafana/runtime';
-import { Dashboard } from '@grafana/schema';
-import { Spec as DashboardV2Spec } from '@grafana/schema/dist/esm/schema/dashboard/v2';
+import { type Dashboard } from '@grafana/schema';
+import { type Spec as DashboardV2Spec } from '@grafana/schema/apis/dashboard.grafana.app/v2';
 import { appEvents } from 'app/core/app_events';
 import { useAppNotification } from 'app/core/copy/appNotification';
-import { updateDashboardName } from 'app/core/reducers/navBarTree';
 import { useSaveDashboardMutation } from 'app/features/browse-dashboards/api/browseDashboardsAPI';
-import { SaveDashboardAsOptions, SaveDashboardOptions } from 'app/features/dashboard/components/SaveDashboard/types';
+import {
+  type SaveDashboardAsOptions,
+  type SaveDashboardOptions,
+} from 'app/features/dashboard/components/SaveDashboard/types';
 import { DashboardSavedEvent } from 'app/types/events';
-import { useDispatch } from 'app/types/store';
 
 import { updateDashboardUidLastUsedDatasource } from '../../dashboard/utils/dashboard';
-import { DashboardScene } from '../scene/DashboardScene';
+import { finishSavingNewDashboard, withoutPendingChangesPreview } from '../lifecycle/pendingChangePreview';
+import { type DashboardScene } from '../scene/DashboardScene';
+import { dashboardModesEnabled, getDashboardMode } from '../scene/dashboardModes';
 import { DashboardInteractions } from '../utils/interactions';
 import { trackDashboardSceneCreatedOrSaved } from '../utils/tracking';
 
+import { setDashboardModeAfterSave } from './dashboardModeAfterSave';
+
 export function useSaveDashboard(isCopy = false) {
-  const dispatch = useDispatch();
   const notifyApp = useAppNotification();
   const [saveDashboardRtkQuery] = useSaveDashboardMutation();
 
@@ -44,13 +48,19 @@ export function useSaveDashboard(isCopy = false) {
           });
         }
 
+        // A new dashboard proposed as pending changes is created under the uid it was proposed for.
+        const newDashboardUid = options.isNew ? scene.state.meta.newDashboardUid : undefined;
+        // Attribute the submitted draft, even if the user switches modes while the save is in flight.
+        const editSessionTracking = scene.getEditSessionTracking();
+
         const result = await saveDashboardRtkQuery({
           dashboard: saveModel,
           folderUid: options.folderUid,
           message: options.message,
           overwrite: options.overwrite,
           showErrorAlert: false,
-          k8s: options.k8s,
+          k8s: newDashboardUid ? { ...options.k8s, name: newDashboardUid } : options.k8s,
+          ...(newDashboardUid ? { create: true } : {}),
         });
 
         if ('error' in result) {
@@ -69,7 +79,22 @@ export function useSaveDashboard(isCopy = false) {
           resultData.url = `${result.data.url}/${slug}`;
         }
 
-        scene.saveCompleted(saveModel, resultData, options.folderUid);
+        // Capture before saveCompleted re-snapshots the baseline (which would make this report ~0).
+        const diffCount = scene.getDashboardChanges().diffCount;
+
+        await scene.saveCompleted(saveModel, resultData, options.folderUid);
+
+        if (newDashboardUid) {
+          await finishSavingNewDashboard(newDashboardUid);
+        }
+
+        if (editSessionTracking.edit_session_id) {
+          DashboardInteractions.editPeriodEnded({
+            ...editSessionTracking,
+            edit_session_id: editSessionTracking.edit_session_id,
+            outcome: isCopy ? 'saved_as_copy' : 'saved',
+          });
+        }
 
         // important that these happen before location redirect below
         appEvents.publish(new DashboardSavedEvent());
@@ -78,38 +103,41 @@ export function useSaveDashboard(isCopy = false) {
         updateDashboardUidLastUsedDatasource(resultData.uid);
 
         if (isCopy) {
-          DashboardInteractions.dashboardCopied({ name: saveModel.title || '', url: resultData.url });
+          DashboardInteractions.dashboardCopied({
+            name: saveModel.title || '',
+            url: resultData.url,
+            diff_count: diffCount,
+            ...editSessionTracking,
+          });
         } else {
           trackDashboardSceneCreatedOrSaved(!!options.isNew, scene, {
             name: saveModel.title || '',
             url: resultData.url || '',
-            expression_types: scene.getExpressionTypes(saveModel),
+            diff_count: diffCount,
+            ...editSessionTracking,
+            transformation_counts: scene.getTransformationCounts(saveModel),
+            expression_counts: scene.getExpressionCounts(saveModel),
           });
         }
 
         const currentLocation = locationService.getLocation();
         const newUrl = locationUtil.stripBaseFromUrl(resultData.url);
+        // A saved proposal is a regular dashboard now, so the page stops previewing it.
+        const search = newDashboardUid ? withoutPendingChangesPreview(currentLocation.search) : currentLocation.search;
 
-        if (newUrl !== currentLocation.pathname) {
+        if (newUrl !== currentLocation.pathname || search !== currentLocation.search) {
           setTimeout(() => {
-            locationService.push({ pathname: newUrl, search: currentLocation.search });
+            if (dashboardModesEnabled()) {
+              setDashboardModeAfterSave(resultData.uid, getDashboardMode(scene.state));
+            }
+            locationService.push({ pathname: newUrl, search });
           });
-        }
-
-        if (scene.state.meta.isStarred) {
-          dispatch(
-            updateDashboardName({
-              id: resultData.uid,
-              title: scene.state.title,
-              url: newUrl,
-            })
-          );
         }
 
         return result.data;
       }
     },
-    [dispatch, notifyApp]
+    [notifyApp]
   );
 
   return { state, onSaveDashboard };

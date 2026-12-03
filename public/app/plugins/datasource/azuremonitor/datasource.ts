@@ -1,26 +1,27 @@
 import { cloneDeep } from 'lodash';
-import { forkJoin, Observable, of } from 'rxjs';
+import { forkJoin, type Observable, of } from 'rxjs';
 import { map } from 'rxjs/operators';
 
-import { AadCurrentUserCredentials, instanceOfAzureCredential, isCredentialsComplete } from '@grafana/azure-sdk';
+import { type AadCurrentUserCredentials, instanceOfAzureCredential, isCredentialsComplete } from '@grafana/azure-sdk';
 import {
-  DataFrame,
-  DataQueryRequest,
-  DataQueryResponse,
-  DataSourceInstanceSettings,
+  type DataFrame,
+  type DataQueryRequest,
+  type DataQueryResponse,
+  type DataSourceInstanceSettings,
   LoadingState,
-  QueryFixAction,
-  ScopedVars,
+  type QueryFixAction,
+  type ScopedVars,
+  type TimeRange,
 } from '@grafana/data';
-import { DataSourceWithBackend, getTemplateSrv, TemplateSrv } from '@grafana/runtime';
+import { DataSourceWithBackend, getTemplateSrv, type TemplateSrv } from '@grafana/runtime';
 
 import AzureLogAnalyticsDatasource from './azure_log_analytics/azure_log_analytics_datasource';
 import AzureMonitorDatasource from './azure_monitor/azure_monitor_datasource';
 import AzureResourceGraphDatasource from './azure_resource_graph/azure_resource_graph_datasource';
 import { AzureQueryType } from './dataquery.gen';
 import ResourcePickerData from './resourcePicker/resourcePickerData';
-import { AzureMonitorQuery } from './types/query';
-import { AzureMonitorDataSourceJsonData } from './types/types';
+import { type AzureMonitorQuery } from './types/query';
+import { type AzureMonitorDataSourceJsonData } from './types/types';
 import migrateAnnotation from './utils/migrateAnnotation';
 import migrateQuery from './utils/migrateQuery';
 import { VariableSupport } from './variables';
@@ -219,6 +220,30 @@ export default class Datasource extends DataSourceWithBackend<AzureMonitorQuery,
       resourceName,
       customNamespace,
     });
+  }
+
+  getDimensionValues(
+    subscriptionId: string,
+    resourceGroup: string,
+    metricNamespace: string,
+    resourceName: string,
+    metricName: string,
+    dimension: string,
+    range: TimeRange,
+    customNamespace?: string
+  ) {
+    return this.azureMonitorDatasource.getDimensionValues(
+      {
+        subscription: subscriptionId,
+        resourceGroup,
+        metricNamespace,
+        resourceName,
+        metricName,
+        dimension,
+        customNamespace,
+      },
+      range
+    );
   }
 
   getSubscriptions() {

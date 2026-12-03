@@ -1,8 +1,13 @@
-import { act, fireEvent, screen } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { render } from 'test/test-utils';
 
-import { config, locationService, reportInteraction } from '@grafana/runtime';
+import { locationService, reportInteraction } from '@grafana/runtime';
 import { defaultDashboard } from '@grafana/schema';
+import { setTestFlags } from '@grafana/test-utils/unstable';
+import { useDashboardGenerationAvailable } from 'app/features/dashboard-prompt/useDashboardGenerationAvailable';
+import { DashboardScene } from 'app/features/dashboard-scene/scene/DashboardScene';
+import { AutoGridLayoutManager } from 'app/features/dashboard-scene/scene/layout-auto-grid/AutoGridLayoutManager';
+import { type DashboardSceneState } from 'app/features/dashboard-scene/scene/types/dashboard';
 
 import { createDashboardModelFixture } from '../../state/__fixtures__/dashboardFixtures';
 import { onCreateNewPanel, onImportDashboard, onAddLibraryPanel } from '../../utils/dashboard';
@@ -47,19 +52,18 @@ jest.mock('app/features/provisioning/hooks/useGetResourceRepositoryView', () => 
   })),
 }));
 
-jest.mock('../DashboardLibrary/api/dashboardLibraryApi', () => ({
-  fetchProvisionedDashboards: jest.fn(() => Promise.resolve([])),
-  fetchCommunityDashboards: jest.fn(() => Promise.resolve({ page: 1, pages: 1, dashboards: [] })),
-  fetchCommunityDashboard: jest.fn(() => Promise.resolve({ json: {} })),
+jest.mock('app/features/dashboard-prompt/useDashboardGenerationAvailable', () => ({
+  useDashboardGenerationAvailable: jest.fn(() => ({ isAvailable: false, isLoading: false })),
 }));
 
-const mockFetchProvisionedDashboards = jest.mocked(
-  require('../DashboardLibrary/api/dashboardLibraryApi').fetchProvisionedDashboards
-);
+jest.mock('app/features/dashboard-prompt/DashboardLandingPrompt', () => ({
+  DashboardLandingPrompt: () => <div data-testid="dashboard-landing-prompt" />,
+}));
 
 const mockUseGetResourceRepositoryView = jest.mocked(
   require('app/features/provisioning/hooks/useGetResourceRepositoryView').useGetResourceRepositoryView
 );
+const mockUseDashboardGenerationAvailable = jest.mocked(useDashboardGenerationAvailable);
 
 const mockSearchParams = new URLSearchParams();
 jest.spyOn(require('react-router-dom-v5-compat'), 'useSearchParams').mockReturnValue([mockSearchParams]);
@@ -82,6 +86,10 @@ beforeEach(() => {
     isInstanceManaged: false,
     isLoading: false,
   });
+});
+
+afterEach(() => {
+  setTestFlags({});
 });
 
 it('renders page with correct title for an empty dashboard', () => {
@@ -115,7 +123,7 @@ it('creates new visualization when clicked Add visualization', () => {
 
   expect(reportInteraction).toHaveBeenCalledWith('dashboards_emptydashboard_clicked', {
     item: 'add_visualization',
-    isDynamicDashboard: false,
+    isDynamicDashboard: true,
   });
   expect(locationService.partial).toHaveBeenCalled();
   expect(locationService.partial).toHaveBeenCalledWith({ editPanel: undefined, firstPanel: true });
@@ -131,7 +139,7 @@ it('open import dashboard when clicked Import dashboard', () => {
 
   expect(reportInteraction).toHaveBeenCalledWith('dashboards_emptydashboard_clicked', {
     item: 'import_dashboard',
-    isDynamicDashboard: false,
+    isDynamicDashboard: true,
   });
   expect(onImportDashboard).toHaveBeenCalled();
 });
@@ -145,7 +153,7 @@ it('adds a library panel when clicked Add library panel', () => {
 
   expect(reportInteraction).toHaveBeenCalledWith('dashboards_emptydashboard_clicked', {
     item: 'import_from_library',
-    isDynamicDashboard: false,
+    isDynamicDashboard: true,
   });
   expect(locationService.partial).not.toHaveBeenCalled();
   expect(onAddLibraryPanel).toHaveBeenCalled();
@@ -175,111 +183,72 @@ it('renders with buttons disabled when repository is read-only', () => {
   expect(screen.getByRole('button', { name: 'Add library panel' })).toBeDisabled();
 });
 
-describe('ProvisionedDashboardsEmptyPage feature toggle', () => {
+describe('new layouts empty state', () => {
   beforeEach(() => {
-    jest.clearAllMocks();
-    mockUseGetResourceRepositoryView.mockReturnValue({
-      isReadOnlyRepo: false,
-      isInstanceManaged: false,
-      isLoading: false,
+    setTestFlags({ dashboardNewLayouts: true });
+  });
+
+  afterEach(() => {
+    setTestFlags({});
+    mockUseDashboardGenerationAvailable.mockReturnValue({ isAvailable: false, isLoading: false });
+  });
+
+  function setupScene(args: Partial<DashboardSceneState> = {}) {
+    const dashboard = new DashboardScene({
+      isEditing: true,
+      body: AutoGridLayoutManager.createEmpty(),
+      ...args,
     });
+    render(<DashboardEmpty dashboard={dashboard} canCreate />);
+    return dashboard;
+  }
+
+  it('hides manual layout controls and the add pane in View mode', () => {
+    setTestFlags({ 'grafana.dashboardPreviewMode': true });
+    const dashboard = setupScene({ mode: 'view' });
+    expect(screen.getByText('This dashboard has no panels.')).toBeInTheDocument();
+    expect(screen.queryByText('Select layout')).not.toBeInTheDocument();
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(dashboard.state.sidebar.state.openPane).toBeUndefined();
   });
 
-  it('renders ProvisionedDashboardsEmptyPage when feature toggle is enabled and dashboardLibraryDatasourceUid param exists', async () => {
-    config.featureToggles.dashboardLibrary = true;
-    mockSearchParams.set('dashboardLibraryDatasourceUid', 'test-uid');
+  it('keeps the layout picker and opens the add pane when assistant dashboard planning is off', async () => {
+    const dashboard = setupScene();
 
-    // Mock provisioned dashboards to return at least one dashboard so component renders
-    mockFetchProvisionedDashboards.mockResolvedValueOnce([
-      {
-        uid: 'test-dashboard-1',
-        title: 'Test Dashboard',
-        pluginId: 'prometheus',
-        path: '/test/path',
-      },
-    ]);
-
-    setup();
-
-    expect(await screen.findByTestId('provisioned-dashboards-empty-page')).toBeInTheDocument();
+    expect(screen.getByText('Select layout')).toBeInTheDocument();
+    expect(screen.queryByText('Or build it yourself')).not.toBeInTheDocument();
+    await waitFor(() => expect(dashboard.state.sidebar.state.openPane?.getId()).toBe('add'));
   });
 
-  it('does not render ProvisionedDashboardsEmptyPage when feature toggle is disabled', () => {
-    config.featureToggles.dashboardLibrary = false;
-    mockSearchParams.delete('dashboardLibraryDatasourceUid');
+  it('shows a loading indicator and leaves the add pane closed while planning is resolving', () => {
+    mockUseDashboardGenerationAvailable.mockReturnValue({ isAvailable: false, isLoading: true });
 
-    setup();
+    const dashboard = setupScene();
 
-    expect(screen.queryByTestId('provisioned-dashboards-empty-page')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Loading')).toBeInTheDocument();
+    expect(screen.queryByText('Select layout')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('dashboard-landing-prompt')).not.toBeInTheDocument();
+    expect(dashboard.state.sidebar.state.openPane).toBeUndefined();
   });
 
-  it('does not render ProvisionedDashboardsEmptyPage when feature toggle is enabled but no dashboardLibraryDatasourceUid param', () => {
-    config.featureToggles.dashboardLibrary = true;
-    mockSearchParams.delete('dashboardLibraryDatasourceUid');
+  it('shows the assistant landing without opening the add pane when planning is available', () => {
+    mockUseDashboardGenerationAvailable.mockReturnValue({ isAvailable: true, isLoading: false });
 
-    setup();
+    const dashboard = setupScene();
 
-    expect(screen.queryByTestId('provisioned-dashboards-empty-page')).not.toBeInTheDocument();
-  });
-});
-
-describe('wrapperMaxWidth CSS class', () => {
-  beforeEach(() => {
-    jest.clearAllMocks();
+    expect(screen.getByTestId('dashboard-landing-prompt')).toBeInTheDocument();
+    expect(screen.getByText('Or build it yourself')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Add visualization' })).toBeInTheDocument();
+    expect(screen.queryByText('Select layout')).not.toBeInTheDocument();
+    expect(dashboard.state.sidebar.state.openPane).toBeUndefined();
   });
 
-  it('applies wrapperMaxWidth class when dashboardLibrary feature is disabled', () => {
-    config.featureToggles.dashboardLibrary = false;
+  it('does not show the assistant landing when planning is available but the dashboard is not new', () => {
+    mockUseDashboardGenerationAvailable.mockReturnValue({ isAvailable: true, isLoading: false });
 
-    mockSearchParams.delete('dashboardLibraryDatasourceUid');
+    setupScene({ uid: 'existing-uid' });
 
-    const { container } = render(
-      <DashboardEmpty dashboard={createDashboardModelFixture(defaultDashboard)} canCreate={true} />
-    );
-
-    const wrapperElement = container.querySelector('[class*="dashboard-empty-wrapper"]');
-    expect(wrapperElement).toBeInTheDocument();
-    expect(wrapperElement).toHaveStyle('max-width: 890px');
-  });
-
-  it('applies wrapperMaxWidth class when dashboardLibrary feature is enabled but no dashboardLibraryDatasourceUid param', () => {
-    config.featureToggles.dashboardLibrary = true;
-
-    mockSearchParams.delete('dashboardLibraryDatasourceUid');
-
-    const { container } = render(
-      <DashboardEmpty dashboard={createDashboardModelFixture(defaultDashboard)} canCreate={true} />
-    );
-
-    const wrapperElement = container.querySelector('[class*="dashboard-empty-wrapper"]');
-    expect(wrapperElement).toBeInTheDocument();
-    expect(wrapperElement).toHaveStyle('max-width: 890px');
-  });
-
-  it('does not apply wrapperMaxWidth class when dashboardLibrary feature is enabled and dashboardLibraryDatasourceUid param exists', async () => {
-    config.featureToggles.dashboardLibrary = true;
-
-    mockSearchParams.set('dashboardLibraryDatasourceUid', 'test-uid');
-
-    // Mock provisioned dashboards to return at least one dashboard so component renders
-    mockFetchProvisionedDashboards.mockResolvedValueOnce([
-      {
-        uid: 'test-dashboard-1',
-        title: 'Test Dashboard',
-        pluginId: 'prometheus',
-        path: '/test/path',
-      },
-    ]);
-
-    const { container } = render(
-      <DashboardEmpty dashboard={createDashboardModelFixture(defaultDashboard)} canCreate={true} />
-    );
-
-    // Wait for ProvisionedDashboardsEmptyPage to render and complete async operations
-    await screen.findByTestId('provisioned-dashboards-empty-page');
-
-    const wrapperElement = container.querySelector('[class*="dashboard-empty-wrapper"]');
-    expect(wrapperElement).toBeInTheDocument();
-    expect(wrapperElement).not.toHaveStyle('max-width: 890px');
+    expect(screen.queryByTestId('dashboard-landing-prompt')).not.toBeInTheDocument();
+    expect(screen.getByText('Select layout')).toBeInTheDocument();
   });
 });

@@ -1,10 +1,9 @@
-import { PluginMeta, PluginSignatureStatus, PluginSignatureType } from '@grafana/data';
-import { config } from '@grafana/runtime';
+import { type PluginMeta, PluginSignatureStatus, PluginSignatureType } from '@grafana/data';
+import { config, getPluginSettings } from '@grafana/runtime';
 import { contextSrv } from 'app/core/services/context_srv';
 
 import { getPluginDetails } from '../admin/api';
-import { CatalogPluginDetails } from '../admin/types';
-import { getPluginSettings } from '../pluginSettings';
+import { type CatalogPluginDetails } from '../admin/types';
 
 import {
   shouldLoadPluginInFrontendSandbox,
@@ -18,9 +17,6 @@ jest.mock('@grafana/runtime', () => ({
     buildInfo: { env: 'production' },
     enableFrontendSandboxForPlugins: [],
   },
-}));
-
-jest.mock('../pluginSettings', () => ({
   getPluginSettings: jest.fn(),
 }));
 

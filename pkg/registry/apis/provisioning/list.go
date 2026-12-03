@@ -2,9 +2,7 @@ package provisioning
 
 import (
 	"context"
-	"fmt"
 	"net/http"
-	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apiserver/pkg/endpoints/request"
@@ -12,12 +10,17 @@ import (
 
 	provisioning "github.com/grafana/grafana/apps/provisioning/pkg/apis/provisioning/v0alpha1"
 	"github.com/grafana/grafana/pkg/registry/apis/provisioning/resources"
+	"github.com/grafana/grafana/pkg/storage/unified/resource"
 )
 
 // TODO: Rename to resources as it's not clear that we are returning here is repository resources
 type listConnector struct {
 	getter RepoGetter
 	lister resources.ResourceLister
+}
+
+func NewListConnector(getter RepoGetter, lister resources.ResourceLister) *listConnector {
+	return &listConnector{getter: getter, lister: lister}
 }
 
 func (*listConnector) New() runtime.Object {
@@ -43,20 +46,16 @@ func (*listConnector) NewConnectOptions() (runtime.Object, bool, string) {
 }
 
 func (s *listConnector) Connect(ctx context.Context, name string, opts runtime.Object, responder rest.Responder) (http.Handler, error) {
-	ns, ok := request.NamespaceFrom(ctx)
-	if !ok {
-		return nil, fmt.Errorf("missing namespace")
-	}
-
-	return WithTimeout(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ns := request.NamespaceValue(ctx)
 		// TODO: Add pagination to resource lister
 		rsp, err := s.lister.List(ctx, ns, name)
-		if err != nil {
+		if err := resource.StatusErrorFromResponse(nil, err); err != nil {
 			responder.Error(err)
 		} else {
 			responder.Object(200, rsp)
 		}
-	}), 30*time.Second), nil
+	}), nil
 }
 
 var (

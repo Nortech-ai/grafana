@@ -2,17 +2,17 @@ package testutils
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"testing"
-	"time"
 
-	"github.com/grafana/authlib/authn"
-	"github.com/grafana/authlib/types"
 	"github.com/madflojo/testcerts"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace/noop"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/ptr"
 
+	"github.com/grafana/authlib/authn"
+	"github.com/grafana/authlib/types"
 	secretv1beta1 "github.com/grafana/grafana/apps/secret/pkg/apis/secret/v1beta1"
 	decryptcontracts "github.com/grafana/grafana/apps/secret/pkg/decrypt"
 	"github.com/grafana/grafana/pkg/apimachinery/identity"
@@ -34,26 +34,19 @@ import (
 	"github.com/grafana/grafana/pkg/setting"
 	"github.com/grafana/grafana/pkg/storage/secret/database"
 	encryptionstorage "github.com/grafana/grafana/pkg/storage/secret/encryption"
-
 	"github.com/grafana/grafana/pkg/storage/secret/metadata"
 	"github.com/grafana/grafana/pkg/storage/secret/migrator"
 )
 
 type SetupConfig struct {
-	KeeperService            contracts.KeeperService
 	DataKeyMigrationExecutor contracts.EncryptedValueMigrationExecutor
 	RunSecretsDBMigrations   bool
 	RunDataKeyMigration      bool
+	SystemKeeperWrapperFunc  func(contracts.Keeper) contracts.Keeper
 }
 
 func defaultSetupCfg() SetupConfig {
 	return SetupConfig{}
-}
-
-func WithKeeperService(keeperService contracts.KeeperService) func(*SetupConfig) {
-	return func(setupCfg *SetupConfig) {
-		setupCfg.KeeperService = keeperService
-	}
 }
 
 func WithMutateCfg(f func(*SetupConfig)) func(*SetupConfig) {
@@ -92,13 +85,14 @@ func Setup(t *testing.T, opts ...func(*SetupConfig)) Sut {
 	defaultKey := "SdlklWklckeLS"
 	cfg := setting.NewCfg()
 	cfg.SecretsManagement = setting.SecretsManagerSettings{
-		CurrentEncryptionProvider:     "secret_key.v1",
-		ConfiguredKMSProviders:        map[string]map[string]string{"secret_key.v1": {"secret_key": defaultKey}},
-		GCWorkerEnabled:               false,
-		RunSecretsDBMigrations:        setupCfg.RunSecretsDBMigrations,
-		RunDataKeyMigration:           setupCfg.RunDataKeyMigration,
-		GCWorkerMaxBatchSize:          2,
-		GCWorkerMaxConcurrentCleanups: 2,
+		CurrentEncryptionProvider:         "secret_key.v1",
+		ConfiguredKMSProviders:            map[string]map[string]string{"secret_key.v1": {"secret_key": defaultKey}},
+		GCWorkerEnabled:                   false,
+		RunSecretsDBMigrations:            setupCfg.RunSecretsDBMigrations,
+		RunDataKeyMigration:               setupCfg.RunDataKeyMigration,
+		GCWorkerMaxBatchSize:              2,
+		GCWorkerMaxConcurrentCleanups:     2,
+		GCWorkerMaxAttemptsPerSecureValue: 2,
 	}
 	store, err := encryptionstorage.ProvideDataKeyStorage(database, tracer, nil)
 	require.NoError(t, err)
@@ -120,6 +114,8 @@ func Setup(t *testing.T, opts ...func(*SetupConfig)) Sut {
 		usageStats,
 		enc,
 		ossProviders,
+		&manager.NoopDataKeyCache{},
+		cfg,
 	)
 	require.NoError(t, err)
 
@@ -136,18 +132,22 @@ func Setup(t *testing.T, opts ...func(*SetupConfig)) Sut {
 	if fakeMigrationExecutor == nil {
 		fakeMigrationExecutor = &NoopMigrationExecutor{}
 	}
+
 	sqlKeeper, err := sqlkeeper.NewSQLKeeper(tracer, encryptionManager, encryptedValueStorage, fakeMigrationExecutor, nil, cfg)
 	require.NoError(t, err)
+
+	var systemKeeper contracts.Keeper = sqlKeeper
+
+	if setupCfg.SystemKeeperWrapperFunc != nil {
+		systemKeeper = setupCfg.SystemKeeperWrapperFunc(systemKeeper)
+	}
 
 	// Initialize a real migration executor for test
 	realMigrationExecutor, err := encryptionstorage.ProvideEncryptedValueMigrationExecutor(database, tracer, encryptedValueStorage, globalEncryptedValueStorage)
 	require.NoError(t, err)
 
-	var keeperService contracts.KeeperService = newKeeperServiceWrapper(sqlKeeper)
-
-	if setupCfg.KeeperService != nil {
-		keeperService = setupCfg.KeeperService
-	}
+	mockAwsKeeper := NewModelSecretsManager()
+	var keeperService contracts.KeeperService = newKeeperServiceWrapper(systemKeeper, mockAwsKeeper)
 
 	secureValueValidator := validator.ProvideSecureValueValidator()
 	secureValueMutator := mutator.ProvideSecureValueMutator()
@@ -170,7 +170,8 @@ func Setup(t *testing.T, opts ...func(*SetupConfig)) Sut {
 		cfg,
 		secureValueMetadataStorage,
 		keeperMetadataStorage,
-		keeperService)
+		keeperService,
+		tracer)
 
 	return Sut{
 		SecureValueService:              secureValueService,
@@ -180,7 +181,7 @@ func Setup(t *testing.T, opts ...func(*SetupConfig)) Sut {
 		EncryptedValueStorage:           encryptedValueStorage,
 		GlobalEncryptedValueStorage:     globalEncryptedValueStorage,
 		EncryptedValueMigrationExecutor: realMigrationExecutor,
-		SQLKeeper:                       sqlKeeper,
+		SystemKeeper:                    systemKeeper,
 		Database:                        database,
 		AccessClient:                    accessClient,
 		ConsolidationService:            consolidationService,
@@ -190,6 +191,7 @@ func Setup(t *testing.T, opts ...func(*SetupConfig)) Sut {
 		Clock:                           clock,
 		KeeperService:                   keeperService,
 		KeeperMetadataStorage:           keeperMetadataStorage,
+		ModelSecretsManager:             mockAwsKeeper,
 	}
 }
 
@@ -201,7 +203,7 @@ type Sut struct {
 	EncryptedValueStorage           contracts.EncryptedValueStorage
 	GlobalEncryptedValueStorage     contracts.GlobalEncryptedValueStorage
 	EncryptedValueMigrationExecutor contracts.EncryptedValueMigrationExecutor
-	SQLKeeper                       *sqlkeeper.SQLKeeper
+	SystemKeeper                    contracts.Keeper
 	Database                        *database.Database
 	AccessClient                    types.AccessClient
 	ConsolidationService            contracts.ConsolidationService
@@ -212,6 +214,8 @@ type Sut struct {
 	Clock                 *FakeClock
 	KeeperService         contracts.KeeperService
 	KeeperMetadataStorage contracts.KeeperMetadataStorage
+	// A mock of AWS secrets manager that implements contracts.Keeper
+	ModelSecretsManager *ModelAWSSecretsManager
 }
 
 type CreateSvConfig struct {
@@ -233,7 +237,7 @@ func (s *Sut) CreateSv(ctx context.Context, opts ...func(*CreateSvConfig)) (*sec
 			},
 			Spec: secretv1beta1.SecureValueSpec{
 				Description: "desc1",
-				Value:       ptr.To(secretv1beta1.NewExposedSecureValue("v1")),
+				Value:       new(secretv1beta1.NewExposedSecureValue("v1")),
 				Decrypters:  []string{"decrypter1"},
 			},
 			Status: secretv1beta1.SecureValueStatus{},
@@ -250,6 +254,22 @@ func (s *Sut) CreateSv(ctx context.Context, opts ...func(*CreateSvConfig)) (*sec
 	return createdSv, nil
 }
 
+func (s *Sut) ListSv(ctx context.Context, ns xkube.Namespace) ([]string, error) {
+	all, err := s.SecureValueService.List(ctx, ns)
+	if err != nil {
+		return nil, err
+	}
+	if all == nil {
+		return nil, fmt.Errorf("missing results")
+	}
+	names := make([]string, 0, len(all.Items))
+	for _, v := range all.Items {
+		names = append(names, v.Name)
+	}
+	slices.Sort(names)
+	return names, err
+}
+
 func (s *Sut) UpdateSv(ctx context.Context, sv *secretv1beta1.SecureValue) (*secretv1beta1.SecureValue, error) {
 	newSv, _, err := s.SecureValueService.Update(ctx, sv, "actor-uid")
 	return newSv, err
@@ -260,16 +280,54 @@ func (s *Sut) DeleteSv(ctx context.Context, namespace, name string) (*secretv1be
 	return sv, err
 }
 
-type keeperServiceWrapper struct {
-	keeper contracts.Keeper
+type CreateKeeperConfig struct {
+	// The default keeper payload. Mutate it to change which keeper ends up being created
+	Keeper *secretv1beta1.Keeper
 }
 
-func newKeeperServiceWrapper(keeper contracts.Keeper) *keeperServiceWrapper {
-	return &keeperServiceWrapper{keeper: keeper}
+func (s *Sut) CreateAWSKeeper(ctx context.Context) (*secretv1beta1.Keeper, error) {
+	return s.CreateKeeper(ctx, func(cfg *CreateKeeperConfig) {
+		cfg.Keeper.Spec = secretv1beta1.KeeperSpec{
+			Aws: &secretv1beta1.KeeperAWSConfig{},
+		}
+	})
+}
+
+func (s *Sut) CreateKeeper(ctx context.Context, opts ...func(*CreateKeeperConfig)) (*secretv1beta1.Keeper, error) {
+	cfg := CreateKeeperConfig{
+		Keeper: &secretv1beta1.Keeper{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "sv1",
+				Namespace: "ns1",
+			},
+			Spec: secretv1beta1.KeeperSpec{
+				Aws: &secretv1beta1.KeeperAWSConfig{},
+			},
+		},
+	}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+
+	return s.KeeperMetadataStorage.Create(ctx, cfg.Keeper, "actor-uid")
+}
+
+type keeperServiceWrapper struct {
+	systemKeeper contracts.Keeper
+	awsKeeper    *ModelAWSSecretsManager
+}
+
+func newKeeperServiceWrapper(systemKeeper contracts.Keeper, awsKeeper *ModelAWSSecretsManager) *keeperServiceWrapper {
+	return &keeperServiceWrapper{systemKeeper: systemKeeper, awsKeeper: awsKeeper}
 }
 
 func (wrapper *keeperServiceWrapper) KeeperForConfig(cfg secretv1beta1.KeeperConfig) (contracts.Keeper, error) {
-	return wrapper.keeper, nil
+	switch cfg.(type) {
+	case *secretv1beta1.NamedKeeperConfig[*secretv1beta1.KeeperAWSConfig]:
+		return wrapper.awsKeeper, nil
+	default:
+		return wrapper.systemKeeper, nil
+	}
 }
 
 func CreateUserAuthContext(ctx context.Context, namespace string, permissions map[string][]string) context.Context {
@@ -289,13 +347,18 @@ func CreateUserAuthContext(ctx context.Context, namespace string, permissions ma
 
 func CreateServiceAuthContext(ctx context.Context, serviceIdentity string, namespace string, permissions []string) context.Context {
 	requester := &identity.StaticRequester{
+		Type:      types.TypeAccessPolicy,
 		Namespace: namespace,
 		AccessTokenClaims: &authn.Claims[authn.AccessTokenClaims]{
-			Rest: authn.AccessTokenClaims{
-				Permissions:     permissions,
-				ServiceIdentity: serviceIdentity,
-			},
+			Rest: authn.AccessTokenClaims{},
 		},
+	}
+
+	if serviceIdentity != "" {
+		requester.AccessTokenClaims.Rest.ServiceIdentity = serviceIdentity
+	}
+	if len(permissions) > 0 {
+		requester.AccessTokenClaims.Rest.DelegatedPermissions = permissions
 	}
 
 	return types.WithAuthInfo(ctx, requester)
@@ -366,27 +429,4 @@ func CreateX509TestDir(t *testing.T) TestCertPaths {
 		ServerKey:  serverKeyFile.Name(),
 		CA:         caCertFile.Name(),
 	}
-}
-
-type FakeClock struct {
-	Current time.Time
-}
-
-func NewFakeClock() *FakeClock {
-	return &FakeClock{Current: time.Now()}
-}
-
-func (c *FakeClock) Now() time.Time {
-	return c.Current
-}
-
-func (c *FakeClock) AdvanceBy(duration time.Duration) {
-	c.Current = c.Current.Add(duration)
-}
-
-type NoopMigrationExecutor struct {
-}
-
-func (e *NoopMigrationExecutor) Execute(ctx context.Context) (int, error) {
-	return 0, nil
 }

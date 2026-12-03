@@ -1,14 +1,19 @@
 package historian
 
 import (
-	"github.com/grafana/grafana-app-sdk/app"
-	appsdkapiserver "github.com/grafana/grafana-app-sdk/k8s/apiserver"
-	"github.com/grafana/grafana-app-sdk/simple"
+	"context"
+
+	authtypes "github.com/grafana/authlib/types"
+	"k8s.io/apiserver/pkg/authorization/authorizer"
 	restclient "k8s.io/client-go/rest"
 
-	"github.com/grafana/grafana/apps/alerting/historian/pkg/apis"
-	historianApp "github.com/grafana/grafana/apps/alerting/historian/pkg/app"
-	historianAppConfig "github.com/grafana/grafana/apps/alerting/historian/pkg/app/config"
+	"github.com/grafana/grafana-app-sdk/app"
+	"github.com/grafana/grafana-app-sdk/simple"
+
+	"github.com/grafana/alerting/apps/historian/pkg/apis"
+	historianApp "github.com/grafana/alerting/apps/historian/pkg/app"
+	historianAppConfig "github.com/grafana/alerting/apps/historian/pkg/app/config"
+	appsdkapiserver "github.com/grafana/grafana/pkg/apiserver/appsdk"
 	"github.com/grafana/grafana/pkg/infra/log"
 	"github.com/grafana/grafana/pkg/services/ngalert"
 	"github.com/grafana/grafana/pkg/services/ngalert/lokiconfig"
@@ -16,17 +21,26 @@ import (
 )
 
 var (
-	_ appsdkapiserver.AppInstaller = (*AlertingHistorianAppInstaller)(nil)
+	_ appsdkapiserver.AppInstaller = (*AppInstaller)(nil)
 )
 
-type AlertingHistorianAppInstaller struct {
+type AppInstaller struct {
 	appsdkapiserver.AppInstaller
+}
+
+func (a *AppInstaller) GetAuthorizer() authorizer.Authorizer {
+	return authorizer.AuthorizerFunc(
+		func(ctx context.Context, a authorizer.Attributes) (authorizer.Decision, string, error) {
+			return authorizer.DecisionAllow, "", nil
+		},
+	)
 }
 
 func RegisterAppInstaller(
 	cfg *setting.Cfg,
 	ng *ngalert.AlertNG,
-) (*AlertingHistorianAppInstaller, error) {
+	accessClient authtypes.AccessClient,
+) (*AppInstaller, error) {
 	appSpecificConfig := historianAppConfig.RuntimeConfig{}
 
 	// If we're provided some config, then we can enable some things.
@@ -45,6 +59,12 @@ func RegisterAppInstaller(
 				Loki: historianAppConfig.LokiConfig{
 					LokiConfig: lokiConfig,
 				},
+				// Restrict notification history to the folders whose alert rules the
+				// caller can read. RBAC resolves accessible folders via the folder API
+				// and the multi-tenant authz service, so it works in the standalone
+				// (multi-tenant) historian deployment.
+				RBACEnabled:  true,
+				AccessClient: accessClient,
 			}
 		}
 	}
@@ -66,8 +86,8 @@ func RegisterAppInstaller(
 	return NewAppInstaller(appSpecificConfig)
 }
 
-func NewAppInstaller(appSpecificConfig historianAppConfig.RuntimeConfig) (*AlertingHistorianAppInstaller, error) {
-	installer := &AlertingHistorianAppInstaller{}
+func NewAppInstaller(appSpecificConfig historianAppConfig.RuntimeConfig) (*AppInstaller, error) {
+	installer := &AppInstaller{}
 
 	provider := simple.NewAppProvider(apis.LocalManifest(), appSpecificConfig, historianApp.New)
 

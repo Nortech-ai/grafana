@@ -1,17 +1,30 @@
-import { render, screen, act } from '@testing-library/react';
+import { OpenFeatureProvider } from '@openfeature/react-sdk';
+import { render as rtlRender, screen, act } from '@testing-library/react';
+import { type ReactElement, type ReactNode } from 'react';
+import { useAsync } from 'react-use';
 
-import { store, EventBusSrv, EventBus, ExtensionInfo } from '@grafana/data';
-import { getAppEvents, setAppEvents, locationService } from '@grafana/runtime';
-import { getExtensionPointPluginMeta } from 'app/features/plugins/extensions/utils';
+import { store, EventBusSrv, type EventBus, type ExtensionInfo } from '@grafana/data';
+import { getAppEvents, setAppEvents, locationService, reportInteraction } from '@grafana/runtime';
+import { getTestFeatureFlagClient, setTestFlags } from '@grafana/test-utils/unstable';
 import { OpenExtensionSidebarEvent, CloseExtensionSidebarEvent, ToggleExtensionSidebarEvent } from 'app/types/events';
 
+import { ExtensionSidebarContextProvider, useExtensionSidebarContext } from './ExtensionSidebarProvider';
 import {
-  ExtensionSidebarContextProvider,
-  useExtensionSidebarContext,
+  holdFloatingExtensionSidebar,
+  resetExtensionSidebarPresentationForTests,
+  setExtensionSidebarPresentation,
+} from './extensionSidebarLayout';
+import {
+  EXTENSION_SIDEBAR_DOCKED_LOCAL_STORAGE_KEY,
   getComponentIdFromComponentMeta,
   getComponentMetaFromComponentId,
-  EXTENSION_SIDEBAR_DOCKED_LOCAL_STORAGE_KEY,
-} from './ExtensionSidebarProvider';
+} from './extensionSidebarUtils';
+
+// The provider reads its feature flag through OpenFeature, which the app provides above it.
+const FlagsWrapper = ({ children }: { children: ReactNode }) => (
+  <OpenFeatureProvider client={getTestFeatureFlagClient()}>{children}</OpenFeatureProvider>
+);
+const render = (ui: ReactElement) => rtlRender(ui, { wrapper: FlagsWrapper });
 
 const mockComponent = {
   title: 'Test Component',
@@ -26,8 +39,14 @@ const mockDifferentComponent = {
 } as ExtensionInfo;
 
 const mockPluginMeta = {
-  pluginId: 'grafana-investigations-app',
+  pluginId: 'grafana-assistant-app',
   addedComponents: [mockComponent, mockDifferentComponent],
+  addedLinks: [],
+};
+
+const mockPathfinderMeta = {
+  pluginId: 'grafana-pathfinder-app',
+  addedComponents: [mockComponent],
   addedLinks: [],
 };
 
@@ -38,17 +57,13 @@ jest.mock('@grafana/data', () => ({
     get: jest.fn(),
     set: jest.fn(),
     delete: jest.fn(),
+    getObject: jest.fn().mockImplementation((_key: string, defaultValue: unknown) => defaultValue),
   },
-}));
-
-// Mock the extension point plugin meta
-jest.mock('app/features/plugins/extensions/utils', () => ({
-  ...jest.requireActual('app/features/plugins/extensions/utils'),
-  getExtensionPointPluginMeta: jest.fn(),
 }));
 
 jest.mock('@grafana/runtime', () => ({
   ...jest.requireActual('@grafana/runtime'),
+  reportInteraction: jest.fn(),
   locationService: {
     getLocation: jest.fn().mockReturnValue({ pathname: '/test-path' }),
     getLocationObservable: jest.fn(),
@@ -59,9 +74,18 @@ jest.mock('@grafana/runtime', () => ({
         pluginId: mockPluginMeta.pluginId,
         title: mockComponent.title,
       },
+      {
+        pluginId: mockPathfinderMeta.pluginId,
+        title: mockComponent.title,
+      },
     ],
     isLoading: false,
   })),
+}));
+
+jest.mock('react-use', () => ({
+  ...jest.requireActual('react-use'),
+  useAsync: jest.fn(),
 }));
 
 describe('ExtensionSidebarProvider', () => {
@@ -69,7 +93,7 @@ describe('ExtensionSidebarProvider', () => {
   let originalAppEvents: EventBus;
   let mockEventBus: EventBusSrv;
   let locationObservableMock: { callback: jest.Mock | null; subscribe: jest.Mock };
-  const getExtensionPointPluginMetaMock = jest.mocked(getExtensionPointPluginMeta);
+  const useAsyncMock = jest.mocked(useAsync);
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -81,7 +105,7 @@ describe('ExtensionSidebarProvider', () => {
 
     setAppEvents(mockEventBus);
 
-    getExtensionPointPluginMetaMock.mockReturnValue(new Map([[mockPluginMeta.pluginId, mockPluginMeta]]));
+    useAsyncMock.mockReturnValue({ loading: false, value: new Map([[mockPluginMeta.pluginId, mockPluginMeta]]) });
 
     locationObservableMock = {
       subscribe: jest.fn((callback) => {
@@ -187,7 +211,7 @@ describe('ExtensionSidebarProvider', () => {
 
   it('should only include permitted plugins in available components', () => {
     const permittedPluginMeta = {
-      pluginId: 'grafana-investigations-app',
+      pluginId: 'grafana-assistant-app',
       addedComponents: [mockComponent],
       addedLinks: [],
     };
@@ -198,12 +222,13 @@ describe('ExtensionSidebarProvider', () => {
       addedLinks: [],
     };
 
-    getExtensionPointPluginMetaMock.mockReturnValue(
-      new Map([
+    useAsyncMock.mockReturnValue({
+      loading: false,
+      value: new Map([
         [permittedPluginMeta.pluginId, permittedPluginMeta],
         [prohibitedPluginMeta.pluginId, prohibitedPluginMeta],
-      ])
-    );
+      ]),
+    });
 
     render(
       <ExtensionSidebarContextProvider>
@@ -256,7 +281,7 @@ describe('ExtensionSidebarProvider', () => {
       // Call it directly with the test event
       subscriberFn(
         new OpenExtensionSidebarEvent({
-          pluginId: 'grafana-investigations-app',
+          pluginId: 'grafana-assistant-app',
           componentTitle: 'Test Component',
           props: { testProp: 'test value' },
         })
@@ -266,7 +291,7 @@ describe('ExtensionSidebarProvider', () => {
     expect(screen.getByTestId('is-open')).toHaveTextContent('true');
     expect(screen.getByTestId('props')).toHaveTextContent('{"testProp":"test value"}');
     const expectedComponentId = JSON.stringify({
-      pluginId: 'grafana-investigations-app',
+      pluginId: 'grafana-assistant-app',
       componentTitle: 'Test Component',
     });
     expect(screen.getByTestId('docked-component-id')).toHaveTextContent(expectedComponentId);
@@ -381,7 +406,7 @@ describe('ExtensionSidebarProvider', () => {
 
       subscriberFn(
         new ToggleExtensionSidebarEvent({
-          pluginId: 'grafana-investigations-app',
+          pluginId: 'grafana-assistant-app',
           componentTitle: 'Test Component',
           props: { testProp: 'test value' },
         })
@@ -392,7 +417,7 @@ describe('ExtensionSidebarProvider', () => {
     expect(screen.getByTestId('is-open')).toHaveTextContent('true');
     expect(screen.getByTestId('props')).toHaveTextContent('{"testProp":"test value"}');
     const expectedComponentId = JSON.stringify({
-      pluginId: 'grafana-investigations-app',
+      pluginId: 'grafana-assistant-app',
       componentTitle: 'Test Component',
     });
     expect(screen.getByTestId('docked-component-id')).toHaveTextContent(expectedComponentId);
@@ -488,6 +513,176 @@ describe('ExtensionSidebarProvider', () => {
     expect(unsubscribeMocks[2]).toHaveBeenCalled();
   });
 
+  describe('presentation', () => {
+    const FLOATING_FLAG = 'grafana.extensionSidebarFloating';
+    const PresentationComponent = () => (
+      <div data-testid="presentation">{useExtensionSidebarContext().presentation}</div>
+    );
+    const renderPresentation = (pluginId = mockPluginMeta.pluginId) => {
+      (store.get as jest.Mock).mockReturnValue(getComponentIdFromComponentMeta(pluginId, mockComponent.title));
+      render(
+        <ExtensionSidebarContextProvider>
+          <PresentationComponent />
+        </ExtensionSidebarContextProvider>
+      );
+    };
+
+    afterEach(async () => {
+      resetExtensionSidebarPresentationForTests();
+      await act(async () => {
+        setTestFlags({});
+      });
+    });
+
+    describe('held hidden by a page', () => {
+      const componentId = () => getComponentIdFromComponentMeta(mockPluginMeta.pluginId, mockComponent.title);
+      const HiddenComponent = () => {
+        const context = useExtensionSidebarContext();
+        return (
+          <>
+            <div data-testid="is-open">{context.isOpen.toString()}</div>
+            <div data-testid="floating-hidden">{context.floatingHidden.toString()}</div>
+          </>
+        );
+      };
+      const renderOpen = async () => {
+        await act(async () => {
+          setTestFlags({ [FLOATING_FLAG]: true });
+        });
+        (store.get as jest.Mock).mockReturnValue(componentId());
+        render(
+          <ExtensionSidebarContextProvider>
+            <HiddenComponent />
+          </ExtensionSidebarContextProvider>
+        );
+      };
+      const latestSubscriber = (eventType: unknown) =>
+        subscribeSpy.mock.calls.filter(([type]) => type === eventType).at(-1)![1];
+      const payload = { pluginId: mockPluginMeta.pluginId, componentTitle: mockComponent.title };
+
+      it('hides an open floating sidebar while held, and shows it again when released', async () => {
+        await renderOpen();
+        expect(screen.getByTestId('floating-hidden')).toHaveTextContent('false');
+
+        let release = () => {};
+        act(() => {
+          release = holdFloatingExtensionSidebar();
+        });
+        expect(screen.getByTestId('floating-hidden')).toHaveTextContent('true');
+        expect(screen.getByTestId('is-open')).toHaveTextContent('true');
+
+        act(() => release());
+        expect(screen.getByTestId('floating-hidden')).toHaveTextContent('false');
+      });
+
+      it('shows it on any request to open it', async () => {
+        await renderOpen();
+        act(() => {
+          holdFloatingExtensionSidebar();
+        });
+
+        act(() => latestSubscriber(OpenExtensionSidebarEvent)(new OpenExtensionSidebarEvent(payload)));
+
+        expect(screen.getByTestId('floating-hidden')).toHaveTextContent('false');
+      });
+
+      it('shows it on a toggle, instead of closing it unseen', async () => {
+        await renderOpen();
+        act(() => {
+          holdFloatingExtensionSidebar();
+        });
+
+        act(() => latestSubscriber(ToggleExtensionSidebarEvent)(new ToggleExtensionSidebarEvent(payload)));
+
+        expect(screen.getByTestId('is-open')).toHaveTextContent('true');
+        expect(screen.getByTestId('floating-hidden')).toHaveTextContent('false');
+      });
+
+      it('reports the layout an open happens in, and no open or close for a layout switch alone', async () => {
+        await renderOpen();
+        const changes = () =>
+          jest
+            .mocked(reportInteraction)
+            .mock.calls.filter(([name]) => name === 'grafana_extension_sidebar_changed')
+            .map(([, properties]) => properties);
+        expect(changes()).toEqual([expect.objectContaining({ opened: true, presentation: 'floating' })]);
+
+        act(() => setExtensionSidebarPresentation('docked'));
+
+        expect(changes()).toHaveLength(1);
+      });
+
+      it('never hides a docked sidebar', async () => {
+        await renderOpen();
+        act(() => setExtensionSidebarPresentation('docked'));
+        act(() => {
+          holdFloatingExtensionSidebar();
+        });
+
+        expect(screen.getByTestId('floating-hidden')).toHaveTextContent('false');
+      });
+    });
+
+    it('starts floating and follows setExtensionSidebarPresentation while floating is allowed', async () => {
+      await act(async () => {
+        setTestFlags({ [FLOATING_FLAG]: true });
+      });
+      renderPresentation();
+      expect(screen.getByTestId('presentation')).toHaveTextContent('floating');
+
+      act(() => setExtensionSidebarPresentation('docked'));
+      expect(screen.getByTestId('presentation')).toHaveTextContent('docked');
+
+      act(() => setExtensionSidebarPresentation('floating'));
+      expect(screen.getByTestId('presentation')).toHaveTextContent('floating');
+    });
+
+    it('docks a plugin that does not support floating, even when floating is requested', async () => {
+      useAsyncMock.mockReturnValue({
+        loading: false,
+        value: new Map([
+          [mockPluginMeta.pluginId, mockPluginMeta],
+          [mockPathfinderMeta.pluginId, mockPathfinderMeta],
+        ]),
+      });
+      await act(async () => {
+        setTestFlags({ [FLOATING_FLAG]: true });
+      });
+      renderPresentation(mockPathfinderMeta.pluginId);
+
+      act(() => setExtensionSidebarPresentation('floating'));
+
+      expect(screen.getByTestId('presentation')).toHaveTextContent('docked');
+      expect(reportInteraction).toHaveBeenCalledWith(
+        'grafana_extension_sidebar_changed',
+        expect.objectContaining({ opened: true, pluginId: mockPathfinderMeta.pluginId, presentation: 'docked' })
+      );
+    });
+
+    it('stays docked when floating is requested with the flag off', () => {
+      renderPresentation();
+
+      act(() => setExtensionSidebarPresentation('floating'));
+
+      expect(screen.getByTestId('presentation')).toHaveTextContent('docked');
+    });
+
+    it('docks a floating sidebar when the flag is turned off', async () => {
+      await act(async () => {
+        setTestFlags({ [FLOATING_FLAG]: true });
+      });
+      renderPresentation();
+      act(() => setExtensionSidebarPresentation('floating'));
+      expect(screen.getByTestId('presentation')).toHaveTextContent('floating');
+
+      await act(async () => {
+        setTestFlags({ [FLOATING_FLAG]: false });
+      });
+
+      expect(screen.getByTestId('presentation')).toHaveTextContent('docked');
+    });
+  });
+
   it('should subscribe to location service observable', () => {
     render(
       <ExtensionSidebarContextProvider>
@@ -551,7 +746,7 @@ describe('ExtensionSidebarProvider', () => {
       links: [],
     }));
 
-    getExtensionPointPluginMetaMock.mockReturnValue(new Map([[mockPluginMeta.pluginId, mockPluginMeta]]));
+    useAsyncMock.mockReturnValue({ loading: false, value: new Map([[mockPluginMeta.pluginId, mockPluginMeta]]) });
 
     render(
       <ExtensionSidebarContextProvider>

@@ -1,15 +1,14 @@
-import { css } from '@emotion/css';
 import { useEffect } from 'react';
-import { connect, ConnectedProps } from 'react-redux';
+import { connect, type ConnectedProps } from 'react-redux';
 
-import { GrafanaTheme2 } from '@grafana/data';
-import { selectors as e2eSelectors } from '@grafana/e2e-selectors/src';
+import { selectors as e2eSelectors } from '@grafana/e2e-selectors';
 import { t } from '@grafana/i18n';
 import { RadioButtonGroup, useStyles2, FilterInput } from '@grafana/ui';
 import { Page } from 'app/core/components/Page/Page';
-import { StoreState } from 'app/types/store';
+import { type StoreState } from 'app/types/store';
 
 import { AnonUsersDevicesTable } from './Users/AnonUsersTable';
+import { getToolbarStyles } from './Users/getToolbarStyles';
 import { fetchUsersAnonymousDevices, changeAnonUserSort, changeAnonPage, changeAnonQuery } from './state/actions';
 
 const mapDispatchToProps = {
@@ -48,7 +47,7 @@ const UserListAnonymousDevicesPageUnConnected = ({
   changeAnonPage,
   changeAnonUserSort,
 }: Props) => {
-  const styles = useStyles2(getStyles);
+  const styles = useStyles2(getToolbarStyles);
 
   useEffect(() => {
     fetchUsersAnonymousDevices();
@@ -56,32 +55,30 @@ const UserListAnonymousDevicesPageUnConnected = ({
 
   return (
     <Page.Contents>
-      <div className={styles.actionBar} data-testid={selectors.container}>
-        <div className={styles.row}>
-          <FilterInput
-            placeholder={t(
-              'admin.user-list-anonymous-devices-page-un-connected.placeholder-search-devices-by-ip-address',
-              'Search devices by IP address.'
-            )}
-            autoFocus={true}
-            value={query}
-            onChange={changeAnonQuery}
-          />
-          <RadioButtonGroup
-            options={[
-              {
-                label: t(
-                  'admin.user-list-anonymous-devices-page-un-connected.label.active-last-days',
-                  'Active last 30 days'
-                ),
-                value: true,
-              },
-            ]}
-            // onChange={(value) => changeFilter({ name: 'activeLast30Days', value })}
-            value={filters.find((f) => f.name === 'activeLast30Days')?.value}
-            className={styles.filter}
-          />
-        </div>
+      <div className={styles.toolbar} data-testid={selectors.container}>
+        <FilterInput
+          className={styles.search}
+          placeholder={t(
+            'admin.user-list-anonymous-devices-page-un-connected.placeholder-search-devices-by-ip-address',
+            'Search devices by IP address.'
+          )}
+          autoFocus={true}
+          value={query}
+          onChange={changeAnonQuery}
+        />
+        <RadioButtonGroup
+          options={[
+            {
+              label: t(
+                'admin.user-list-anonymous-devices-page-un-connected.label.active-last-days',
+                'Active last 30 days'
+              ),
+              value: true,
+            },
+          ]}
+          value={filters.find((f) => f.name === 'activeLast30Days')?.value}
+          className={styles.filter}
+        />
       </div>
       <AnonUsersDevicesTable
         devices={devices}
@@ -96,46 +93,3 @@ const UserListAnonymousDevicesPageUnConnected = ({
 };
 
 export const UserListAnonymousDevicesPageContent = connector(UserListAnonymousDevicesPageUnConnected);
-
-export function UserListAnonymousDevicesPage() {
-  return (
-    <Page navId="anonymous-users">
-      <UserListAnonymousDevicesPageContent />
-    </Page>
-  );
-}
-
-const getStyles = (theme: GrafanaTheme2) => {
-  return {
-    filter: css({
-      margin: theme.spacing(0, 1),
-      [theme.breakpoints.down('sm')]: {
-        margin: 0,
-      },
-    }),
-    actionBar: css({
-      marginBottom: theme.spacing(2),
-      display: 'flex',
-      alignItems: 'flex-start',
-      gap: theme.spacing(2),
-      [theme.breakpoints.down('sm')]: {
-        flexWrap: 'wrap',
-      },
-    }),
-    row: css({
-      display: 'flex',
-      alignItems: 'flex-start',
-      textAlign: 'left',
-      marginBottom: theme.spacing(0.5),
-      flexGrow: 1,
-
-      [theme.breakpoints.down('sm')]: {
-        flexWrap: 'wrap',
-        gap: theme.spacing(2),
-        width: '100%',
-      },
-    }),
-  };
-};
-
-export default UserListAnonymousDevicesPage;

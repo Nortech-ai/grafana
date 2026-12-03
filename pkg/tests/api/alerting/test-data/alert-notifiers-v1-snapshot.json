@@ -3,7 +3,7 @@
     "type": "LINE",
     "name": "LINE",
     "heading": "LINE notify settings",
-    "description": "Send notifications to LINE notify",
+    "description": "Send notifications to LINE notify. This integration is deprecated and will be removed in a future release.",
     "info": "",
     "options": [
       {
@@ -82,6 +82,7 @@
           "is": ""
         },
         "required": true,
+        "protected": true,
         "validationRule": "",
         "secure": true,
         "dependsOn": "",
@@ -208,6 +209,7 @@
           "is": ""
         },
         "required": true,
+        "protected": true,
         "validationRule": "",
         "secure": true,
         "dependsOn": "",
@@ -238,6 +240,24 @@
         "description": "Use the username configured in Discord's webhook settings. Otherwise, the username will be 'Grafana'",
         "placeholder": "",
         "propertyName": "use_discord_username",
+        "selectOptions": null,
+        "showWhen": {
+          "field": "",
+          "is": ""
+        },
+        "required": false,
+        "validationRule": "",
+        "secure": false,
+        "dependsOn": "",
+        "subformOptions": null
+      },
+      {
+        "element": "checkbox",
+        "inputType": "",
+        "label": "Show Message in Embed",
+        "description": "Show the message inside the embed instead of above it. Note: mentions (@ or \u003c@ID\u003e) in the message will not trigger Discord notifications when this is enabled, as Discord only pings for mentions in the main message content.",
+        "placeholder": "",
+        "propertyName": "use_embed_description",
         "selectOptions": null,
         "showWhen": {
           "field": "",
@@ -352,6 +372,7 @@
           "is": ""
         },
         "required": true,
+        "protected": true,
         "validationRule": "",
         "secure": true,
         "dependsOn": "",
@@ -451,6 +472,7 @@
           "is": ""
         },
         "required": true,
+        "protected": true,
         "validationRule": "",
         "secure": false,
         "dependsOn": "",
@@ -748,6 +770,7 @@
           "is": ""
         },
         "required": true,
+        "protected": true,
         "validationRule": "",
         "secure": false,
         "dependsOn": "",
@@ -910,6 +933,7 @@
           "is": ""
         },
         "required": true,
+        "protected": true,
         "validationRule": "",
         "secure": false,
         "dependsOn": "",
@@ -1194,6 +1218,7 @@
           "is": ""
         },
         "required": true,
+        "protected": true,
         "validationRule": "",
         "secure": false,
         "dependsOn": "",
@@ -1392,6 +1417,7 @@
           "is": ""
         },
         "required": true,
+        "protected": true,
         "validationRule": "",
         "secure": false,
         "dependsOn": "",
@@ -1793,6 +1819,7 @@
           "is": ""
         },
         "required": false,
+        "protected": true,
         "validationRule": "",
         "secure": false,
         "dependsOn": "",
@@ -1820,6 +1847,7 @@
           "is": ""
         },
         "required": true,
+        "protected": true,
         "validationRule": "",
         "secure": false,
         "dependsOn": "",
@@ -2261,6 +2289,24 @@
         "subformOptions": null
       },
       {
+        "element": "checkbox",
+        "inputType": "",
+        "label": "Upload image",
+        "description": "Upload an image with the notification.",
+        "placeholder": "",
+        "propertyName": "uploadImage",
+        "selectOptions": null,
+        "showWhen": {
+          "field": "",
+          "is": ""
+        },
+        "required": false,
+        "validationRule": "",
+        "secure": false,
+        "dependsOn": "",
+        "subformOptions": null
+      },
+      {
         "element": "textarea",
         "inputType": "text",
         "label": "Title",
@@ -2318,6 +2364,7 @@
           "is": ""
         },
         "required": true,
+        "protected": true,
         "validationRule": "",
         "secure": false,
         "dependsOn": "",
@@ -2610,6 +2657,7 @@
           "is": ""
         },
         "required": true,
+        "protected": true,
         "validationRule": "",
         "secure": true,
         "dependsOn": "token",
@@ -2628,6 +2676,7 @@
           "is": ""
         },
         "required": false,
+        "protected": true,
         "validationRule": "",
         "secure": false,
         "dependsOn": "",
@@ -2676,6 +2725,24 @@
         "description": "Body of the slack message",
         "placeholder": "{{ template \"slack.default.text\" . }}",
         "propertyName": "text",
+        "selectOptions": null,
+        "showWhen": {
+          "field": "",
+          "is": ""
+        },
+        "required": false,
+        "validationRule": "",
+        "secure": false,
+        "dependsOn": "",
+        "subformOptions": null
+      },
+      {
+        "element": "input",
+        "inputType": "text",
+        "label": "Footer",
+        "description": "Templated footer of the slack message",
+        "placeholder": "{{ template \"slack.default.footer\" . }}",
+        "propertyName": "footer",
         "selectOptions": null,
         "showWhen": {
           "field": "",
@@ -2953,6 +3020,7 @@
           "is": ""
         },
         "required": true,
+        "protected": true,
         "validationRule": "",
         "secure": false,
         "dependsOn": "",
@@ -3167,10 +3235,10 @@
       {
         "element": "checkbox",
         "inputType": "",
-        "label": "Disable Notification",
+        "label": "Disable Notifications",
         "description": "Sends the message silently. Users will receive a notification with no sound.",
         "placeholder": "",
-        "propertyName": "disable_notification",
+        "propertyName": "disable_notifications",
         "selectOptions": null,
         "showWhen": {
           "field": "",
@@ -3303,6 +3371,7 @@
           "is": ""
         },
         "required": true,
+        "protected": true,
         "validationRule": "",
         "secure": true,
         "dependsOn": "",
@@ -3393,6 +3462,7 @@
           "is": ""
         },
         "required": false,
+        "protected": true,
         "validationRule": "",
         "secure": false,
         "dependsOn": "",
@@ -3474,6 +3544,7 @@
           "is": ""
         },
         "required": true,
+        "protected": true,
         "validationRule": "",
         "secure": false,
         "dependsOn": "",
@@ -3916,6 +3987,7 @@
                   "is": ""
                 },
                 "required": true,
+                "protected": true,
                 "validationRule": "",
                 "secure": false,
                 "dependsOn": "",
@@ -4114,6 +4186,7 @@
                       "is": ""
                     },
                     "required": false,
+                    "protected": true,
                     "validationRule": "",
                     "secure": false,
                     "dependsOn": "",
@@ -4201,6 +4274,7 @@
           "is": ""
         },
         "required": true,
+        "protected": true,
         "validationRule": "",
         "secure": true,
         "dependsOn": "secret",
@@ -4336,6 +4410,25 @@
           "is": ""
         },
         "required": false,
+        "validationRule": "",
+        "secure": false,
+        "dependsOn": "",
+        "subformOptions": null
+      },
+      {
+        "element": "input",
+        "inputType": "text",
+        "label": "Endpoint URL",
+        "description": "Override the default WeCom API endpoint",
+        "placeholder": "https://qyapi.weixin.qq.com",
+        "propertyName": "endpointUrl",
+        "selectOptions": null,
+        "showWhen": {
+          "field": "",
+          "is": ""
+        },
+        "required": false,
+        "protected": true,
         "validationRule": "",
         "secure": false,
         "dependsOn": "",

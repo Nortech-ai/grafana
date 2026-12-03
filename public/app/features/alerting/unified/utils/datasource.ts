@@ -1,38 +1,54 @@
-import { DataSourceInstanceSettings, DataSourceJsonData, DataSourceSettings } from '@grafana/data';
-import { getDataSourceSrv } from '@grafana/runtime';
-import { contextSrv } from 'app/core/services/context_srv';
-import { PERMISSIONS_TIME_INTERVALS } from 'app/features/alerting/unified/components/mute-timings/permissions';
-import { PERMISSIONS_NOTIFICATION_POLICIES } from 'app/features/alerting/unified/components/notification-policies/permissions';
 import {
-  AlertManagerDataSourceJsonData,
+  SUPPORTED_EXTERNAL_PROMETHEUS_FLAVORED_RULE_SOURCE_TYPES,
+  type SupportedExternalPrometheusFlavoredRulesSourceType,
+  isDataSourceManagingAlerts,
+} from '@grafana/alerting/internal';
+import { type DataSourceInstanceSettings, type DataSourceJsonData, type DataSourceSettings } from '@grafana/data';
+import { config, getDataSourceSrv } from '@grafana/runtime';
+import {
+  type AlertManagerDataSourceJsonData,
   AlertManagerImplementation,
   AlertmanagerChoice,
 } from 'app/plugins/datasource/alertmanager/types';
-import { AccessControlAction } from 'app/types/accessControl';
 import {
-  DataSourceRulesSourceIdentifier,
-  GrafanaRulesSourceIdentifier,
+  type DataSourceRulesSourceIdentifier as DataSourceRulesSourceIdentifier,
+  type GrafanaRulesSourceIdentifier,
   GrafanaRulesSourceSymbol,
-  RuleIdentifier,
-  RulesSource,
-  RulesSourceIdentifier,
-  RulesSourceUid,
+  type RuleIdentifier,
+  type RulesSource,
+  type RulesSourceIdentifier,
+  type RulesSourceUid,
 } from 'app/types/unified-alerting';
 import grafanaIconSvg from 'img/grafana_icon.svg';
 
 import { alertmanagerApi } from '../api/alertmanagerApi';
-import { PERMISSIONS_CONTACT_POINTS } from '../components/contact-points/permissions';
-import { PERMISSIONS_TEMPLATES } from '../components/templates/permissions';
+import { hasAnyPermission } from '../hooks/abilities/abilityUtils';
+import { getExternalGlobalRuleAbility, getGlobalRuleAbility } from '../hooks/abilities/rules/ruleAbilities';
+import { ExternalRuleAction, RuleAction } from '../hooks/abilities/types';
 import { useAlertManagersByPermission } from '../hooks/useAlertManagerSources';
 import { isAlertManagerWithConfigAPI } from '../state/AlertmanagerContext';
 
-import { instancesPermissions, notificationsPermissions, silencesPermissions } from './access-control';
-import { isExtraConfig } from './alertmanager/extraConfigs';
-import { getAllDataSources } from './config';
+import { instancesPermissions, silencesPermissions } from './access-control';
+import {
+  PERMISSIONS_CONTACT_POINTS,
+  PERMISSIONS_NOTIFICATION_POLICIES,
+  PERMISSIONS_TEMPLATES,
+  PERMISSIONS_TIME_INTERVALS,
+  notificationsPermissions,
+} from './alertmanagerPermissions';
+import { GRAFANA_DATASOURCE_NAME, GRAFANA_RULES_SOURCE_NAME } from './constants';
 import { isGrafanaRuleIdentifier } from './rules';
 
-export const GRAFANA_RULES_SOURCE_NAME = 'grafana';
-export const GRAFANA_DATASOURCE_NAME = '-- Grafana --';
+// Re-exported for backward compatibility. Moved to constants.ts to break a circular dependency
+// via k8s/utils.ts → datasource.ts → ability hooks → access-control.ts.
+// eslint-disable-next-line no-barrel-files/no-barrel-files
+export { GRAFANA_DATASOURCE_NAME, GRAFANA_RULES_SOURCE_NAME };
+
+const collator = new Intl.Collator();
+
+function getAllDataSources(): Array<DataSourceInstanceSettings<DataSourceJsonData>> {
+  return Object.values(config.datasources);
+}
 
 export const GrafanaRulesSource: GrafanaRulesSourceIdentifier = {
   uid: GrafanaRulesSourceSymbol,
@@ -61,20 +77,20 @@ export interface AlertManagerDataSource {
 }
 
 export function getRulesDataSources() {
-  const hasReadPermission = contextSrv.hasPermission(AccessControlAction.AlertingRuleExternalRead);
-  const hasWritePermission = contextSrv.hasPermission(AccessControlAction.AlertingRuleExternalWrite);
-  if (!hasReadPermission && !hasWritePermission) {
+  const canView = getExternalGlobalRuleAbility(ExternalRuleAction.ViewAlertRule).granted;
+  const canCreate = getExternalGlobalRuleAbility(ExternalRuleAction.CreateAlertRule).granted;
+  if (!canView && !canCreate) {
     return [];
   }
 
   return getAllDataSources()
     .filter((ds) => isSupportedExternalRulesSourceType(ds.type))
     .filter((ds) => isDataSourceManagingAlerts(ds))
-    .sort((a, b) => a.name.localeCompare(b.name));
+    .sort((a, b) => collator.compare(a.name, b.name));
 }
 
 export function getRulesSourceUniqueKey(rulesSource: RulesSource): string {
-  return isGrafanaRulesSource(rulesSource) ? 'grafana' : (rulesSource.uid ?? rulesSource.id);
+  return isGrafanaRulesSource(rulesSource) ? 'grafana' : rulesSource.uid;
 }
 
 export function getRulesDataSource(rulesSourceName: string) {
@@ -88,7 +104,7 @@ export function getRulesDataSourceByUID(uid: string) {
 export function getAlertManagerDataSources() {
   return getAllDataSources()
     .filter(isAlertmanagerDataSourceInstance)
-    .sort((a, b) => a.name.localeCompare(b.name));
+    .sort((a, b) => collator.compare(a.name, b.name));
 }
 
 export function isAlertmanagerDataSourceInstance(
@@ -186,15 +202,14 @@ export function getAlertManagerDataSourcesByPermission(permission: 'instance' | 
     ...PERMISSIONS_TIME_INTERVALS,
   ];
 
-  const hasPermissionsForInternalAlertmanager = builtinAlertmanagerPermissions.some((permission) =>
-    contextSrv.hasPermission(permission)
-  );
+  // anyOf: can access the internal alertmanager if any one of the bundled permissions is held
+  const hasPermissionsForInternalAlertmanager = hasAnyPermission(builtinAlertmanagerPermissions);
 
   if (hasPermissionsForInternalAlertmanager) {
     availableInternalDataSources.push(grafanaAlertManagerDataSource);
   }
 
-  if (contextSrv.hasPermission(permissions[permission].external)) {
+  if (hasAnyPermission([permissions[permission].external])) {
     const cloudSources = getAlertManagerDataSources().map<AlertManagerDataSource>((ds) => ({
       name: ds.name,
       displayName: ds.name,
@@ -212,7 +227,7 @@ export function getAlertManagerDataSourcesByPermission(permission: 'instance' | 
 export function getAllRulesSourceNames(): string[] {
   const availableRulesSources: string[] = getRulesDataSources().map((r) => r.name);
 
-  if (contextSrv.hasPermission(AccessControlAction.AlertingRuleRead)) {
+  if (getGlobalRuleAbility(RuleAction.View).granted) {
     availableRulesSources.push(GRAFANA_RULES_SOURCE_NAME);
   }
 
@@ -230,7 +245,7 @@ export function getExternalRulesSources(): DataSourceRulesSourceIdentifier[] {
 export function getAllRulesSources(): RulesSource[] {
   const availableRulesSources: RulesSource[] = getRulesDataSources();
 
-  if (contextSrv.hasPermission(AccessControlAction.AlertingRuleRead)) {
+  if (getGlobalRuleAbility(RuleAction.View).granted) {
     availableRulesSources.unshift(GRAFANA_RULES_SOURCE_NAME);
   }
 
@@ -287,24 +302,9 @@ export function getRulesSourceByName(name: string): RulesSource | undefined {
   return getDataSourceByName(name);
 }
 
-export function getDatasourceAPIId(dataSourceName: string) {
-  if (dataSourceName === GRAFANA_RULES_SOURCE_NAME) {
-    return GRAFANA_RULES_SOURCE_NAME;
-  }
-  const ds = getDataSourceByName(dataSourceName);
-  if (!ds) {
-    throw new Error(`Datasource "${dataSourceName}" not found`);
-  }
-  return String(ds.id);
-}
-
 export function getDatasourceAPIUid(dataSourceName: string) {
   if (dataSourceName === GRAFANA_RULES_SOURCE_NAME) {
     return GRAFANA_RULES_SOURCE_NAME;
-  }
-
-  if (isExtraConfig(dataSourceName)) {
-    return dataSourceName;
   }
 
   const ds = getDataSourceByName(dataSourceName);
@@ -341,14 +341,6 @@ export function getDefaultOrFirstCompatibleDataSource(): DataSourceInstanceSetti
   return defaultIsCompatible ? defaultDataSource : getFirstCompatibleDataSource();
 }
 
-export function isDataSourceManagingAlerts(ds: DataSourceInstanceSettings<DataSourceJsonData>) {
-  return ds.jsonData.manageAlerts !== false; //if this prop is undefined it defaults to true
-}
-
-export function isDataSourceAllowedAsRecordingRulesTarget(ds: DataSourceInstanceSettings<DataSourceJsonData>) {
-  return ds.jsonData.allowAsRecordingRulesTarget !== false; // if this prop is undefined it defaults to true
-}
-
 export function ruleIdentifierToRuleSourceIdentifier(ruleIdentifier: RuleIdentifier): RulesSourceIdentifier {
   if (isGrafanaRuleIdentifier(ruleIdentifier)) {
     return { uid: GrafanaRulesSourceSymbol, name: GRAFANA_RULES_SOURCE_NAME, ruleSourceType: 'grafana' };
@@ -360,22 +352,6 @@ export function ruleIdentifierToRuleSourceIdentifier(ruleIdentifier: RuleIdentif
     ruleSourceType: 'datasource',
   };
 }
-
-/**
- * Check if the given type is a supported external Prometheus flavored rules source type.
- */
-export function isSupportedExternalPrometheusFlavoredRulesSourceType(
-  type: string
-): type is SupportedExternalPrometheusFlavoredRulesSourceType {
-  return SUPPORTED_EXTERNAL_PROMETHEUS_FLAVORED_RULE_SOURCE_TYPES.find((t) => t === type) !== undefined;
-}
-export const SUPPORTED_EXTERNAL_PROMETHEUS_FLAVORED_RULE_SOURCE_TYPES = [
-  'prometheus',
-  'grafana-amazonprometheus-datasource',
-  'grafana-azureprometheus-datasource',
-] as const;
-export type SupportedExternalPrometheusFlavoredRulesSourceType =
-  (typeof SUPPORTED_EXTERNAL_PROMETHEUS_FLAVORED_RULE_SOURCE_TYPES)[number]; // infer the type from the tuple above so we can maintain a single source of truth
 
 /**
  * Check if the given type is a supported external rules source type. Includes Loki and Prometheus flavored types.
@@ -400,7 +376,3 @@ export const SUPPORTED_RULE_SOURCE_TYPES = [
   GRAFANA_RULES_SOURCE_NAME,
   ...SUPPORTED_EXTERNAL_RULE_SOURCE_TYPES,
 ] as const satisfies string[];
-
-export function isValidRecordingRulesTarget(ds: DataSourceInstanceSettings<DataSourceJsonData>): boolean {
-  return isSupportedExternalPrometheusFlavoredRulesSourceType(ds.type) && isDataSourceAllowedAsRecordingRulesTarget(ds);
-}

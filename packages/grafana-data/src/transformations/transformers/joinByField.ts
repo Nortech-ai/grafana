@@ -1,22 +1,30 @@
 import { map } from 'rxjs/operators';
 
-import { DataFrame } from '../../types/dataFrame';
-import { DataTransformContext, FieldMatcher, SynchronousDataTransformerInfo } from '../../types/transformations';
+import { type DataFrame } from '../../types/dataFrame';
+import {
+  type DataTransformContext,
+  type FieldMatcher,
+  type SynchronousDataTransformerInfo,
+} from '../../types/transformations';
 import { fieldMatchers } from '../matchers';
 import { FieldMatcherID } from '../matchers/ids';
 
 import { DataTransformerID } from './ids';
 import { joinDataFrames } from './joinDataFrames';
-
-export enum JoinMode {
-  outer = 'outer', // best for time series, non duplicated join on values
-  inner = 'inner',
-  outerTabular = 'outerTabular', // best for tabular data where the join on value can be duplicated
-}
+import { JoinMode } from './joinShared';
+import { applyStaticRefId, getTransformationDynamicRefId } from './utils';
 
 export interface JoinByFieldOptions {
   byField?: string; // empty will pick the field automatically
   mode?: JoinMode;
+  refId?: string;
+  /**
+   * Forward frames that do not have the join field instead of dropping them, so a later
+   * join can pick them up. Requires an explicit byField. Off by default: without it, a
+   * frame missing the join field is treated as a failed input to this join rather than as
+   * one that belongs to a different join.
+   */
+  keepUnjoinedFrames?: boolean;
 }
 
 export const joinByFieldTransformer: SynchronousDataTransformerInfo<JoinByFieldOptions> = {
@@ -40,13 +48,39 @@ export const joinByFieldTransformer: SynchronousDataTransformerInfo<JoinByFieldO
         if (options.byField && !joinBy) {
           joinBy = fieldMatchers.get(FieldMatcherID.byName).get(options.byField);
         }
-        const joined = joinDataFrames({ frames: data, joinBy, mode: options.mode });
+
+        // Partitioning here rather than in joinDataFrames keeps the "a frame missing the join
+        // field zeroes an inner join" rule intact: joinDataFrames only ever sees participants,
+        // so it never sees a dropped frame.
+        let frames = data;
+        const unjoined: DataFrame[] = [];
+        const matcher = joinBy;
+        if (options.keepUnjoinedFrames && matcher) {
+          const participants: DataFrame[] = [];
+          for (const frame of data) {
+            if (frame.fields.some((field) => matcher(field, frame, data))) {
+              participants.push(frame);
+            } else {
+              unjoined.push(frame);
+            }
+          }
+          if (participants.length === 0) {
+            return data;
+          }
+          frames = participants;
+        }
+
+        const joined = joinDataFrames({ frames, joinBy, mode: options.mode });
         if (joined) {
-          joined.refId = `${DataTransformerID.joinByField}-${data.map((frame) => frame.refId).join('-')}`;
-          return [joined];
+          const refId = options.refId ?? getTransformationDynamicRefId(DataTransformerID.joinByField, frames);
+          // With a single participant joinDataFrames returns the input frame itself, so copy
+          // before naming it rather than renaming a frame the caller still holds.
+          return [{ ...joined, refId }, ...unjoined];
         }
       }
-      return data;
+      return applyStaticRefId(data, options.refId);
     };
   },
+
+  usesDynamicRefId: true,
 };

@@ -2,14 +2,12 @@ package gmsclient
 
 import (
 	"context"
-	cryptoRand "crypto/rand"
 	"encoding/json"
 	"fmt"
 	"sync"
+	"uuid"
 
-	"github.com/google/uuid"
-	"golang.org/x/crypto/nacl/box"
-
+	"github.com/grafana/grafana-cloud-migration-snapshot/src/infra/crypto"
 	"github.com/grafana/grafana/pkg/services/cloudmigration"
 )
 
@@ -30,13 +28,14 @@ func (c *memoryClientImpl) ValidateKey(ctx context.Context, cm cloudmigration.Cl
 	return nil
 }
 
-func (c *memoryClientImpl) StartSnapshot(_ context.Context, sess cloudmigration.CloudMigrationSession) (*cloudmigration.StartSnapshotResponse, error) {
-	publicKey, _, err := box.GenerateKey(cryptoRand.Reader)
+func (c *memoryClientImpl) StartSnapshot(_ context.Context, sess cloudmigration.CloudMigrationSession, _ cloudmigration.EncryptionAlgo) (*cloudmigration.StartSnapshotResponse, error) {
+	// TODO: when we support another algorithm, use the function parameter to switch
+	keys, err := crypto.NewNacl().GenerateKeys()
 	if err != nil {
 		return nil, fmt.Errorf("nacl: generating public and private key: %w", err)
 	}
 
-	snapshotUid := uuid.NewString()
+	snapshotUid := uuid.NewV4().String()
 
 	metadataBuffer, err := json.Marshal(struct {
 		SnapshotID string `json:"snapshotID"`
@@ -57,7 +56,7 @@ func (c *memoryClientImpl) StartSnapshot(_ context.Context, sess cloudmigration.
 	c.mx.Unlock()
 
 	return &cloudmigration.StartSnapshotResponse{
-		GMSPublicKey:         publicKey[:],
+		GMSPublicKey:         keys.Public,
 		SnapshotID:           snapshotUid,
 		MaxItemsPerPartition: 10,
 		Algo:                 "nacl",

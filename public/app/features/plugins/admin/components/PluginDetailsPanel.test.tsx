@@ -1,8 +1,12 @@
+import { act } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { render, screen } from 'test/test-utils';
 
 import { PluginSignatureStatus, PluginSignatureType, PluginType } from '@grafana/data';
+import { FlagKeys } from '@grafana/runtime/internal';
+import { setTestFlags } from '@grafana/test-utils/unstable';
 
-import { CatalogPlugin } from '../types';
+import { type CatalogPlugin, SCORE_LEVELS } from '../types';
 
 import { PluginDetailsPanel } from './PluginDetailsPanel';
 
@@ -24,7 +28,6 @@ const mockPlugin: CatalogPlugin = {
   isInstalled: true,
   isDisabled: false,
   isDeprecated: false,
-  isManaged: false,
   isPreinstalled: { found: false, withVersion: false },
   isPublished: true,
   name: 'Test Plugin',
@@ -83,6 +86,10 @@ const mockPlugin: CatalogPlugin = {
   isFullyInstalled: true,
   accessControl: {},
   url: 'https://github.com/grafana/test-plugin',
+  managed: {
+    enabled: false,
+    strategy: undefined,
+  },
 };
 
 const mockInfo = [
@@ -184,5 +191,83 @@ describe('PluginDetailsPanel', () => {
     expect(regularLinks).toContainElement(documentationLink);
     expect(regularLinks).toContainElement(raiseIssueLink);
     expect(regularLinks).not.toContainElement(websiteLink);
+  });
+
+  describe('plugin insights', () => {
+    const pluginWithInsights = {
+      ...mockPlugin,
+      insights: {
+        id: 1,
+        name: 'test-plugin',
+        version: '1.0.0',
+        insights: [
+          {
+            name: 'security',
+            scoreValue: 90,
+            scoreLevel: SCORE_LEVELS.EXCELLENT,
+            items: [
+              {
+                id: 'signature',
+                name: 'Signature verified',
+                level: 'ok' as const,
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    beforeEach(() => {
+      setTestFlags({ [FlagKeys.PluginInsights]: true });
+    });
+
+    afterEach(async () => {
+      await act(async () => {
+        setTestFlags({});
+      });
+    });
+
+    it('should render plugin insights when plugin has insights', async () => {
+      render(<PluginDetailsPanel plugin={pluginWithInsights} pluginExtentionsInfo={mockInfo} />);
+      expect(screen.getByTestId('plugin-insights-container')).toBeInTheDocument();
+      expect(screen.getByText('Plugin insights')).toBeInTheDocument();
+      expect(screen.queryByText('Security')).toBeInTheDocument();
+      await userEvent.click(screen.getByText('Security'));
+      expect(screen.getByTestId('plugin-insight-item-signature')).toBeInTheDocument();
+    });
+
+    it('should not render plugin insights when the pluginInsights flag is off', () => {
+      setTestFlags({ [FlagKeys.PluginInsights]: false });
+      render(<PluginDetailsPanel plugin={pluginWithInsights} pluginExtentionsInfo={mockInfo} />);
+      expect(screen.getByTestId('plugin-details-panel')).toBeInTheDocument();
+      expect(screen.queryByTestId('plugin-insights-container')).not.toBeInTheDocument();
+    });
+
+    it('should not render plugin insights when plugin has no insights', () => {
+      const pluginWithoutInsights = {
+        ...mockPlugin,
+        insights: undefined,
+      };
+      render(<PluginDetailsPanel plugin={pluginWithoutInsights} pluginExtentionsInfo={mockInfo} />);
+      expect(screen.getByTestId('plugin-details-panel')).toBeInTheDocument();
+      expect(screen.queryByTestId('plugin-insights-container')).not.toBeInTheDocument();
+      expect(screen.queryByText('Plugin insights')).not.toBeInTheDocument();
+    });
+
+    it('should not render plugin insights when insights array is empty', () => {
+      const pluginWithEmptyInsights = {
+        ...mockPlugin,
+        insights: {
+          id: 1,
+          name: 'test-plugin',
+          version: '1.0.0',
+          insights: [],
+        },
+      };
+      render(<PluginDetailsPanel plugin={pluginWithEmptyInsights} pluginExtentionsInfo={mockInfo} />);
+      expect(screen.getByTestId('plugin-details-panel')).toBeInTheDocument();
+      expect(screen.queryByTestId('plugin-insights-container')).not.toBeInTheDocument();
+      expect(screen.queryByText('Plugin insights')).not.toBeInTheDocument();
+    });
   });
 });

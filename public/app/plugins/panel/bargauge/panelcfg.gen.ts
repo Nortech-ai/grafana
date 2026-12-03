@@ -8,6 +8,8 @@
 //
 // Run 'make gen-cue' from repository root to regenerate.
 
+// Generated from public/app/plugins/panel/bargauge/panelcfg.cue file.
+
 import * as common from '@grafana/schema';
 
 export interface Options extends common.OptionsWithLegend, common.SingleStatBaseOptions {
@@ -18,6 +20,7 @@ export interface Options extends common.OptionsWithLegend, common.SingleStatBase
   namePlacement: common.BarGaugeNamePlacement;
   showUnfilled: boolean;
   sizing: common.BarGaugeSizing;
+  textMode: common.BigValueTextMode;
   valueMode: common.BarGaugeValueMode;
 }
 
@@ -29,5 +32,6 @@ export const defaultOptions: Partial<Options> = {
   namePlacement: common.BarGaugeNamePlacement.Auto,
   showUnfilled: true,
   sizing: common.BarGaugeSizing.Auto,
+  textMode: common.BigValueTextMode.Auto,
   valueMode: common.BarGaugeValueMode.Color,
 };

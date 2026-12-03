@@ -14,14 +14,16 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/grafana/grafana-plugin-sdk-go/backend"
-	"github.com/grafana/grafana-plugin-sdk-go/backend/tracing"
-	"github.com/grafana/grafana-plugin-sdk-go/data"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/grafana/grafana-plugin-sdk-go/backend"
+	"github.com/grafana/grafana-plugin-sdk-go/backend/tracing"
+	"github.com/grafana/grafana-plugin-sdk-go/config"
+	"github.com/grafana/grafana-plugin-sdk-go/data"
 	"github.com/grafana/grafana/pkg/tsdb/azuremonitor/kinds/dataquery"
 	"github.com/grafana/grafana/pkg/tsdb/azuremonitor/macros"
 	"github.com/grafana/grafana/pkg/tsdb/azuremonitor/types"
@@ -112,7 +114,7 @@ func (e *AzureLogAnalyticsDatasource) ResourceRequest(rw http.ResponseWriter, re
 			Host:   req.URL.Host,
 			Path:   "/v1/query",
 		}
-		return e.GetBasicLogsUsage(req.Context(), newUrl.String(), cli, rw, req.Body)
+		return e.GetLogsUsage(req.Context(), newUrl.String(), cli, rw, req.Body)
 	} else if strings.Contains(req.URL.Path, "/metadata") {
 		isAppInsights := strings.Contains(strings.ToLower(req.URL.Path), "microsoft.insights/components")
 		// Add necessary headers
@@ -126,7 +128,7 @@ func (e *AzureLogAnalyticsDatasource) ResourceRequest(rw http.ResponseWriter, re
 		// Add necessary query params
 		queryParams.Add("select", "categories,solutions,tables,workspaces")
 		req.URL.RawQuery = queryParams.Encode()
-		resp, err := cli.Do(req)
+		resp, err := cli.Do(req) // #nosec G704 -- datasource client targets operator-configured URL
 		if err != nil {
 			statusCode := http.StatusInternalServerError
 			if resp != nil {
@@ -182,17 +184,17 @@ func (e *AzureLogAnalyticsDatasource) ResourceRequest(rw http.ResponseWriter, re
 	return e.Proxy.Do(rw, req, cli)
 }
 
-// builds and executes a new query request that will get the data ingeted for the given table in the basic logs query
-func (e *AzureLogAnalyticsDatasource) GetBasicLogsUsage(ctx context.Context, url string, client *http.Client, rw http.ResponseWriter, reqBody io.ReadCloser) (http.ResponseWriter, error) {
+// builds and executes a new query request that will get the data ingested for the given table in the logs query
+func (e *AzureLogAnalyticsDatasource) GetLogsUsage(ctx context.Context, url string, client *http.Client, rw http.ResponseWriter, reqBody io.ReadCloser) (http.ResponseWriter, error) {
 	// read the full body
 	originalPayload, readErr := io.ReadAll(reqBody)
 	if readErr != nil {
 		return rw, fmt.Errorf("failed to read request body %w", readErr)
 	}
-	var payload BasicLogsUsagePayload
+	var payload LogsUsagePayload
 	jsonErr := json.Unmarshal(originalPayload, &payload)
 	if jsonErr != nil {
-		return rw, fmt.Errorf("error decoding basic logs table usage payload: %w", jsonErr)
+		return rw, fmt.Errorf("error decoding logs table usage payload: %w", jsonErr)
 	}
 	table := payload.Table
 
@@ -206,12 +208,7 @@ func (e *AzureLogAnalyticsDatasource) GetBasicLogsUsage(ctx context.Context, url
 		return rw, fmt.Errorf("failed to convert to time: %w", toErr)
 	}
 
-	// basic logs queries only show data for last 8 days or less
-	// data volume query should also only calculate volume for last 8 days if time range exceeds that.
-	diff := to.Sub(from).Hours()
-	if diff > float64(MaxHoursBasicLogs) {
-		from = to.Add(-time.Duration(MaxHoursBasicLogs) * time.Hour)
-	}
+	from = getUsageQueryStart(from, to, payload.LogTier)
 
 	dataVolumeQueryRaw := GetDataVolumeRawQuery(table)
 	dataVolumeQuery := &AzureLogAnalyticsQuery{
@@ -232,7 +229,7 @@ func (e *AzureLogAnalyticsDatasource) GetBasicLogsUsage(ctx context.Context, url
 		return rw, err
 	}
 
-	_, span := tracing.DefaultTracer().Start(ctx, "azure basic logs usage query", trace.WithAttributes(
+	_, span := tracing.DefaultTracer().Start(ctx, "azure logs usage query", trace.WithAttributes(
 		attribute.String("target", dataVolumeQuery.Query),
 		attribute.String("table", table),
 		attribute.Int64("from", dataVolumeQuery.TimeRange.From.UnixNano()/int64(time.Millisecond)),
@@ -272,6 +269,18 @@ func (e *AzureLogAnalyticsDatasource) GetBasicLogsUsage(ctx context.Context, url
 	}
 
 	return rw, err
+}
+
+func getUsageQueryStart(from, to time.Time, logTier *dataquery.AzureLogsQueryLogTier) time.Time {
+	if logTier != nil && *logTier == dataquery.AzureLogsQueryLogTierAuxiliary {
+		return from
+	}
+
+	if to.Sub(from).Hours() > float64(MaxHoursBasicLogs) {
+		return to.Add(-time.Duration(MaxHoursBasicLogs) * time.Hour)
+	}
+
+	return from
 }
 
 // executeTimeSeriesQuery does the following:
@@ -327,12 +336,25 @@ func buildLogAnalyticsQuery(query backend.DataQuery, dsInfo types.DatasourceInfo
 		basicLogsEnabled = value
 	}
 
+	auxiliaryLogsEnabled := false
+	if value, ok := dsInfo.JSONData["auxiliaryLogsEnabled"].(bool); ok {
+		auxiliaryLogsEnabled = value
+	}
+
 	if basicLogsQueryFlag {
-		if meetsBasicLogsCriteria, meetsBasicLogsCriteriaErr := meetsBasicLogsCriteria(resources, fromAlert, basicLogsEnabled); meetsBasicLogsCriteriaErr != nil {
-			return nil, meetsBasicLogsCriteriaErr
-		} else {
-			basicLogsQuery = meetsBasicLogsCriteria
+		logTier := dataquery.AzureLogsQueryLogTierBasic
+		if azureLogAnalyticsTarget.LogTier != nil {
+			logTier = *azureLogAnalyticsTarget.LogTier
 		}
+		logTierEnabled, logTierErr := isLogTierEnabled(azureLogAnalyticsTarget.LogTier, basicLogsEnabled, auxiliaryLogsEnabled)
+		if logTierErr != nil {
+			return nil, logTierErr
+		}
+		eligibleForSearch, eligibilityErr := meetsSearchLogsCriteria(resources, fromAlert, logTierEnabled, logTier)
+		if eligibilityErr != nil {
+			return nil, eligibilityErr
+		}
+		basicLogsQuery = eligibleForSearch
 	}
 
 	if azureLogAnalyticsTarget.Query != nil {
@@ -374,6 +396,18 @@ func buildLogAnalyticsQuery(query backend.DataQuery, dsInfo types.DatasourceInfo
 	}, nil
 }
 
+func isLogTierEnabled(logTier *dataquery.AzureLogsQueryLogTier, basicLogsEnabled, auxiliaryLogsEnabled bool) (bool, error) {
+	if logTier == nil || *logTier == dataquery.AzureLogsQueryLogTierBasic {
+		return basicLogsEnabled, nil
+	}
+
+	if *logTier == dataquery.AzureLogsQueryLogTierAuxiliary {
+		return auxiliaryLogsEnabled, nil
+	}
+
+	return false, backend.DownstreamError(fmt.Errorf("unsupported Logs query tier %q", *logTier))
+}
+
 func (e *AzureLogAnalyticsDatasource) buildQuery(ctx context.Context, query backend.DataQuery, dsInfo types.DatasourceInfo, fromAlert bool) (*AzureLogAnalyticsQuery, error) {
 	var azureLogAnalyticsQuery *AzureLogAnalyticsQuery
 	appInsightsRegExp, err := regexp.Compile("(?i)providers/microsoft.insights/components")
@@ -391,7 +425,7 @@ func (e *AzureLogAnalyticsDatasource) buildQuery(ctx context.Context, query back
 
 	if query.QueryType == string(dataquery.AzureQueryTypeAzureTraces) || query.QueryType == string(dataquery.AzureQueryTypeTraceExemplar) {
 		if query.QueryType == string(dataquery.AzureQueryTypeTraceExemplar) {
-			cfg := backend.GrafanaConfigFromContext(ctx)
+			cfg := config.GrafanaConfigFromContext(ctx)
 			hasPromExemplarsToggle := cfg.FeatureToggles().IsEnabled("azureMonitorPrometheusExemplars")
 			if !hasPromExemplarsToggle {
 				return nil, backend.DownstreamError(fmt.Errorf("query type unsupported as azureMonitorPrometheusExemplars feature toggle is not enabled"))
@@ -477,7 +511,7 @@ func (e *AzureLogAnalyticsDatasource) executeQuery(ctx context.Context, query *A
 		return nil, err
 	}
 
-	logLimitDisabled := backend.GrafanaConfigFromContext(ctx).FeatureToggles().IsEnabled("azureMonitorDisableLogLimit")
+	logLimitDisabled := config.GrafanaConfigFromContext(ctx).FeatureToggles().IsEnabled("azureMonitorDisableLogLimit")
 
 	frame, err := ResponseTableToFrame(t, query.RefID, query.Query, query.QueryType, query.ResultFormat, logLimitDisabled)
 	if err != nil {
@@ -547,7 +581,7 @@ func (e *AzureLogAnalyticsDatasource) executeQuery(ctx context.Context, query *A
 }
 
 func addDataLinksToFields(query *AzureLogAnalyticsQuery, azurePortalBaseUrl string, frame *data.Frame, dsInfo types.DatasourceInfo, queryUrl string) error {
-	if query.QueryType == dataquery.AzureQueryTypeAzureTraces {
+	if query.QueryType == dataquery.AzureQueryTypeAzureTraces || query.QueryType == dataquery.AzureQueryTypeTraceExemplar {
 		err := addTraceDataLinksToFields(query, azurePortalBaseUrl, frame, dsInfo)
 		if err != nil {
 			return err
@@ -577,9 +611,19 @@ func addTraceDataLinksToFields(query *AzureLogAnalyticsQuery, azurePortalBaseUrl
 		return err
 	}
 
-	if len(queryJSONModel.AzureTraces.Resources) == 0 {
+	if queryJSONModel.AzureTraces == nil {
+		queryJSONModel.AzureTraces = &dataquery.AzureTracesQuery{}
+	}
+
+	// Prefer resolved query resources (e.g. TraceExemplar correlation results) over the raw JSON payload.
+	resources := query.Resources
+	if len(resources) == 0 {
+		resources = queryJSONModel.AzureTraces.Resources
+	}
+	if len(resources) == 0 {
 		return fmt.Errorf("no resources specified for Azure traces data link")
 	}
+	queryJSONModel.AzureTraces.Resources = resources
 
 	traceIdVariable := "${__data.fields.traceID}"
 	resultFormat := dataquery.ResultFormatTrace
@@ -589,34 +633,45 @@ func addTraceDataLinksToFields(query *AzureLogAnalyticsQuery, azurePortalBaseUrl
 		queryJSONModel.AzureTraces.OperationId = &traceIdVariable
 	}
 
+	// Explore links from TraceExemplar should open as Azure Traces queries.
+	azureTracesQueryType := string(dataquery.AzureQueryTypeAzureTraces)
+	queryJSONModel.QueryType = &azureTracesQueryType
+
 	logsQueryType := string(dataquery.AzureQueryTypeLogAnalytics)
 	logsJSONModel := dataquery.AzureMonitorQuery{
 		QueryType: &logsQueryType,
 		AzureLogAnalytics: &dataquery.AzureLogsQuery{
 			Query:     &query.TraceLogsExploreQuery,
-			Resources: []string{queryJSONModel.AzureTraces.Resources[0]},
+			Resources: []string{resources[0]},
 		},
 	}
 
 	if query.ResultFormat == dataquery.ResultFormatTable {
+		exploreTraceModel := queryJSONModel
+		exploreTrace := *queryJSONModel.AzureTraces
+		exploreTrace.Query = &query.TraceExploreQuery
+		exploreTraceModel.AzureTraces = &exploreTrace
 		AddCustomDataLink(*frame, data.DataLink{
 			Title: "Explore Trace: ${__data.fields.traceID}",
 			URL:   "",
 			Internal: &data.InternalDataLink{
 				DatasourceUID:  dsInfo.DatasourceUID,
 				DatasourceName: dsInfo.DatasourceName,
-				Query:          queryJSONModel,
+				Query:          exploreTraceModel,
 			},
 		}, MultiField)
 
-		queryJSONModel.AzureTraces.Query = &query.TraceParentExploreQuery
+		exploreParentModel := queryJSONModel
+		exploreParent := *queryJSONModel.AzureTraces
+		exploreParent.Query = &query.TraceParentExploreQuery
+		exploreParentModel.AzureTraces = &exploreParent
 		AddCustomDataLink(*frame, data.DataLink{
 			Title: "Explore Parent Span: ${__data.fields.parentSpanID}",
 			URL:   "",
 			Internal: &data.InternalDataLink{
 				DatasourceUID:  dsInfo.DatasourceUID,
 				DatasourceName: dsInfo.DatasourceName,
-				Query:          queryJSONModel,
+				Query:          exploreParentModel,
 			},
 		}, MultiField)
 
@@ -757,20 +812,32 @@ func getTracesQueryUrl(azurePortalUrl string) (string, error) {
 }
 
 func getCorrelationWorkspaces(ctx context.Context, baseResource string, resourcesMap map[string]bool, dsInfo types.DatasourceInfo, operationId string) (map[string]bool, error) {
-	azMonService := dsInfo.Services["Azure Monitor"]
-	correlationUrl := azMonService.URL + fmt.Sprintf("%s/providers/microsoft.insights/transactions/%s", baseResource, operationId)
+	if err := validateAzureResourcePath(baseResource); err != nil {
+		return nil, err
+	}
+	if err := validateTraceOperationID(operationId); err != nil {
+		return nil, err
+	}
 
-	callCorrelationAPI := func(url string) (AzureCorrelationAPIResponse, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewBuffer([]byte{}))
+	azMonService := dsInfo.Services["Azure Monitor"]
+	baseURL, err := url.Parse(azMonService.URL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid Azure Monitor URL: %w", err)
+	}
+	if baseURL.Host == "" {
+		return nil, fmt.Errorf("invalid Azure Monitor URL: missing host")
+	}
+	correlationUrl := baseURL.JoinPath(baseResource, "providers", "microsoft.insights", "transactions", operationId).String()
+
+	callCorrelationAPI := func(requestURL string) (AzureCorrelationAPIResponse, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 		if err != nil {
 			return AzureCorrelationAPIResponse{}, fmt.Errorf("%v: %w", "failed to create request", err)
 		}
-		req.URL.Path = url
 		req.Header.Set("Content-Type", "application/json")
 		values := req.URL.Query()
 		values.Add("api-version", "2019-10-17-preview")
 		req.URL.RawQuery = values.Encode()
-		req.Method = "GET"
 
 		_, span := tracing.DefaultTracer().Start(ctx, "azure traces correlation request", trace.WithAttributes(
 			attribute.String("target", req.URL.String()),
@@ -820,7 +887,7 @@ func getCorrelationWorkspaces(ctx context.Context, baseResource string, resource
 	var nextLink *string
 	var correlationResponse AzureCorrelationAPIResponse
 
-	correlationResponse, err := callCorrelationAPI(correlationUrl)
+	correlationResponse, err = callCorrelationAPI(correlationUrl)
 	if err != nil {
 		return nil, err
 	}
@@ -851,10 +918,6 @@ func (ar *AzureLogAnalyticsResponse) GetPrimaryResultTable() (*types.AzureRespon
 }
 
 func (e *AzureLogAnalyticsDatasource) unmarshalResponse(res *http.Response) (AzureLogAnalyticsResponse, error) {
-	body, err := io.ReadAll(res.Body)
-	if err != nil {
-		return AzureLogAnalyticsResponse{}, err
-	}
 	defer func() {
 		if err := res.Body.Close(); err != nil {
 			e.Logger.Warn("Failed to close response body", "err", err)
@@ -862,14 +925,20 @@ func (e *AzureLogAnalyticsDatasource) unmarshalResponse(res *http.Response) (Azu
 	}()
 
 	if res.StatusCode/100 != 2 {
+		body, readErr := io.ReadAll(res.Body)
+		if readErr != nil {
+			return AzureLogAnalyticsResponse{}, fmt.Errorf("non-2xx response %s and failed to read body: %w", res.Status, readErr)
+		}
 		return AzureLogAnalyticsResponse{}, utils.CreateResponseErrorFromStatusCode(res.StatusCode, res.Status, body)
 	}
 
 	var data AzureLogAnalyticsResponse
-	d := json.NewDecoder(bytes.NewReader(body))
+	// UseNumber preserves int64 precision; downstream converters in
+	// azure-response-table-frame.go type-assert cells to json.Number and
+	// fail on any other numeric type, so this must stay.
+	d := json.NewDecoder(res.Body)
 	d.UseNumber()
-	err = d.Decode(&data)
-	if err != nil {
+	if err := d.Decode(&data); err != nil {
 		return AzureLogAnalyticsResponse{}, err
 	}
 
@@ -882,10 +951,17 @@ type LogAnalyticsMeta struct {
 	AzurePortalLink string   `json:"azurePortalLink,omitempty"`
 }
 
+var gzipWriterPool = sync.Pool{
+	New: func() any { return gzip.NewWriter(io.Discard) },
+}
+
 // encodeQuery encodes the query in gzip so the frontend can build links.
 func encodeQuery(rawQuery string) (string, error) {
 	var b bytes.Buffer
-	gz := gzip.NewWriter(&b)
+	gz := gzipWriterPool.Get().(*gzip.Writer)
+	defer gzipWriterPool.Put(gz)
+	gz.Reset(&b)
+
 	if _, err := gz.Write([]byte(rawQuery)); err != nil {
 		return "", err
 	}

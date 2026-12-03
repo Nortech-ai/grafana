@@ -14,8 +14,12 @@
 
 import Chance from 'chance';
 
-import { TraceKeyValuePair } from '@grafana/data';
-import { TraceSpanData, TraceProcess, TraceResponse } from 'app/features/explore/TraceView/components/types/trace';
+import { type TraceKeyValuePair } from '@grafana/data';
+import {
+  type TraceSpanData,
+  type TraceProcess,
+  type TraceResponse,
+} from 'app/features/explore/TraceView/components/types/trace';
 
 import { getSpanId } from '../selectors/span';
 
@@ -67,8 +71,8 @@ interface ChanceMixins {
 // eslint-disable-next-line @typescript-eslint/consistent-type-assertions
 const chance = new Chance() as Chance.Chance & ChanceMixins;
 
-export const SERVICE_LIST = ['serviceA', 'serviceB', 'serviceC', 'serviceD', 'serviceE', 'serviceF'];
-export const OPERATIONS_LIST = [
+const SERVICE_LIST = ['serviceA', 'serviceB', 'serviceC', 'serviceD', 'serviceE', 'serviceF'];
+const OPERATIONS_LIST = [
   'GET',
   'PUT',
   'POST',
@@ -79,7 +83,7 @@ export const OPERATIONS_LIST = [
   'MongoDB::update',
 ];
 
-function setupParentSpan(spans: TraceSpanData[], parentSpanValues: TraceSpanData) {
+function setupParentSpan(spans: TraceSpanData[], parentSpanValues: Pick<TraceSpanData, 'startTime' | 'duration'>) {
   Object.assign(spans[0], parentSpanValues);
   return spans;
 }
@@ -165,7 +169,7 @@ export default chance.mixin({
     });
     spans = attachReferences(spans, maxDepth, spansPerLevel);
     if (spans.length > 1) {
-      spans = setupParentSpan(spans, { startTime: timestamp, duration } as TraceSpanData);
+      spans = setupParentSpan(spans, { startTime: timestamp, duration });
     }
 
     return {
